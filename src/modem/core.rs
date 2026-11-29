@@ -3221,7 +3221,11 @@ impl Modem {
     }
 
     pub(super) async fn send_voice_dtmf(&self, call_id: &str, sim_id: &str, digit: char) -> io::Result<()> {
-        let command = Self::voice_dtmf_command(digit)?;
+        let duration = match self.send_command("AT+VTS=?\r\n").await {
+            Ok(reply) => Self::vts_duration(&reply),
+            Err(_) => 2,
+        };
+        let command = Self::voice_dtmf_command(digit, duration)?;
         if self.voice_otp_dtmf_sent.compare_exchange(
             false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst,
         ).is_err() {
@@ -3254,11 +3258,24 @@ impl Modem {
         Ok(())
     }
 
-    fn voice_dtmf_command(digit: char) -> io::Result<String> {
+    /// EC25 counts the duration in 100 ms units (1-255); EG912U takes milliseconds (100-1000).
+    pub(super) fn vts_duration(reply: &str) -> u32 {
+        let min = reply.lines().find_map(|line| line.trim().strip_prefix("+VTS:"))
+            .and_then(|line| line.rsplit('(').next())
+            .and_then(|range| range.split(')').next())
+            .and_then(|range| range.split('-').next())
+            .and_then(|min| min.trim().parse::<u32>().ok());
+        match min {
+            Some(min) if min >= 100 => 200,
+            _ => 2,
+        }
+    }
+
+    fn voice_dtmf_command(digit: char, duration: u32) -> io::Result<String> {
         if !digit.is_ascii_digit() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Only one DTMF digit 0-9 is allowed"));
         }
-        Ok(format!("AT+VTS=\"{}\",2\r\n", digit))
+        Ok(format!("AT+VTS=\"{}\",{}\r\n", digit, duration))
     }
 
     /// Inject a synthetic URC line into the URC channel.

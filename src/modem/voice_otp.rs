@@ -652,6 +652,13 @@ mod tests {
     }
 
     #[test]
+    fn dtmf_duration_follows_the_range_reported_by_the_modem() {
+        assert_eq!(Modem::vts_duration("\r\n+VTS: (0-9,*,#,A,B,C,D),(100-1000)\r\nOK\r\n"), 200);
+        assert_eq!(Modem::vts_duration("\r\n+VTS: (0-9,*,#,A,B,C,D),(1-255)\r\nOK\r\n"), 2);
+        assert_eq!(Modem::vts_duration("ERROR\r\n"), 2);
+    }
+
+    #[test]
     fn voice_otp_microphone_state_must_be_verified_before_muting() {
         assert!(!Modem::parse_voice_microphone_state("\r\n+CMUT: 0\r\nOK\r\n").unwrap());
         assert!(Modem::parse_voice_microphone_state("\r\n+CMUT: 1\r\nOK\r\n").unwrap());

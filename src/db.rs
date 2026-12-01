@@ -322,6 +322,18 @@ impl Call {
     }
 }
 
+/// Deletes the SMS and call history of a SIM that left its port; returns (sms, calls) removed.
+pub async fn delete_sim_history(sim_id: &str) -> Result<(u64, u64)> {
+    let mut tx = get_pool()?.begin().await?;
+    let sms = sqlx::query("DELETE FROM sms WHERE sim_id = ?").bind(sim_id).execute(&mut *tx).await?.rows_affected();
+    let calls = sqlx::query("DELETE FROM calls WHERE sim_id = ?").bind(sim_id).execute(&mut *tx).await?.rows_affected();
+    tx.commit().await?;
+    if let Err(error) = Contact::delete_contacts_without_messages().await {
+        log::warn!("Failed to clean up contacts after deleting SIM {} history: {}", sim_id, error);
+    }
+    Ok((sms, calls))
+}
+
 impl Sms {
     /// Delete all SMS rows belonging to one SIM or one phone/contact.
     pub async fn delete_all_by_scope(

@@ -2264,6 +2264,13 @@ impl Modem {
         expired
     }
 
+    /// Delete every SMS in the selected storage (AT+CMGD=1,4).
+    pub async fn delete_all_stored_sms(&self) -> io::Result<()> {
+        let _reading = self.sms_read_lock.lock().await;
+        self.send_command_with_ok("AT+CMGD=1,4\r\n").await?;
+        Ok(())
+    }
+
     /// Delete the given storage indices (AT+CMGD=<index>).
     pub async fn delete_sms_indices(&self, indices: &[u32]) -> io::Result<()> {
         let mut first_error = None;

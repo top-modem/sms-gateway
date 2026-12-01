@@ -126,6 +126,8 @@ pub struct Modem {
     pub voice_otp_dtmf_sent: std::sync::atomic::AtomicBool,
     /// Set by a +CME 10/13/50 CPIN reply, cleared by CPIN READY; stale SIM rows must not be shown meanwhile.
     pub sim_absence_suspected: std::sync::atomic::AtomicBool,
+    /// Set after a SIM swap: module memory still holds the previous SIM's SMS.
+    pub clear_stored_sms_pending: std::sync::atomic::AtomicBool,
     /// Last time any byte arrived from the serial port.
     last_rx: Arc<std::sync::Mutex<Instant>>,
     /// Held from AT+CMGL to AT+CMGD: a second reader deleting by index could remove an SMS
@@ -274,6 +276,7 @@ impl Modem {
             voice_otp_finishing: std::sync::atomic::AtomicBool::new(false),
             voice_otp_dtmf_sent: std::sync::atomic::AtomicBool::new(false),
             sim_absence_suspected: std::sync::atomic::AtomicBool::new(false),
+            clear_stored_sms_pending: std::sync::atomic::AtomicBool::new(false),
             last_rx,
             sms_read_lock: tokio::sync::Mutex::new(()),
             ussd_reply_tx: tokio::sync::Mutex::new(None),
@@ -2142,6 +2145,18 @@ impl Modem {
     /// on the SIM for the next poll. Only one caller per modem runs this at a time.
     pub async fn take_stored_sms(&self) -> anyhow::Result<(Vec<ModemSMS>, Vec<String>)> {
         let _reading = self.sms_read_lock.lock().await;
+        if self.clear_stored_sms_pending.load(std::sync::atomic::Ordering::SeqCst) {
+            // Storage is rejected (CMS 314/350) for a few seconds after a new SIM; retried next poll.
+            if let Err(error) = self.send_command_with_ok("AT+CMGD=1,4\r\n").await {
+                if !Self::sms_service_not_ready(&error) {
+                    return Err(error.into());
+                }
+                self.select_sms_storage().await?;
+                self.send_command_with_ok("AT+CMGD=1,4\r\n").await?;
+            }
+            self.clear_stored_sms_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+            log::info!("[{}] SIM swap: deleted the previous SIM's SMS from module memory", self.com_port);
+        }
         let (sms_list, consumed) = self.read_sms(SmsType::All).await?;
         let mut contact_ids = Vec::new();
         if !sms_list.is_empty() {
@@ -2262,13 +2277,6 @@ impl Modem {
         }
         *seen = still_pending;
         expired
-    }
-
-    /// Delete every SMS in the selected storage (AT+CMGD=1,4).
-    pub async fn delete_all_stored_sms(&self) -> io::Result<()> {
-        let _reading = self.sms_read_lock.lock().await;
-        self.send_command_with_ok("AT+CMGD=1,4\r\n").await?;
-        Ok(())
     }
 
     /// Delete the given storage indices (AT+CMGD=<index>).

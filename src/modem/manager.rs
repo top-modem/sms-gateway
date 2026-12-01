@@ -45,6 +45,9 @@ pub struct ModemManager {
     /// Last SIM ID observed on each COM port so unavailable-port rows can
     /// still display the prior SIM identity instead of going blank.
     last_known_sim_ids_by_port: Arc<RwLock<HashMap<String, String>>>,
+    /// Last SIM that was active on each port; unlike `last_known_sim_ids_by_port` it
+    /// survives demotion, so a different SIM on re-init is recognised as a swap.
+    port_sim_history: RwLock<HashMap<String, String>>,
     /// Semaphore shared by unavailable-port quick probes to limit concurrent
     /// serial port opens (especially important on large USB hubs).
     probe_semaphore: Arc<Semaphore>,
@@ -586,6 +589,28 @@ impl ModemManager {
         last_known.insert(com_port.to_string(), sim_id.to_string());
     }
 
+    /// A port coming up with a different SIM than it had before had its card swapped: the
+    /// leaving SIM's history is deleted by design (pooled SIMs are reused) and module
+    /// memory is emptied before the new SIM's first SMS read.
+    async fn note_port_sim(&self, com_port: &str, sim_id: &str, modem: &Modem) {
+        let previous = self.port_sim_history.write().await.insert(com_port.to_string(), sim_id.to_string());
+        let Some(previous) = previous.filter(|previous| previous != sim_id) else { return };
+        info!("SIM swap on {}: {} -> {}", com_port, previous, sim_id);
+        let storage = self.devices.iter().find(|d| d.com_port == com_port)
+            .and_then(|d| d.sms_storage).or(self.default_sms_storage);
+        if matches!(storage, Some(SmsStorage::ME)) {
+            modem.clear_stored_sms_pending.store(true, Ordering::SeqCst);
+        }
+        if self.get_modem(&previous).await.is_some_and(|other| other.com_port != com_port) {
+            info!("SIM swap on {}: leaving SIM {} is active on another port; keeping its history", com_port, previous);
+            return;
+        }
+        match crate::db::delete_sim_history(&previous).await {
+            Ok((sms, calls)) => info!("SIM swap on {}: deleted {} SMS and {} calls of leaving SIM {}", com_port, sms, calls, previous),
+            Err(error) => log::warn!("SIM swap on {}: cannot delete history of leaving SIM {}: {}", com_port, previous, error),
+        }
+    }
+
     pub async fn is_initialization_complete(&self) -> bool {
         *self.initialization_complete.read().await
     }
@@ -964,6 +989,7 @@ impl ModemManager {
                     // Keep each COM port independent even when multiple ports
                     // report the same ICCID in this deployment.
                     // Key the modem by its physical COM port, not by SIM id.
+                    self.note_port_sim(&com_port, &sim_id, &modem_arc).await;
                     self
                         .modems
                         .write()
@@ -1192,6 +1218,7 @@ impl ModemManager {
             sim_cards_cache: Arc::new(RwLock::new(HashMap::new())),
             port_runtime: Arc::new(RwLock::new(port_runtime)),
             last_known_sim_ids_by_port: Arc::new(RwLock::new(HashMap::new())),
+            port_sim_history: RwLock::new(HashMap::new()),
             probe_semaphore: Arc::new(Semaphore::new(probe_concurrency)),
             init_semaphore: Arc::new(Semaphore::new(init_concurrency)),
             fallback_init_semaphore: Arc::new(Semaphore::new(1)),
@@ -1495,6 +1522,7 @@ impl ModemManager {
                     // dashboard does not wait for the fleet-wide reconciliation.
                     self.reaffirm_port_active(&port, &sim_id).await;
                     self.set_last_known_sim_port(&port, &sim_id).await;
+                    self.note_port_sim(&port, &sim_id, &modem_arc).await;
                     // Key the modem by its physical COM port, not by SIM id.
                     self.modems.write().await.insert(port.clone(), modem_arc);
                 }
@@ -2662,7 +2690,6 @@ impl ModemManager {
             });
         }
         let mut demotions: Vec<(String, String, Arc<Modem>)> = Vec::new();
-        let mut swapped_ports: std::collections::HashSet<String> = std::collections::HashSet::new();
         log::info!(
             "Rechecking {} active modem(s) for SIM presence",
             active_entries_len
@@ -2760,7 +2787,6 @@ impl ModemManager {
                         iccid,
                         new_iccid
                     );
-                    swapped_ports.insert(com_port.clone());
                     demotions.push((iccid, com_port, modem));
                 }
                 ProbeOutcome::ConfirmedAbsent {
@@ -2862,35 +2888,6 @@ impl ModemManager {
                 demotions.len()
             );
         }
-        // Module memory keeps SMS after the SIM changes, so the next SIM starts with it emptied;
-        // the leaving SIM's history is deleted by design (pooled SIMs are reused).
-        let cleanups = FuturesUnordered::new();
-        for (iccid, com_port, probed_modem) in &demotions {
-            if !swapped_ports.contains(com_port) {
-                continue;
-            }
-            let device_cfg = self.devices.iter().find(|d| &d.com_port == com_port);
-            let module_memory = matches!(
-                device_cfg.and_then(|d| d.sms_storage).or(self.default_sms_storage),
-                Some(crate::config::SmsStorage::ME)
-            );
-            let modem = probed_modem.clone();
-            let (iccid, com_port) = (iccid.clone(), com_port.clone());
-            cleanups.push(async move {
-                if module_memory {
-                    match tokio::time::timeout(Duration::from_secs(10), modem.delete_all_stored_sms()).await {
-                        Ok(Ok(())) => info!("[recheck] SIM swap on {}: deleted all SMS in module memory", com_port),
-                        Ok(Err(error)) => log::warn!("[recheck] SIM swap on {}: cannot delete SMS in module memory: {}", com_port, error),
-                        Err(_) => log::warn!("[recheck] SIM swap on {}: deleting SMS in module memory timed out", com_port),
-                    }
-                }
-                match crate::db::delete_sim_history(&iccid).await {
-                    Ok((sms, calls)) => info!("[recheck] SIM swap on {}: deleted {} SMS and {} calls of leaving SIM {}", com_port, sms, calls, iccid),
-                    Err(error) => log::warn!("[recheck] SIM swap on {}: cannot delete history of leaving SIM {}: {}", com_port, iccid, error),
-                }
-            });
-        }
-        cleanups.collect::<Vec<()>>().await;
         for (iccid, com_port, probed_modem) in demotions {
             log::info!("[recheck] Demoting modem {} on {}", iccid, com_port);
             let baud_rate = probed_modem.baud_rate;

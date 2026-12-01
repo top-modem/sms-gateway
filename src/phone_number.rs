@@ -433,13 +433,27 @@ where
 
 /// Send a USSD code on 2G/3G to SIMs without a phone number, then return them to 4G.
 pub async fn ussd_batch(mm: Arc<ModemManager>, task: TaskHandle, code: String, com_ports: Vec<String>) {
+    // Selecting exactly one port is a deliberate retry.
+    let skip_silent_sims = com_ports.len() != 1;
     lookup_missing_numbers(mm, task, "ussd", com_ports, |mm, info| {
         let code = code.clone();
         async move {
             if let Some(reason) = ussd_unavailable_reason(info.imsi.as_deref()) {
                 return Err(reason.to_string());
             }
-            let response = mm.send_ussd_on_legacy_network(&info.sim_id, &code).await?;
+            if skip_silent_sims && ussd_silent_count(&info.sim_id).await >= USSD_SILENT_LIMIT {
+                return Err(format!("此卡已 {} 次未回复 USSD，已跳过（只选这一个端口可再试）", USSD_SILENT_LIMIT));
+            }
+            let response = match mm.send_ussd_on_legacy_network(&info.sim_id, &code).await {
+                Ok(response) => response,
+                Err(error) => {
+                    if error.contains("No USSD reply") {
+                        note_ussd_result(&info.sim_id, false).await;
+                    }
+                    return Err(error);
+                }
+            };
+            note_ussd_result(&info.sim_id, true).await;
             match extract_phone_from_ussd(&response) {
                 Some(phone) => Ok(Some(phone)),
                 None => Err(format!("USSD 回复中未找到号码: {}", response)),
@@ -447,6 +461,38 @@ pub async fn ussd_batch(mm: Arc<ModemManager>, task: TaskHandle, code: String, c
         }
     })
     .await;
+}
+
+/// A SIM either always answers *#100# or never does (11-29..12-01 logs: 215 vs 87 SIMs),
+/// and each silent try costs 30 s plus a 2G switch.
+const USSD_SILENT_LIMIT: u32 = 2;
+const USSD_SILENT_SETTING: &str = "ussd_silent_sims";
+static USSD_SILENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn ussd_silent_counts() -> std::collections::HashMap<String, u32> {
+    crate::db::AppSetting::get(USSD_SILENT_SETTING).await.ok().flatten()
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default()
+}
+
+async fn ussd_silent_count(sim_id: &str) -> u32 {
+    ussd_silent_counts().await.get(sim_id).copied().unwrap_or(0)
+}
+
+async fn note_ussd_result(sim_id: &str, replied: bool) {
+    let _guard = USSD_SILENT_LOCK.lock().await;
+    let mut counts = ussd_silent_counts().await;
+    if replied {
+        if counts.remove(sim_id).is_none() {
+            return;
+        }
+    } else {
+        *counts.entry(sim_id.to_string()).or_insert(0) += 1;
+    }
+    let value = serde_json::to_string(&counts).unwrap_or_else(|_| "{}".into());
+    if let Err(error) = crate::db::AppSetting::set(USSD_SILENT_SETTING, Some(&value)).await {
+        log::warn!("[ussd] cannot save the no-reply count for {}: {}", sim_id, error);
+    }
 }
 
 #[derive(Debug, PartialEq)]

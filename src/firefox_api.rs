@@ -509,19 +509,41 @@ pub struct WaitPhoneItem {
     pub phone_num: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WaitPhoneListResponse {
     pub code: String,
     #[serde(default)]
     pub data: Option<serde_json::Value>,
 }
 
+/// The WorldCode API document warns that polling GetWaitPhoneList more often than every 3 s
+/// gets the IP and account banned; all callers (poll worker, uploads, pages) share this limit.
+const WAIT_LIST_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+
+struct WaitListCache {
+    last_request: Option<std::time::Instant>,
+    response: Option<(String, WaitPhoneListResponse)>,
+}
+
+static WAIT_LIST_CACHE: tokio::sync::Mutex<WaitListCache> =
+    tokio::sync::Mutex::const_new(WaitListCache { last_request: None, response: None });
+
 /// Get the list of phone numbers waiting for SMS on the platform.
 pub async fn get_wait_phone_list(
     client: &reqwest::Client,
     api_key: &str,
 ) -> Result<WaitPhoneListResponse> {
-    do_get(client, api_key, &[("act", "GetWaitPhoneList")]).await
+    let mut cache = WAIT_LIST_CACHE.lock().await;
+    if let Some(since) = cache.last_request.map(|at| at.elapsed()).filter(|since| *since < WAIT_LIST_MIN_INTERVAL) {
+        if let Some((_, response)) = cache.response.as_ref().filter(|(key, _)| key == api_key) {
+            return Ok(response.clone());
+        }
+        tokio::time::sleep(WAIT_LIST_MIN_INTERVAL - since).await;
+    }
+    cache.last_request = Some(std::time::Instant::now());
+    let result: Result<WaitPhoneListResponse> = do_get(client, api_key, &[("act", "GetWaitPhoneList")]).await;
+    cache.response = result.as_ref().ok().map(|response| (api_key.to_string(), response.clone()));
+    result
 }
 
 // ─── 7. GetResultPhoneList ──────────────────────────────────────────────

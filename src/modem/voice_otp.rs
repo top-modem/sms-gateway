@@ -656,10 +656,9 @@ mod tests {
     }
 
     #[test]
-    fn dtmf_duration_follows_the_range_reported_by_the_modem() {
-        assert_eq!(Modem::vts_duration("\r\n+VTS: (0-9,*,#,A,B,C,D),(100-1000)\r\nOK\r\n"), 200);
-        assert_eq!(Modem::vts_duration("\r\n+VTS: (0-9,*,#,A,B,C,D),(1-255)\r\nOK\r\n"), 2);
-        assert_eq!(Modem::vts_duration("ERROR\r\n"), 2);
+    fn dtmf_is_sent_without_a_duration_like_the_quectel_manuals() {
+        assert_eq!(Modem::voice_dtmf_command('9').unwrap(), "AT+VTS=\"9\"\r\n");
+        assert!(Modem::voice_dtmf_command('*').is_err());
     }
 
     #[test]

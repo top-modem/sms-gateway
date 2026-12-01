@@ -465,16 +465,20 @@ fn voice_otp_message(app: Option<&str>, otp: &str) -> String {
     format!("Your {} Voice otp code: {}", app.unwrap_or("verification"), otp)
 }
 
-/// Stores a recognised voice code as an incoming SMS so it is shown, counted and uploaded
-/// to the platform exactly like a received SMS.
 async fn deliver_as_sms(modem: Arc<Modem>, sim_id: String, call_id: String, app: Option<String>, otp: String, sse: Arc<SseManager>) {
     let caller = Call::phone_of(&call_id).await.ok().flatten()
         .filter(|phone| !phone.trim().is_empty())
         .unwrap_or_else(|| "Voice OTP".to_string());
+    deliver_code_sms(modem, sim_id, call_id, caller, voice_otp_message(app.as_deref(), &otp), sse).await;
+}
+
+/// Stores a code received by call as an incoming SMS so it is shown, counted and uploaded
+/// to the platform exactly like a received SMS.
+pub(super) async fn deliver_code_sms(modem: Arc<Modem>, sim_id: String, call_id: String, contact: String, message: String, sse: Arc<SseManager>) {
     let sms = crate::db::ModemSMS {
-        contact: caller,
+        contact,
         timestamp: chrono::Local::now().naive_local(),
-        message: voice_otp_message(app.as_deref(), &otp),
+        message,
         send: false,
         sim_id,
     };
@@ -485,11 +489,11 @@ async fn deliver_as_sms(modem: Arc<Modem>, sim_id: String, call_id: String, app:
             }
         }
         Err(error) => {
-            log::error!("[Voice {}] call={} cannot store the voice code as SMS: {}", modem.com_port, call_id, error);
+            log::error!("[Voice {}] call={} cannot store the code as SMS: {}", modem.com_port, call_id, error);
             return;
         }
     }
-    log::info!("[Voice {}] call={} voice code stored as SMS {:?}; uploading to the platform", modem.com_port, call_id, sms.message);
+    log::info!("[Voice {}] call={} code stored as SMS {:?}; uploading to the platform", modem.com_port, call_id, sms.message);
     modem.upload_incoming_sms(std::slice::from_ref(&sms)).await;
 }
 

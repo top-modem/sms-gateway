@@ -1531,6 +1531,27 @@ impl FirefoxPlatformItem {
         Ok(result.map(|r| r.0))
     }
 
+    /// (item_id, item_name) the platform is waiting on for this number now; the poll worker
+    /// refreshes `updated_at` of every waiting row every few seconds.
+    pub async fn waiting_items_for_phone(phone_num: &str) -> Result<Vec<(String, Option<String>)>> {
+        let wanted = crate::phone_number::normalize_msisdn(phone_num);
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT p.item_id, p.phone_num, n.item_name FROM firefox_platform_items p \
+             LEFT JOIN firefox_item_names n ON p.item_id = n.item_id \
+             WHERE p.updated_at >= datetime('now', '-60 seconds')",
+        )
+        .fetch_all(get_pool()?)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter(|(_, phone, _)| crate::phone_number::normalize_msisdn(phone) == wanted)
+            .map(|(item_id, _, name)| (item_id, name))
+            .collect())
+    }
+
     pub async fn query_statistics() -> Result<Vec<PlatformItemStat>> {
         let pool = get_pool()?;
         let stats = sqlx::query_as::<_, PlatformItemStat>(

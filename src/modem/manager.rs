@@ -4071,16 +4071,21 @@ impl ModemManager {
         let mut current_phone: Option<String> = None;
         // Whether ATA was sent (answered); used to distinguish missed vs ended.
         let mut call_answered = false;
+        // A line read early while waiting for +CLIP after RING, handled on the next turn.
+        let mut deferred_line: Option<String> = None;
 
         info!("[URC {}] handler started", sim_id);
 
         loop {
-            let line = match rx.recv().await {
+            let line = match deferred_line.take() {
                 Some(l) => l,
-                None => {
-                    info!("[URC {}] channel closed, handler exiting", sim_id);
-                    break;
-                }
+                None => match rx.recv().await {
+                    Some(l) => l,
+                    None => {
+                        info!("[URC {}] channel closed, handler exiting", sim_id);
+                        break;
+                    }
+                },
             };
 
             let mut line = line.trim().to_string();
@@ -4140,6 +4145,50 @@ impl ModemManager {
                             call_answered = false;
                             *modem.inbound_call_id.lock().await = Some(id.clone());
                             modem.inbound_call_answered.store(false, Ordering::SeqCst);
+                            if current_phone.is_none() {
+                                // +CLIP follows RING; routing needs the caller number.
+                                if let Ok(Some(next)) = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await {
+                                    let next = next.trim().to_string();
+                                    match Modem::parse_clip(&next) {
+                                        Some(phone) => {
+                                            if let Err(e) = Call::update_phone(&id, &phone).await {
+                                                error!("[URC {}] failed to update phone on call {}: {}", sim_id, id, e);
+                                            }
+                                            sse.send_call_event(CallEvent {
+                                                event_type: "incoming_call".into(),
+                                                sim_id: sim_id.clone(),
+                                                call_id: id.clone(),
+                                                phone: Some(phone.clone()),
+                                                direction: "inbound".into(),
+                                            });
+                                            current_phone = Some(phone);
+                                        }
+                                        None => deferred_line = Some(next),
+                                    }
+                                }
+                            }
+                            let waiting = super::flash_call::waiting_for(&sim_id).await;
+                            if waiting == super::flash_call::WaitingFor::Viber {
+                                let caller = match current_phone.clone() {
+                                    Some(phone) => Some(phone),
+                                    None => modem.read_clcc_caller_number().await.ok().flatten(),
+                                };
+                                match caller.as_deref().and_then(super::flash_call::viber_code) {
+                                    Some(code) => {
+                                        info!("[URC {}] Viber flash call {} from {:?}: code {}, not answering", sim_id, id, caller, code);
+                                        tokio::spawn(super::flash_call::deliver_viber_code(modem.clone(), sim_id.clone(),
+                                            id.clone(), caller.unwrap_or_default(), code, sse.clone()));
+                                    }
+                                    None => log::warn!("[URC {}] number waits for Viber but call {} has no caller number ({:?}); not answering", sim_id, id, caller),
+                                }
+                                continue;
+                            }
+                            let voice_port = crate::transcribe::VoiceOtpSettings::load().await
+                                .is_ok_and(|settings| settings.handles(&modem.com_port));
+                            if voice_port && waiting == super::flash_call::WaitingFor::Nothing {
+                                info!("[URC {}] call {} from {:?}: number is not on the platform waiting list, not answering", sim_id, id, current_phone);
+                                continue;
+                            }
                             // Check if auto-answer is enabled
                             let should_auto_answer = transcribe_cfg
                                 .as_ref()

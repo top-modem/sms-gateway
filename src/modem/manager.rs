@@ -2860,6 +2860,29 @@ impl ModemManager {
                 demotions.len()
             );
         }
+        // SMS kept in module memory stay on the port after its SIM changes; the next SIM
+        // must not be credited with them, so they are saved for the leaving SIM first.
+        let flushes = FuturesUnordered::new();
+        for (iccid, com_port, probed_modem) in &demotions {
+            let device_cfg = self.devices.iter().find(|d| &d.com_port == com_port);
+            let storage = device_cfg.and_then(|d| d.sms_storage).or(self.default_sms_storage);
+            if matches!(storage, Some(crate::config::SmsStorage::ME | crate::config::SmsStorage::MT)) {
+                let modem = probed_modem.clone();
+                let (iccid, com_port) = (iccid.clone(), com_port.clone());
+                flushes.push(async move {
+                    match tokio::time::timeout(Duration::from_secs(15), modem.take_stored_sms()).await {
+                        Ok(Ok((sms_list, _))) if !sms_list.is_empty() => {
+                            info!("[recheck] Saved {} SMS left in module memory on {} for leaving SIM {}", sms_list.len(), com_port, iccid);
+                            modem.upload_incoming_sms(&sms_list).await;
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => log::warn!("[recheck] Cannot read module SMS on {} for leaving SIM {}: {}", com_port, iccid, error),
+                        Err(_) => log::warn!("[recheck] Reading module SMS on {} for leaving SIM {} timed out", com_port, iccid),
+                    }
+                });
+            }
+        }
+        flushes.collect::<Vec<()>>().await;
         for (iccid, com_port, probed_modem) in demotions {
             log::info!("[recheck] Demoting modem {} on {}", iccid, com_port);
             let baud_rate = probed_modem.baud_rate;

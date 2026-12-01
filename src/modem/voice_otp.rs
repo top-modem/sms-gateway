@@ -55,7 +55,7 @@ trait CallIo: Sync {
     fn stop(&self) -> impl Future<Output = Result<()>> + Send;
     fn download(&self, filename: &str) -> impl Future<Output = Result<Vec<u8>>> + Send;
     fn delete(&self, filename: &str) -> impl Future<Output = ()> + Send;
-    fn transcribe(&self, audio: &[u8]) -> impl Future<Output = Result<String>> + Send;
+    fn transcribe(&self, audio: &[u8], priority: crate::aliyun_asr::Priority) -> impl Future<Output = Result<String>> + Send;
     fn save_audio(&self, audio: &[u8], prompt: bool) -> impl Future<Output = Result<()>> + Send;
     fn progress(&self, progress: &VoiceOtpProgress) -> impl Future<Output = Result<()>> + Send;
     fn dtmf(&self, digit: char) -> impl Future<Output = Result<()>> + Send;
@@ -113,9 +113,9 @@ impl CallIo for LocalCall {
         let _ = self.modem.send_command(&format!("AT+QFDEL=\"{}\"\r\n", filename)).await;
     }
 
-    async fn transcribe(&self, audio: &[u8]) -> Result<String> {
+    async fn transcribe(&self, audio: &[u8], priority: crate::aliyun_asr::Priority) -> Result<String> {
         let started = std::time::Instant::now();
-        let text = crate::aliyun_asr::transcribe(audio, &self.config.ffmpeg_exe).await?;
+        let text = crate::aliyun_asr::transcribe(audio, &self.config.ffmpeg_exe, priority).await?;
         log::info!("[Voice {}] Aliyun recognition took {} ms for {} bytes: {:?}",
             self.modem.com_port, started.elapsed().as_millis(), audio.len(), text);
         Ok(crate::transcribe::normalize_voice_brand(&text))
@@ -303,7 +303,7 @@ async fn run(
         if last { break; }
         if prompt_audio.is_empty() { continue; }
         state(io, progress, "transcribing_prompt").await?;
-        match survives_hangup(io.transcribe(&prompt_audio), cancel, deadline).await {
+        match survives_hangup(io.transcribe(&prompt_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await {
             Ok(text) => {
                 if let Ok(VoicePrompt::PressDigit(digit)) = crate::transcribe::parse_voice_prompt(&text, settings.otp_length) {
                     record_prompt_readings(progress, &text);
@@ -327,7 +327,7 @@ async fn run(
         Ok(VoicePrompt::PressDigit(digit))
     } else {
         state(io, progress, "transcribing_prompt").await?;
-        let prompt_text = survives_hangup(io.transcribe(&prompt_audio), cancel, deadline).await?;
+        let prompt_text = survives_hangup(io.transcribe(&prompt_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
         record_prompt_readings(progress, &prompt_text);
         state(io, progress, "checking_prompt").await?;
         crate::transcribe::parse_voice_prompt(&prompt_text, settings.otp_length)
@@ -377,7 +377,7 @@ async fn run(
             let code_audio = io.download(code_file).await?;
             io.save_audio(&code_audio, false).await?;
             state(io, progress, "transcribing_code").await?;
-            let code_text = cancellable(io.transcribe(&code_audio), cancel, deadline).await?;
+            let code_text = cancellable(io.transcribe(&code_audio, crate::aliyun_asr::Priority::Background), cancel, deadline).await?;
             progress.code_transcript = Some(code_text.clone());
             if progress.app.is_none() {
                 // Only WhatsApp uses the two-step "press a key, then hear the code" call.
@@ -545,7 +545,7 @@ mod tests {
             Ok(vec![1])
         }
         async fn delete(&self, filename: &str) { self.note(format!("delete:{filename}")); }
-        async fn transcribe(&self, _audio: &[u8]) -> Result<String> { self.note("transcribe".into()); self.transcripts.lock().unwrap().pop_front().context("missing fake transcript") }
+        async fn transcribe(&self, _audio: &[u8], _priority: crate::aliyun_asr::Priority) -> Result<String> { self.note("transcribe".into()); self.transcripts.lock().unwrap().pop_front().context("missing fake transcript") }
         async fn save_audio(&self, _audio: &[u8], _prompt: bool) -> Result<()> { Ok(()) }
         async fn progress(&self, _progress: &VoiceOtpProgress) -> Result<()> { Ok(()) }
         async fn dtmf(&self, digit: char) -> Result<()> {

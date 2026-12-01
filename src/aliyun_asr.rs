@@ -181,8 +181,49 @@ async fn access_token(settings: &AliyunAsrSettings) -> Result<String> {
     Ok(token.to_string())
 }
 
+/// Prompt recognitions decide the key to press before the IVR hangs up (~15 s after answer);
+/// recognitions of finished calls can wait for them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Priority {
+    Urgent,
+    Background,
+}
+
+static URGENT_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Keeps a voice OTP code recognition inside its 60 s call deadline.
+const BACKGROUND_MAX_WAIT: Duration = Duration::from_secs(20);
+
+struct UrgentGuard;
+
+impl UrgentGuard {
+    fn enter() -> Self {
+        URGENT_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        UrgentGuard
+    }
+}
+
+impl Drop for UrgentGuard {
+    fn drop(&mut self) {
+        URGENT_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+async fn wait_for_urgent(max_wait: Duration) {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    while URGENT_RUNNING.load(std::sync::atomic::Ordering::SeqCst) > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Recognise a short (<60 s) recording with the Aliyun 一句话识别 RESTful API.
-pub(crate) async fn transcribe(amr_bytes: &[u8], ffmpeg_exe: &str) -> Result<String> {
+pub(crate) async fn transcribe(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority) -> Result<String> {
+    let _urgent = match priority {
+        Priority::Urgent => Some(UrgentGuard::enter()),
+        Priority::Background => {
+            wait_for_urgent(BACKGROUND_MAX_WAIT).await;
+            None
+        }
+    };
     let settings = AliyunAsrSettings::load().await?;
     if !settings.ready() {
         bail!("Aliyun ASR is not configured (AppKey and token or AccessKey required)");
@@ -351,6 +392,20 @@ async fn recognize_format(settings: &AliyunAsrSettings, audio: Vec<u8>, format: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn background_recognition_waits_for_running_prompt_recognitions() {
+        let urgent = UrgentGuard::enter();
+        let waiting = tokio::spawn(wait_for_urgent(Duration::from_secs(5)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!waiting.is_finished());
+        drop(urgent);
+        tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap().unwrap();
+        let started = std::time::Instant::now();
+        let _stuck = UrgentGuard::enter();
+        wait_for_urgent(Duration::from_millis(100)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn pop_signature_matches_aliyun_documented_example() {

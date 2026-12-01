@@ -4356,7 +4356,7 @@ impl ModemManager {
                                         tokio::spawn(async move {
                                             info!("[URC {}] transcribing recording for call {}", sim_id_c, call_id_c);
                                             let t = std::time::Instant::now();
-                                            match crate::aliyun_asr::transcribe(&data_c, &cfg_c.ffmpeg_exe).await {
+                                            match crate::aliyun_asr::transcribe(&data_c, &cfg_c.ffmpeg_exe, crate::aliyun_asr::Priority::Background).await {
                                                 Ok(text) => {
                                                     info!("[URC {}] transcript ({:.1}s): {}", sim_id_c, t.elapsed().as_secs_f64(), text);
                                                     if let Err(e) = Call::save_transcript(&call_id_c, &text).await {

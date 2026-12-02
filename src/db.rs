@@ -2134,7 +2134,8 @@ pub async fn clear_sim_platform(platform: &str, sim_ids: Option<&[String]>, coun
         }
         separated.push_unseparated(")");
     }
-    query.build().execute(get_pool()?).await?;
+    let removed = query.build().execute(get_pool()?).await?.rows_affected();
+    log::info!("[platform] cleared {} upload mark(s) on {} (sims={:?}, country={:?})", removed, platform, sim_ids.map(|ids| ids.len()), country_id);
     sync_sim_country_codes().await
 }
 

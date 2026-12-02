@@ -334,6 +334,32 @@ async fn run(
     };
     let instruction = match instruction {
         Ok(instruction) => instruction,
+        Err(error) if !remote_ended && !asks_for_key(progress.prompt_transcript.as_deref()) && io.active().await.is_ok() => {
+            // Some IVRs (e.g. Viber) read the code instead of naming a key: record the repeat and read it.
+            state(io, progress, "recording_code").await?;
+            io.record(code_file).await?;
+            match cancellable(async { tokio::time::sleep(Duration::from_secs(settings.code_seconds)).await; Ok(()) }, cancel, deadline).await {
+                Ok(()) => {
+                    io.stop().await?;
+                    state(io, progress, "hanging_up").await?;
+                    io.hangup().await?;
+                }
+                Err(error) if error.is::<RemoteCallEnded>() => io.finish_remote_recording().await?,
+                Err(error) => return Err(error),
+            }
+            state(io, progress, "downloading_code").await?;
+            let code_audio = io.download(code_file).await?;
+            io.save_audio(&code_audio, false).await?;
+            state(io, progress, "transcribing_code").await?;
+            let code_text = survives_hangup(io.transcribe(&code_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
+            progress.code_transcript = Some(code_text.clone());
+            let both = format!("{} {}", progress.prompt_transcript.as_deref().unwrap_or(""), code_text);
+            let otp = spoken_code(&code_text, settings.otp_length).or_else(|_| spoken_code(&both, settings.otp_length))
+                .with_context(|| format!("No press instruction ({}) and no spoken code", error))?;
+            progress.app = crate::transcribe::detect_voice_app(&both);
+            progress.otp = Some(otp);
+            return state(io, progress, "completed").await;
+        }
         Err(error) => {
             let reason = format!("No clear press instruction: {}", error);
             progress.error = Some(reason.clone());
@@ -403,6 +429,12 @@ pub(super) enum CallMode {
 /// Callers the platform is not waiting on: record the first seconds, hang up and transcribe,
 /// without pressing any key.
 const LISTEN_ONLY: Duration = Duration::from_secs(10);
+
+/// A prompt that names no key is an IVR reading out the code, not asking to press one.
+fn asks_for_key(prompt: Option<&str>) -> bool {
+    let prompt = prompt.unwrap_or("").to_lowercase();
+    prompt.trim().is_empty() || prompt.contains("press") || prompt.contains('按')
+}
 
 /// Spoken codes differ in length between apps; the configured length is preferred.
 fn spoken_code(text: &str, preferred: usize) -> Result<String> {
@@ -652,6 +684,23 @@ mod tests {
         assert_eq!(events.iter().filter(|event| event.starts_with("dtmf:")).count(), 1);
         assert!(events.iter().position(|event| event == "record:code.amr").unwrap() < events.iter().position(|event| event == "dtmf:5").unwrap());
         assert!(events.iter().position(|event| event == "hangup").unwrap() < events.iter().position(|event| event == "download:code.amr").unwrap());
+    }
+
+    #[tokio::test]
+    async fn spoken_code_without_key_is_read_from_the_repeat() {
+        let io = FakeCall::new(&[
+            "Please send your inactivation code for three zero two I.",
+            "I repeat, four, three, zero, two. I repeat.",
+        ]);
+        let (_sender, receiver) = oneshot::channel();
+        let (_user_sender, mut cancellation) = VoiceCancellation::for_test(receiver);
+        let mut progress = VoiceOtpProgress::default();
+        run(&io, &settings(), &mut progress, &mut cancellation, "prompt.amr", "code.amr").await.unwrap();
+        assert_eq!(progress.otp.as_deref(), Some("4302"));
+        assert_eq!(progress.state, "completed");
+        let events = io.events.lock().unwrap();
+        assert!(events.iter().all(|event| !event.starts_with("dtmf:")));
+        assert!(events.iter().any(|event| event == "record:code.amr"));
     }
 
     #[tokio::test]

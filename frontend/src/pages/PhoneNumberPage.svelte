@@ -355,7 +355,9 @@
     if (ussdTargets.length === 0) return;
     ussdRunning = true;
     try {
-      await apiClient.sendUssdBatch(ussdCode.trim(), ussdTargets, ussdAuto);
+      // Auto with every port selected means all ports, so SIMs inserted later are included.
+      const ports = ussdAuto && ussdTargets.length === emptySims.length ? [] : ussdTargets;
+      await apiClient.sendUssdBatch(ussdCode.trim(), ports, ussdAuto);
       startPolling();
     } catch (e) {
       error = e?.data?.error ?? e?.message ?? $t('err_upload_failed');

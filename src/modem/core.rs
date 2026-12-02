@@ -1675,19 +1675,6 @@ impl Modem {
             log::warn!("[{}] Failed to read platform uploads: {}", sim_id, e);
             Vec::new()
         });
-        let mut targets = Vec::new();
-        for account in crate::platform::enabled_accounts().await {
-            if let Some((_, country_id)) = uploads.iter().find(|(platform, _)| platform == account.platform.id()) {
-                targets.push((account, country_id.clone()));
-            }
-        }
-        if targets.is_empty() {
-            log::warn!(
-                "[{}] Skipping SMS upload: number {} is not uploaded to any enabled platform (e.g. removed on exit and not uploaded again)",
-                sim_id, phone_num
-            );
-            return;
-        }
         let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build() {
             Ok(client) => client,
             Err(e) => {
@@ -1695,22 +1682,38 @@ impl Modem {
                 return;
             }
         };
-        if targets.len() > 1 {
-            let mut waiting = Vec::new();
-            for (account, country_id) in &targets {
-                if wait_list_items_for_phone(&client, account, &phone_num).await.is_some_and(|items| !items.is_empty()) {
-                    waiting.push((account.clone(), country_id.clone()));
+        // The waiting list is the platform's truth: a number can still be on a platform after
+        // the local upload mark was cleared (exit removal runs in the platform's background).
+        let mut marked = Vec::new();
+        let mut waiting = Vec::new();
+        for account in crate::platform::enabled_accounts().await {
+            let mark = uploads.iter().find(|(platform, _)| platform == account.platform.id()).map(|(_, country)| country.clone());
+            let rows = wait_list_items_for_phone(&client, &account, &phone_num).await.unwrap_or_default();
+            if let Some(country_id) = rows.iter().map(|(_, country)| country.clone()).find(|c| !c.is_empty()).or_else(|| mark.clone()).filter(|_| !rows.is_empty()) {
+                if mark.is_none() {
+                    log::info!("[{}] {} waits for {} although it is not marked as uploaded there", sim_id, account.platform.name(), phone_num);
                 }
+                waiting.push((account.clone(), country_id));
             }
-            if !waiting.is_empty() {
-                targets = waiting;
-            } else {
-                // Nobody waits now (order just finished or list unreachable): use the platform of the latest order.
-                let recent = crate::db::FirefoxPlatformItem::recent_platforms_for_phone(&phone_num).await.unwrap_or_default();
-                if let Some(latest) = recent.first() {
-                    if targets.iter().any(|(account, _)| account.platform.id() == latest) {
-                        targets.retain(|(account, _)| account.platform.id() == latest);
-                    }
+            if let Some(country_id) = mark {
+                marked.push((account, country_id));
+            }
+        }
+        let from_wait_list = !waiting.is_empty();
+        let mut targets = if from_wait_list { waiting } else { marked };
+        if targets.is_empty() {
+            log::warn!(
+                "[{}] Skipping SMS upload: number {} is neither uploaded to nor awaited by any enabled platform",
+                sim_id, phone_num
+            );
+            return;
+        }
+        if targets.len() > 1 && !from_wait_list {
+            // Nobody waits now (order just finished or list unreachable): use the platform of the latest order.
+            let recent = crate::db::FirefoxPlatformItem::recent_platforms_for_phone(&phone_num).await.unwrap_or_default();
+            if let Some(latest) = recent.first() {
+                if targets.iter().any(|(account, _)| account.platform.id() == latest) {
+                    targets.retain(|(account, _)| account.platform.id() == latest);
                 }
             }
         }
@@ -1730,8 +1733,8 @@ impl Modem {
     ) {
                                             let sms_list = sms_list.to_vec();
                                         {
-                                            let wait_list_item_ids: Vec<String> =
-                                                wait_list_items_for_phone(client, api_key, phone_num).await.unwrap_or_default();
+                                            let wait_list_item_ids: Vec<String> = wait_list_items_for_phone(client, api_key, phone_num).await
+                                                .unwrap_or_default().into_iter().map(|(item_id, _)| item_id).collect();
 
                                             let recent_item_ids = match crate::db::FirefoxPlatformItem::recent_items_for_phone(&phone_num, 5).await {
                                                 Ok(v) => v,
@@ -4618,8 +4621,8 @@ const USSD_REPLY_SECS: u64 = 60;
 const USSD_SETTLE_SECS: u64 = 5;
 const USSD_ATTEMPTS_ON_2G: u32 = 2;
 
-/// Item ids the platform waits for on this phone; None when the waiting list cannot be read.
-async fn wait_list_items_for_phone(client: &reqwest::Client, account: &crate::platform::Account, phone: &str) -> Option<Vec<String>> {
+/// (item id, country id) the platform waits for on this phone; None when the waiting list cannot be read.
+async fn wait_list_items_for_phone(client: &reqwest::Client, account: &crate::platform::Account, phone: &str) -> Option<Vec<(String, String)>> {
     fn normalize(phone: &str) -> String {
         phone.chars().filter(|c| c.is_ascii_digit()).collect::<String>().trim_start_matches('0').to_string()
     }
@@ -4634,10 +4637,14 @@ async fn wait_list_items_for_phone(client: &reqwest::Client, account: &crate::pl
     let rows = response.data.and_then(|data| data.as_array().cloned()).unwrap_or_default();
     Some(rows.iter()
         .filter(|row| row.get("Phone_Num").and_then(|v| v.as_str()).is_some_and(|p| !wanted.is_empty() && normalize(p) == wanted))
-        .filter_map(|row| match row.get("Item_ID")? {
-            serde_json::Value::String(id) => Some(id.trim().to_string()).filter(|id| !id.is_empty()),
-            serde_json::Value::Number(id) => Some(id.to_string()),
-            _ => None,
+        .filter_map(|row| {
+            let item_id = match row.get("Item_ID")? {
+                serde_json::Value::String(id) => Some(id.trim().to_string()).filter(|id| !id.is_empty())?,
+                serde_json::Value::Number(id) => id.to_string(),
+                _ => return None,
+            };
+            let country_id = row.get("Country_ID").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            Some((item_id, country_id))
         })
         .collect())
 }

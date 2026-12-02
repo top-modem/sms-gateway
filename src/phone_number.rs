@@ -449,36 +449,39 @@ where
 }
 
 /// Send a USSD code on 2G to Vodafone SIMs without a phone number, then return them to 4G. With
-/// `auto`, rounds repeat until every selected Vodafone SIM has a number or the task is stopped:
-/// a SIM without a number is useless.
+/// `auto`, rounds repeat until the task is stopped: SIMs inserted later are picked up too.
 pub async fn ussd_batch(mm: Arc<ModemManager>, task: TaskHandle, code: String, com_ports: Vec<String>, auto: bool) {
     const AUTO_ROUND_PAUSE_SECS: u64 = 10;
+    const IDLE_CHECK_SECS: u64 = 5;
     // A port without 2G coverage must not hold the round; it is tried again next round.
     let max_wait = auto.then_some(Duration::from_secs(180));
     let mut round = 1;
-    loop {
+    'rounds: loop {
         ussd_round(mm.clone(), task.clone(), &code, com_ports.clone(), max_wait).await;
         if !auto || task.read().await.cancel_requested {
             break;
         }
-        let pending = ussd_pending(&mm, &com_ports).await;
-        if pending == 0 {
-            break;
-        }
-        let mut cancelled = false;
-        for remaining in (1..=AUTO_ROUND_PAUSE_SECS).rev() {
-            {
-                let mut t = task.write().await;
-                if t.cancel_requested {
-                    cancelled = true;
-                    break;
-                }
-                t.current = format!("自动取号：第 {} 轮完成，还有 {} 个端口无号码，{} 秒后继续", round, pending, remaining);
+        let mut waited = 0;
+        loop {
+            let pending = ussd_pending(&mm, &com_ports).await;
+            if waited >= AUTO_ROUND_PAUSE_SECS && pending > 0 {
+                break;
             }
-            sleep(Duration::from_secs(1)).await;
-        }
-        if cancelled {
-            break;
+            for _ in 0..IDLE_CHECK_SECS {
+                {
+                    let mut t = task.write().await;
+                    if t.cancel_requested {
+                        break 'rounds;
+                    }
+                    t.current = if pending > 0 {
+                        format!("自动取号：第 {} 轮完成，还有 {} 个端口无号码，{} 秒后继续", round, pending, AUTO_ROUND_PAUSE_SECS.saturating_sub(waited))
+                    } else {
+                        format!("自动取号：第 {} 轮完成，所有沃达丰卡已有号码，等待新插入的 SIM 卡", round)
+                    };
+                }
+                sleep(Duration::from_secs(1)).await;
+                waited += 1;
+            }
         }
         round += 1;
     }

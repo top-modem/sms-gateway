@@ -55,6 +55,10 @@ fn country_for_imsi(imsi: Option<&str>) -> Option<&'static str> {
     }
 }
 
+fn com_port_number(com_name: &str) -> u32 {
+    com_name.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(u32::MAX)
+}
+
 pub struct UploadOutcome {
     pub uploaded_count: usize,
     pub batch_ids: Vec<String>,
@@ -88,6 +92,8 @@ pub async fn upload_sim_numbers(
     if phones.is_empty() {
         anyhow::bail!("None of the selected SIM cards have a valid phone number");
     }
+    // The platform lists numbers in upload order: send them COM1, COM2, … COM128.
+    phones.sort_by_key(|entry| com_port_number(&entry.com_name));
     let platform = account.platform;
     let results = firefox_api::upload_phone_batch(client, account, country_id, &phones).await?;
     for result in &results {

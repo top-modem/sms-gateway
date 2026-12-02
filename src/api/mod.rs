@@ -347,7 +347,8 @@ pub async fn run_api(
         .route("/settings/welcome-sms-sync", get(get_welcome_sms_sync).put(set_welcome_sms_sync))
         .route("/settings/worldcode-auto-upload", get(get_worldcode_auto_upload).put(set_worldcode_auto_upload))
         .route("/platforms", get(list_platforms))
-        .route("/platforms/active", post(set_active_platform))
+        .route("/platforms/{id}/enabled", post(set_platform_enabled))
+        .route("/platforms/{id}/device-id", put(set_platform_device_id))
         .route("/platforms/{id}/key", put(set_platform_key))
         .route("/platforms/{id}/test", post(test_platform_key))
         .route("/settings/voice-otp", get(get_voice_otp_settings).put(set_voice_otp_settings).with_state(modem_manager.clone()))
@@ -2744,9 +2745,16 @@ async fn list_platforms() -> Response {
             "name": platform.name(),
             "api_base": platform.api_base(),
             "api_key": platform.api_key().await.unwrap_or_default(),
+            "enabled": crate::platform::is_enabled(platform),
+            "device_id": platform.device_id().await.unwrap_or_default(),
+            "device_id_editable": platform.device_id_editable(),
         }));
     }
-    Json(json!({ "active": crate::platform::active().id(), "platforms": platforms })).into_response()
+    let mut sim_platforms: HashMap<String, Vec<String>> = HashMap::new();
+    for (sim_id, platform) in crate::db::all_sim_platforms().await.unwrap_or_default() {
+        sim_platforms.entry(sim_id).or_default().push(platform);
+    }
+    Json(json!({ "platforms": platforms, "sim_platforms": sim_platforms })).into_response()
 }
 
 fn platform_from_path(id: &str) -> Result<crate::platform::Platform, Response> {
@@ -2771,65 +2779,80 @@ async fn test_platform_key(Path(id): Path<String>) -> Response {
         Ok(platform) => platform,
         Err(response) => return response,
     };
-    let Some(api_key) = platform.api_key().await else {
+    let Some(account) = crate::platform::Account::load(platform).await else {
         return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "API key not configured"}))).into_response();
     };
     let client = match reqwest::Client::builder().timeout(Duration::from_secs(15)).build() {
         Ok(client) => client,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": e.to_string()}))).into_response(),
     };
-    match firefox_api::check_key(&client, platform, &api_key).await {
+    match firefox_api::check_key(&client, &account).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"ok": false, "error": format!("{:#}", e)}))).into_response(),
     }
 }
 
 #[derive(Deserialize)]
-struct SetActivePlatformRequest {
-    platform: String,
-    /// Delete every number from the platform being left, so orders are not taken there any more.
-    #[serde(default)]
-    remove_from_old: bool,
+struct SetDeviceIdRequest {
+    device_id: String,
 }
 
-async fn set_active_platform(Json(request): Json<SetActivePlatformRequest>) -> Response {
-    let platform = match platform_from_path(&request.platform) {
+async fn set_platform_device_id(Path(id): Path<String>, Json(request): Json<SetDeviceIdRequest>) -> Response {
+    let platform = match platform_from_path(&id) {
         Ok(platform) => platform,
         Err(response) => return response,
     };
-    let previous = crate::platform::active();
-    if platform == previous {
-        return Json(json!({"active": platform.id(), "removed_from_old": false})).into_response();
+    match crate::platform::set_device_id(platform, &request.device_id).await {
+        Ok(()) => Json(json!({"device_id": request.device_id.trim()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetPlatformEnabledRequest {
+    enabled: bool,
+    /// When turning a platform off, delete every number from it so no more orders come in.
+    #[serde(default)]
+    remove_numbers: bool,
+}
+
+async fn set_platform_enabled(Path(id): Path<String>, Json(request): Json<SetPlatformEnabledRequest>) -> Response {
+    let platform = match platform_from_path(&id) {
+        Ok(platform) => platform,
+        Err(response) => return response,
+    };
+    let account = crate::platform::Account::load(platform).await;
+    if request.enabled && account.is_none() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{}: API key not configured", platform.name())}))).into_response();
     }
     let mut removed = false;
-    if request.remove_from_old {
-        if let Some(api_key) = previous.api_key().await {
+    if !request.enabled && request.remove_numbers {
+        if let Some(account) = &account {
             let client = match reqwest::Client::builder().timeout(Duration::from_secs(15)).build() {
                 Ok(client) => client,
                 Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
             };
-            match firefox_api::delete_phone_all(&client, &api_key).await {
+            match firefox_api::delete_phone_all(&client, account).await {
                 Ok(response) if response.code == "1" => removed = true,
                 Ok(response) => return (StatusCode::BAD_GATEWAY, Json(json!({
-                    "error": format!("{} refused to delete the numbers: {}", previous.name(), response.data.unwrap_or_default())
+                    "error": format!("{} refused to delete the numbers: {}", platform.name(), response.data.unwrap_or_default())
                 }))).into_response(),
                 Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({
-                    "error": format!("Deleting the numbers from {} failed: {:#}", previous.name(), e)
+                    "error": format!("Deleting the numbers from {} failed: {:#}", platform.name(), e)
                 }))).into_response(),
             }
         }
     }
-    // The saved country marks a SIM as uploaded to the active platform.
-    if let Ok(cards) = SimCard::query_all().await {
-        for mut card in cards.into_iter().filter(|card| card.country_code.is_some()) {
-            let _ = card.update_country_code(None).await;
+    if !request.enabled {
+        if let Err(e) = crate::db::clear_sim_platform(platform.id(), None, None).await {
+            log::warn!("[platform] cannot clear upload marks of {}: {}", platform.name(), e);
         }
     }
-    if let Err(e) = crate::platform::set_active(platform).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Failed to save the active platform: {}", e)}))).into_response();
+    if let Err(e) = crate::platform::set_enabled(platform, request.enabled).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Failed to save: {}", e)}))).into_response();
     }
-    log::info!("[platform] switched from {} to {} (numbers removed from old: {})", previous.name(), platform.name(), removed);
-    Json(json!({"active": platform.id(), "removed_from_old": removed})).into_response()
+    log::info!("[platform] {} {} (numbers removed: {})", platform.name(), if request.enabled { "enabled" } else { "disabled" }, removed);
+    Json(json!({"enabled": request.enabled, "removed": removed})).into_response()
 }
 
 async fn get_worldcode_auto_upload() -> Response {
@@ -2887,6 +2910,9 @@ async fn get_firefox_countries() -> Response {
 struct FirefoxUploadRequest {
     sim_ids: Vec<String>,
     country_id: String,
+    /// Platform ids to upload to; empty means every enabled platform.
+    #[serde(default)]
+    platforms: Vec<String>,
 }
 
 async fn firefox_upload(
@@ -2935,8 +2961,12 @@ async fn firefox_upload(
             .into_response();
     }
 
-    let (api_key, client) = match get_firefox_client().await {
-        Ok(v) => v,
+    let accounts = match selected_accounts(&request.platforms).await {
+        Ok(accounts) => accounts,
+        Err(e) => return e,
+    };
+    let client = match http_client() {
+        Ok(client) => client,
         Err(e) => return e,
     };
 
@@ -2953,45 +2983,85 @@ async fn firefox_upload(
     };
 
     let cards: Vec<SimCard> = sim_cards.into_iter().filter(|card| request.sim_ids.contains(&card.id)).collect();
-    match crate::platform_auto::upload_sim_numbers(&modem_manager, &client, &api_key, country_id, cards).await {
-        Ok(outcome) => (
-            StatusCode::OK,
-            Json(json!({
-                "message": "Upload completed",
-                "uploaded_count": outcome.uploaded_count,
-                "batch_ids": outcome.batch_ids,
-                "results": outcome.responses,
-            })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": format!("Upload failed: {}", e)})),
-        )
-            .into_response(),
+    let mut uploaded_count = 0;
+    let mut batch_ids = Vec::new();
+    let mut results = Vec::new();
+    let mut per_platform = Vec::new();
+    for account in &accounts {
+        let platform = account.platform;
+        match crate::platform_auto::upload_sim_numbers(&modem_manager, &client, account, country_id, cards.clone()).await {
+            Ok(outcome) => {
+                uploaded_count = uploaded_count.max(outcome.uploaded_count);
+                batch_ids.extend(outcome.batch_ids.iter().cloned());
+                let rejected = outcome.responses.iter().find(|r| r.code != "1").and_then(|r| r.data.clone());
+                per_platform.push(json!({"platform": platform.id(), "name": platform.name(), "ok": rejected.is_none(),
+                    "error": rejected, "batch_ids": outcome.batch_ids}));
+                results.extend(outcome.responses);
+            }
+            Err(e) => per_platform.push(json!({"platform": platform.id(), "name": platform.name(), "ok": false, "error": format!("{:#}", e)})),
+        }
     }
+    if per_platform.iter().all(|p| p["ok"] == false) {
+        let errors: Vec<String> = per_platform.iter()
+            .map(|p| format!("{}: {}", p["name"].as_str().unwrap_or(""), p["error"].as_str().unwrap_or("")))
+            .collect();
+        return (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Upload failed: {}", errors.join("; ")), "platforms": per_platform}))).into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "message": "Upload completed",
+            "uploaded_count": uploaded_count,
+            "batch_ids": batch_ids,
+            "results": results,
+            "platforms": per_platform,
+        })),
+    )
+        .into_response()
 }
 
-// ─── Helper: read api key + build http client ────────────────────────────
+// ─── Helper: platform account + http client ────────────────────────────
 
-async fn get_firefox_client() -> Result<(String, reqwest::Client), Response> {
-    let api_key = AppSetting::get(crate::platform::active().key_setting())
-        .await
-        .map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Failed to read API key: {}", e)}))).into_response()
-        })?
-        .ok_or_else(|| {
-            (StatusCode::BAD_REQUEST, Json(json!({"error": "Firefox API key not configured"}))).into_response()
-        })?;
-
-    let client = reqwest::Client::builder()
+fn http_client() -> Result<reqwest::Client, Response> {
+    reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Failed to build HTTP client: {}", e)}))).into_response()
-        })?;
+        })
+}
 
-    Ok((api_key, client))
+/// The named platforms (must have a key), or every enabled platform with a key.
+async fn selected_accounts(ids: &[String]) -> Result<Vec<crate::platform::Account>, Response> {
+    let mut accounts = Vec::new();
+    if ids.is_empty() {
+        accounts = crate::platform::enabled_accounts().await;
+    } else {
+        for id in ids {
+            let platform = platform_from_path(id)?;
+            let account = crate::platform::Account::load(platform).await.ok_or_else(|| {
+                (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{}: API key not configured", platform.name())}))).into_response()
+            })?;
+            accounts.push(account);
+        }
+    }
+    if accounts.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "No platform is enabled with an API key"}))).into_response());
+    }
+    Ok(accounts)
+}
+
+/// One platform: the named one, else the first enabled platform with a key.
+async fn get_firefox_client(platform: Option<&str>) -> Result<(crate::platform::Account, reqwest::Client), Response> {
+    let ids: Vec<String> = platform.map(|id| vec![id.to_string()]).unwrap_or_default();
+    let account = selected_accounts(&ids).await?.remove(0);
+    Ok((account, http_client()?))
+}
+
+#[derive(Deserialize, Default)]
+struct PlatformSelector {
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 // ─── 5. PhoneBatchResult ─────────────────────────────────────────────────
@@ -2999,6 +3069,8 @@ async fn get_firefox_client() -> Result<(String, reqwest::Client), Response> {
 #[derive(Deserialize)]
 struct FirefoxBatchStatusRequest {
     batch_id: String,
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 async fn firefox_batch_status(Json(request): Json<FirefoxBatchStatusRequest>) -> Response {
@@ -3006,8 +3078,13 @@ async fn firefox_batch_status(Json(request): Json<FirefoxBatchStatusRequest>) ->
     if batch_id.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Batch ID is required"}))).into_response();
     }
+    // A batch recorded locally knows its platform.
+    let platform = match request.platform {
+        Some(platform) => Some(platform),
+        None => crate::db::FirefoxBatchUpload::query_by_batch_id(&batch_id).await.ok().flatten().map(|upload| upload.platform),
+    };
 
-    let (api_key, client) = match get_firefox_client().await {
+    let (api_key, client) = match get_firefox_client(platform.as_deref()).await {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -3036,6 +3113,8 @@ async fn firefox_batch_uploads() -> Response {
 #[derive(Deserialize)]
 struct FirefoxDeleteBatchRequest {
     entries: Vec<DeleteBatchEntry>,
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3044,29 +3123,29 @@ struct DeleteBatchEntry {
     phone_num: String,
 }
 
+/// SIM ids whose number is one of `phones`.
+async fn sim_ids_for_phones<'a>(phones: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let wanted: HashSet<&str> = phones.into_iter().collect();
+    SimCard::query_all().await.unwrap_or_default().into_iter()
+        .filter(|card| card.phone_number.as_deref().is_some_and(|phone| wanted.contains(phone)))
+        .map(|card| card.id)
+        .collect()
+}
+
 async fn firefox_delete_batch(Json(request): Json<FirefoxDeleteBatchRequest>) -> Response {
     if request.entries.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "No entries provided"}))).into_response();
     }
 
-    let (api_key, client) = match get_firefox_client().await {
+    let (api_key, client) = match get_firefox_client(request.platform.as_deref()).await {
         Ok(v) => v,
         Err(e) => return e,
     };
 
     let entries: Vec<(&str, &str)> = request.entries.iter().map(|e| (e.country_id.as_str(), e.phone_num.as_str())).collect();
 
-    // Clear local country_code for deleted phone numbers
-    if let Ok(cards) = SimCard::query_all().await {
-        for entry in &request.entries {
-            for card in &cards {
-                if card.phone_number.as_deref() == Some(&entry.phone_num) {
-                    let mut c = card.clone();
-                    let _ = c.update_country_code(None).await;
-                }
-            }
-        }
-    }
+    let sim_ids = sim_ids_for_phones(request.entries.iter().map(|e| e.phone_num.as_str())).await;
+    let _ = crate::db::clear_sim_platform(api_key.platform.id(), Some(&sim_ids), None).await;
 
     match firefox_api::delete_phone_batch(&client, &api_key, &entries).await {
         Ok(results) => (StatusCode::OK, Json(json!({"message": "Delete completed", "results": results}))).into_response(),
@@ -3108,7 +3187,7 @@ async fn firefox_delete_batch_by_id(Json(request): Json<FirefoxDeleteBatchByIdRe
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "No phone numbers in batch"}))).into_response();
     }
 
-    let (api_key, client) = match get_firefox_client().await {
+    let (api_key, client) = match get_firefox_client(Some(&upload.platform)).await {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -3118,17 +3197,8 @@ async fn firefox_delete_batch_by_id(Json(request): Json<FirefoxDeleteBatchByIdRe
         .map(|p| (upload.country_id.as_str(), p.as_str()))
         .collect();
 
-    // Clear local country_code for deleted phone numbers
-    if let Ok(cards) = SimCard::query_all().await {
-        for phone_num in &phone_numbers {
-            for card in &cards {
-                if card.phone_number.as_deref() == Some(phone_num) {
-                    let mut c = card.clone();
-                    let _ = c.update_country_code(None).await;
-                }
-            }
-        }
-    }
+    let sim_ids = sim_ids_for_phones(phone_numbers.iter().map(String::as_str)).await;
+    let _ = crate::db::clear_sim_platform(api_key.platform.id(), Some(&sim_ids), None).await;
 
     match firefox_api::delete_phone_batch(&client, &api_key, &entries).await {
         Ok(results) => {
@@ -3145,6 +3215,8 @@ async fn firefox_delete_batch_by_id(Json(request): Json<FirefoxDeleteBatchByIdRe
 #[derive(Deserialize)]
 struct FirefoxDeleteCountryRequest {
     country_id: String,
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 async fn firefox_delete_country(Json(request): Json<FirefoxDeleteCountryRequest>) -> Response {
@@ -3153,20 +3225,11 @@ async fn firefox_delete_country(Json(request): Json<FirefoxDeleteCountryRequest>
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Country ID is required"}))).into_response();
     }
 
-    // Clear local country_code for all SIMs in this country
-    if let Ok(cards) = SimCard::query_all().await {
-        for card in &cards {
-            if card.country_code.as_deref() == Some(&country_id) {
-                let mut c = card.clone();
-                let _ = c.update_country_code(None).await;
-            }
-        }
-    }
-
-    let (api_key, client) = match get_firefox_client().await {
+    let (api_key, client) = match get_firefox_client(request.platform.as_deref()).await {
         Ok(v) => v,
         Err(e) => return e,
     };
+    let _ = crate::db::clear_sim_platform(api_key.platform.id(), None, Some(&country_id)).await;
 
     match firefox_api::delete_phone_country(&client, &api_key, &country_id).await {
         Ok(result) => (StatusCode::OK, Json(json!(result))).into_response(),
@@ -3176,40 +3239,76 @@ async fn firefox_delete_country(Json(request): Json<FirefoxDeleteCountryRequest>
 
 // ─── 8. PhoneDeleteAll ───────────────────────────────────────────────────
 
-async fn firefox_delete_all() -> Response {
-    // Clear local country_code for all SIMs
-    if let Ok(cards) = SimCard::query_all().await {
-        for card in &cards {
-            if card.country_code.is_some() {
-                let mut c = card.clone();
-                let _ = c.update_country_code(None).await;
-            }
-        }
-    }
+#[derive(Deserialize, Default)]
+struct FirefoxDeleteAllRequest {
+    /// Platform ids to clear; empty means every enabled platform.
+    #[serde(default)]
+    platforms: Vec<String>,
+}
 
-    let (api_key, client) = match get_firefox_client().await {
-        Ok(v) => v,
+async fn firefox_delete_all(Json(request): Json<FirefoxDeleteAllRequest>) -> Response {
+    let accounts = match selected_accounts(&request.platforms).await {
+        Ok(accounts) => accounts,
         Err(e) => return e,
     };
-
-    match firefox_api::delete_phone_all(&client, &api_key).await {
-        Ok(result) => (StatusCode::OK, Json(json!(result))).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Delete failed: {}", e)}))).into_response(),
+    let client = match http_client() {
+        Ok(client) => client,
+        Err(e) => return e,
+    };
+    let mut results = Vec::new();
+    let mut errors = Vec::new();
+    for account in &accounts {
+        let platform = account.platform;
+        match firefox_api::delete_phone_all(&client, account).await {
+            Ok(result) => {
+                if result.code == "1" {
+                    let _ = crate::db::clear_sim_platform(platform.id(), None, None).await;
+                } else {
+                    errors.push(format!("{}: {}", platform.name(), result.data.clone().unwrap_or_default()));
+                }
+                results.push(json!({"platform": platform.id(), "code": result.code, "data": result.data}));
+            }
+            Err(e) => errors.push(format!("{}: {:#}", platform.name(), e)),
+        }
     }
+    if !errors.is_empty() {
+        return (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Delete failed: {}", errors.join("; ")), "results": results}))).into_response();
+    }
+    (StatusCode::OK, Json(json!({"code": "1", "results": results}))).into_response()
 }
 
 // ─── 9. GetWaitPhoneList ─────────────────────────────────────────────────
 
-async fn firefox_wait_list() -> Response {
-    let (api_key, client) = match get_firefox_client().await {
-        Ok(v) => v,
+/// One platform's list, or all enabled platforms merged with a `Platform` field on each row.
+async fn firefox_wait_list(Query(selector): Query<PlatformSelector>) -> Response {
+    let ids: Vec<String> = selector.platform.into_iter().collect();
+    let accounts = match selected_accounts(&ids).await {
+        Ok(accounts) => accounts,
         Err(e) => return e,
     };
-
-    match firefox_api::get_wait_phone_list(&client, &api_key).await {
-        Ok(result) => (StatusCode::OK, Json(json!(result))).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Query failed: {}", e)}))).into_response(),
+    let client = match http_client() {
+        Ok(client) => client,
+        Err(e) => return e,
+    };
+    let mut rows = Vec::new();
+    let mut errors = Vec::new();
+    for account in &accounts {
+        match firefox_api::get_wait_phone_list(&client, account).await {
+            Ok(result) => {
+                for mut row in result.data.and_then(|d| d.as_array().cloned()).unwrap_or_default() {
+                    if let Some(object) = row.as_object_mut() {
+                        object.insert("Platform".into(), json!(account.platform.id()));
+                    }
+                    rows.push(row);
+                }
+            }
+            Err(e) => errors.push(format!("{}: {:#}", account.platform.name(), e)),
+        }
     }
+    if errors.len() == accounts.len() {
+        return (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Query failed: {}", errors.join("; "))}))).into_response();
+    }
+    (StatusCode::OK, Json(json!({"code": "1", "data": rows, "errors": errors}))).into_response()
 }
 
 // ─── 10. GetResultPhoneList ──────────────────────────────────────────────
@@ -3219,10 +3318,12 @@ struct FirefoxResultListRequest {
     country_id: String,
     phone_num: String,
     item_id: String,
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 async fn firefox_result_list(Query(request): Query<FirefoxResultListRequest>) -> Response {
-    let (api_key, client) = match get_firefox_client().await {
+    let (api_key, client) = match get_firefox_client(request.platform.as_deref()).await {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -3240,6 +3341,8 @@ struct FirefoxUploadSmsRequest {
     country_id: String,
     phone_num: String,
     sms_content: String,
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 async fn firefox_upload_sms(Json(request): Json<FirefoxUploadSmsRequest>) -> Response {
@@ -3251,7 +3354,7 @@ async fn firefox_upload_sms(Json(request): Json<FirefoxUploadSmsRequest>) -> Res
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "country_id, phone_num, and sms_content are required"}))).into_response();
     }
 
-    let (api_key, client) = match get_firefox_client().await {
+    let (api_key, client) = match get_firefox_client(request.platform.as_deref()).await {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -3401,10 +3504,10 @@ async fn firefox_money_stats(State(modem_manager): State<ModemManagerRef>) -> Re
 
     let mut wait_count_by_phone: HashMap<String, i64> = HashMap::new();
     let mut wait_count_by_sim: HashMap<String, i64> = HashMap::new();
-    if let Ok(Some(api_key)) = AppSetting::get(crate::platform::active().key_setting()).await {
-        if !api_key.trim().is_empty() {
+    for account in crate::platform::enabled_accounts().await {
+        {
             if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
-                if let Ok(wait_resp) = firefox_api::get_wait_phone_list(&client, &api_key).await {
+                if let Ok(wait_resp) = firefox_api::get_wait_phone_list(&client, &account).await {
                     if let Some(items) = wait_resp.data.and_then(|d| d.as_array().cloned()) {
                         for item in items {
                             let phone = item

@@ -135,7 +135,7 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
     if let Err(err) = db_init().await {
         return Err(err.into());
     }
-    platform::load_active().await;
+    platform::load_enabled().await;
     #[cfg(debug_assertions)]
     let config = match config::AppConfig::load(&PathBuf::from("./config.toml")) {
         Ok(config) => config,
@@ -286,7 +286,7 @@ async fn firefox_item_catalog_sync_worker() {
 
 async fn sync_firefox_item_catalog_if_due() -> anyhow::Result<()> {
     // The catalog is WorldCode's; RedLine names come from its waiting list.
-    if platform::active() != platform::Platform::WorldCode {
+    if !platform::is_enabled(platform::Platform::WorldCode) {
         return Ok(());
     }
     let now = Utc::now().naive_utc();
@@ -545,11 +545,8 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
             continue;
         }
 
-        let api_key = match db::AppSetting::get(platform::active().key_setting()).await {
-            Ok(Some(key)) => key,
-            _ => continue,
-        };
-
+        for api_key in platform::enabled_accounts().await {
+        let tag = api_key.platform.id();
         let wait_list_resp = {
             let mut last_error: Option<anyhow::Error> = None;
             let mut response = None;
@@ -571,7 +568,8 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                 Some(resp) => resp,
                 None => {
                     log::warn!(
-                        "[火狐狸轮询] 获取等待列表失败（已重试3次）: {}",
+                        "[火狐狸轮询 {}] 获取等待列表失败（已重试3次）: {}",
+                        tag,
                         last_error
                             .map(|e| e.to_string())
                             .unwrap_or_else(|| "unknown error".to_string())
@@ -601,7 +599,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                 }
                             }
 
-                            if let Err(e) = db::FirefoxPlatformItem::upsert(&item_id, country_id, phone_num).await {
+                            if let Err(e) = db::FirefoxPlatformItem::upsert(tag, &item_id, country_id, phone_num).await {
                                 log::error!(
                                     "[火狐狸轮询] 刷新平台项目映射失败 - 号码: {}, Item_ID: {}, 错误: {}",
                                     phone_num,
@@ -610,7 +608,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                 );
                             }
 
-                            let task_key = format!("{}|{}|{}", country_id, phone_num, item_id);
+                            let task_key = format!("{}|{}|{}|{}", tag, country_id, phone_num, item_id);
                             let now = tokio::time::Instant::now();
 
                             if let Some(until) = no_sms_backoff_until.get(&task_key) {
@@ -642,7 +640,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                 continue;
                             }
 
-                            log::info!("[火狐狸轮询] 等待短信 - 号码: {}, Country: {}, Item_ID: {}", phone_num, country_id, item_id);
+                            log::info!("[火狐狸轮询 {}] 等待短信 - 号码: {}, Country: {}, Item_ID: {}", tag, phone_num, country_id, item_id);
 
                             // Find the SIM that owns this phone number
                             let sim_id = modem_manager.find_sim_id_by_phone_number(phone_num).await;
@@ -732,6 +730,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                             } else {
                                                 // Enqueue retry only for retryable failures.
                                                 let retry_item = firefox_upload_retry::FirefoxUploadRetryItem::new(
+                                                    api_key.platform,
                                                     sms.id,
                                                     phone_num.to_string(),
                                                     country_id.to_string(),
@@ -769,6 +768,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
 
                                             // Network error - also queue for retry
                                             let retry_item = firefox_upload_retry::FirefoxUploadRetryItem::new(
+                                                api_key.platform,
                                                 sms.id,
                                                 phone_num.to_string(),
                                                 country_id.to_string(),
@@ -888,6 +888,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                                                         };
 
                                                                         let retry_item = firefox_upload_retry::FirefoxUploadRetryItem::new(
+                                                                            api_key.platform,
                                                                             sms_id,
                                                                             phone_num.to_string(),
                                                                             country_id.to_string(),
@@ -954,6 +955,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                                                     };
 
                                                                     let retry_item = firefox_upload_retry::FirefoxUploadRetryItem::new(
+                                                                        api_key.platform,
                                                                         sms_id,
                                                                         phone_num.to_string(),
                                                                         country_id.to_string(),
@@ -1012,6 +1014,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                     }
                 }
             }
+        }
 
         if heartbeat_count % 10 == 0 {
             log::info!("[火狐狸轮询] 运行中 (心跳), 已轮询 {} 次", heartbeat_count);

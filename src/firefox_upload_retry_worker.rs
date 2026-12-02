@@ -165,15 +165,6 @@ async fn process_retry_queue() -> anyhow::Result<()> {
         items.len()
     );
 
-    // Get API key
-    let api_key = match crate::db::AppSetting::get(crate::platform::active().key_setting()).await {
-        Ok(Some(key)) => key,
-        _ => {
-            warn!("[Firefox Upload Retry] API key not configured, skipping retry batch");
-            return Ok(());
-        }
-    };
-
     // Build HTTP client
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -188,6 +179,11 @@ async fn process_retry_queue() -> anyhow::Result<()> {
 
     // Process each item
     for item in items {
+        let Some(platform) = crate::platform::Platform::from_id(&item.platform) else { continue };
+        let Some(api_key) = crate::platform::Account::load(platform).await else {
+            warn!("[Firefox Upload Retry] {} API key not configured, skipping item {}", platform.name(), item.id);
+            continue;
+        };
         // Resolve the item_id for this retry so we can prefix the item name if needed.
         let item_id = if item.sms_id > 0 {
             match db::get_pool() {

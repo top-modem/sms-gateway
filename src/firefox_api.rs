@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::platform::{Account, Platform};
+
 const USER_API_BASE: &str = "https://www.worldcode.win/yhapi.ashx";
 pub const API_KEY_SETTING: &str = "worldcode_api_key";
 
@@ -173,14 +175,18 @@ where
     }
 }
 
-fn seller_request(client: &reqwest::Client, method: reqwest::Method, api_key: &str) -> reqwest::RequestBuilder {
-    client.request(method, crate::platform::active().api_base()).query(&[("key", api_key)])
+fn seller_request(client: &reqwest::Client, method: reqwest::Method, account: &Account) -> reqwest::RequestBuilder {
+    let request = client.request(method, account.platform.api_base()).query(&[("key", account.key.as_str())]);
+    match account.device_id.as_deref() {
+        Some(device_id) => request.query(&[("DeviceID", device_id)]),
+        None => request,
+    }
 }
 
 /// Checks a key against a platform; "key不存在" is the platforms' reply to a wrong token.
-pub async fn check_key(client: &reqwest::Client, platform: crate::platform::Platform, api_key: &str) -> Result<()> {
-    let response = client.get(platform.api_base())
-        .query(&[("key", api_key), ("act", "GetWaitPhoneList")])
+pub async fn check_key(client: &reqwest::Client, account: &Account) -> Result<()> {
+    let response = seller_request(client, reqwest::Method::GET, account)
+        .query(&[("act", "GetWaitPhoneList")])
         .send().await.map_err(reqwest::Error::without_url)
         .context("Failed to reach the platform")?;
     if !response.status().is_success() {
@@ -238,57 +244,59 @@ pub async fn get_user_item_prices(
 
 async fn do_post<T: Serialize, R: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
-    api_key: &str,
+    account: &Account,
     payload: &T,
 ) -> Result<R> {
-    let response = seller_request(client, reqwest::Method::POST, api_key)
+    let name = account.platform.name();
+    let response = seller_request(client, reqwest::Method::POST, account)
         .header("Content-Type", "application/json")
         .json(payload)
         .send()
         .await
         .map_err(reqwest::Error::without_url)
-        .context("Failed to send request to WorldCode platform")?;
+        .with_context(|| format!("Failed to send request to {}", name))?;
 
     let status = response.status();
     let text = response
         .text()
         .await
         .map_err(reqwest::Error::without_url)
-        .context("Failed to read WorldCode platform response")?;
+        .with_context(|| format!("Failed to read {} response", name))?;
 
     if !status.is_success() {
-        anyhow::bail!("WorldCode platform returned HTTP {}", status);
+        anyhow::bail!("{} returned HTTP {}", name, status);
     }
 
     serde_json::from_str(&text)
-        .context("Failed to parse WorldCode response")
+        .with_context(|| format!("Failed to parse {} response", name))
 }
 
 async fn do_get<R: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
-    api_key: &str,
+    account: &Account,
     query: &[(&str, &str)],
 ) -> Result<R> {
-    let response = seller_request(client, reqwest::Method::GET, api_key)
+    let name = account.platform.name();
+    let response = seller_request(client, reqwest::Method::GET, account)
         .query(query)
         .send()
         .await
         .map_err(reqwest::Error::without_url)
-        .context("Failed to send GET request to WorldCode platform")?;
+        .with_context(|| format!("Failed to send GET request to {}", name))?;
 
     let status = response.status();
     let text = response
         .text()
         .await
         .map_err(reqwest::Error::without_url)
-        .context("Failed to read WorldCode platform response")?;
+        .with_context(|| format!("Failed to read {} response", name))?;
 
     if !status.is_success() {
-        anyhow::bail!("WorldCode platform returned HTTP {}", status);
+        anyhow::bail!("{} returned HTTP {}", name, status);
     }
 
     serde_json::from_str(&text)
-        .context("Failed to parse WorldCode response")
+        .with_context(|| format!("Failed to parse {} response", name))
 }
 
 // ─── Shared response type (code + data) ─────────────────────────────────
@@ -346,6 +354,19 @@ struct PhoneAddEntry<'a> {
     Phone_ComName: &'a str,
     Provi_Name: &'a str,
     City_Name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ICCID: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    IMSI: Option<&'a str>,
+}
+
+/// One number to add, with the SIM it lives on.
+#[derive(Debug, Clone, Default)]
+pub struct PhoneUpload {
+    pub phone: String,
+    pub com_name: String,
+    pub iccid: String,
+    pub imsi: String,
 }
 
 /// Upload a batch of phone numbers to the 火狐狸 platform (max 50 per batch).
@@ -355,24 +376,28 @@ pub struct BatchUploadResult {
     pub response: ApiResponse,
 }
 
+/// RedLine also takes the COM port, ICCID and IMSI so it knows which port holds each number.
 pub async fn upload_phone_batch(
     client: &reqwest::Client,
-    api_key: &str,
+    account: &Account,
     country_id: &str,
-    phone_numbers: &[String],
+    phones: &[PhoneUpload],
 ) -> Result<Vec<BatchUploadResult>> {
     const BATCH_SIZE: usize = 50;
+    let with_sim = account.platform == Platform::RedLine;
     let mut results = Vec::new();
 
-    for chunk in phone_numbers.chunks(BATCH_SIZE) {
+    for chunk in phones.chunks(BATCH_SIZE) {
         let phone_list: Vec<PhoneAddEntry> = chunk
             .iter()
-            .map(|num| PhoneAddEntry {
+            .map(|entry| PhoneAddEntry {
                 Country_ID: country_id,
-                Phone_Num: num,
-                Phone_ComName: "",
+                Phone_Num: &entry.phone,
+                Phone_ComName: if with_sim { &entry.com_name } else { "" },
                 Provi_Name: "",
                 City_Name: "",
+                ICCID: with_sim.then_some(entry.iccid.as_str()).filter(|v| !v.is_empty()),
+                IMSI: with_sim.then_some(entry.imsi.as_str()).filter(|v| !v.is_empty()),
             })
             .collect();
 
@@ -380,11 +405,11 @@ pub async fn upload_phone_batch(
             act: "PhoneAddBatch",
             PhoneList: phone_list,
         };
-        let resp: ApiResponse = do_post(client, api_key, &payload).await?;
+        let resp: ApiResponse = do_post(client, account, &payload).await?;
         let batch_id = resp.data.clone().unwrap_or_default();
         results.push(BatchUploadResult {
             batch_id,
-            phone_numbers: chunk.iter().cloned().collect(),
+            phone_numbers: chunk.iter().map(|entry| entry.phone.clone()).collect(),
             response: resp,
         });
     }
@@ -410,7 +435,7 @@ struct PhoneDeleteEntry<'a> {
 /// Delete uploaded phone numbers from the platform (max 100 per batch).
 pub async fn delete_phone_batch(
     client: &reqwest::Client,
-    api_key: &str,
+    account: &Account,
     entries: &[(&str, &str)], // (country_id, phone_num) pairs
 ) -> Result<Vec<ApiResponse>> {
     const BATCH_SIZE: usize = 100;
@@ -429,7 +454,7 @@ pub async fn delete_phone_batch(
             act: "PhoneDeleteBatch",
             PhoneList: phone_list,
         };
-        let resp: ApiResponse = do_post(client, api_key, &payload).await?;
+        let resp: ApiResponse = do_post(client, account, &payload).await?;
         results.push(resp);
     }
     Ok(results)
@@ -447,14 +472,14 @@ struct PhoneDeleteCountryRequest {
 /// Delete all uploaded phone numbers for a given country.
 pub async fn delete_phone_country(
     client: &reqwest::Client,
-    api_key: &str,
+    account: &Account,
     country_id: &str,
 ) -> Result<ApiResponse> {
     let payload = PhoneDeleteCountryRequest {
         act: "PhoneDeleteCountry",
         country_id: country_id.to_string(),
     };
-    do_post(client, api_key, &payload).await
+    do_post(client, account, &payload).await
 }
 
 // ─── 4. PhoneDeleteAll ──────────────────────────────────────────────────
@@ -465,11 +490,11 @@ struct PhoneDeleteAllRequest {
 }
 
 /// Delete all uploaded phone numbers from the platform.
-pub async fn delete_phone_all(client: &reqwest::Client, api_key: &str) -> Result<ApiResponse> {
+pub async fn delete_phone_all(client: &reqwest::Client, account: &Account) -> Result<ApiResponse> {
     let payload = PhoneDeleteAllRequest {
         act: "PhoneDeleteAll",
     };
-    do_post(client, api_key, &payload).await
+    do_post(client, account, &payload).await
 }
 
 // ─── 5. PhoneBatchResult ────────────────────────────────────────────────
@@ -495,7 +520,7 @@ pub struct BatchStatusResponse {
 /// Query batch upload status. Phone_Status: "1"=success, "0"=fail, "5"=uploading.
 pub async fn query_batch_status(
     client: &reqwest::Client,
-    api_key: &str,
+    account: &Account,
     batch_id: &str,
 ) -> Result<BatchStatusResponse> {
     #[derive(Debug, Serialize)]
@@ -509,7 +534,7 @@ pub async fn query_batch_status(
         act: "PhoneBatchResult",
         batch_id: batch_id.to_string(),
     };
-    do_post(client, api_key, &payload).await
+    do_post(client, account, &payload).await
 }
 
 // ─── 6. GetWaitPhoneList ────────────────────────────────────────────────
@@ -541,30 +566,34 @@ struct WaitListCache {
     response: Option<(String, WaitPhoneListResponse)>,
 }
 
-static WAIT_LIST_CACHE: tokio::sync::Mutex<WaitListCache> =
-    tokio::sync::Mutex::const_new(WaitListCache { last_request: None, response: None });
+/// One throttle per platform: each platform bans its own accounts.
+static WAIT_LIST_CACHE: [tokio::sync::Mutex<WaitListCache>; 2] = [
+    tokio::sync::Mutex::const_new(WaitListCache { last_request: None, response: None }),
+    tokio::sync::Mutex::const_new(WaitListCache { last_request: None, response: None }),
+];
 
 /// Get the list of phone numbers waiting for SMS on the platform.
 pub async fn get_wait_phone_list(
     client: &reqwest::Client,
-    api_key: &str,
+    account: &Account,
 ) -> Result<WaitPhoneListResponse> {
-    let mut cache = WAIT_LIST_CACHE.lock().await;
+    let slot = Platform::ALL.iter().position(|p| *p == account.platform).unwrap_or(0);
+    let mut cache = WAIT_LIST_CACHE[slot].lock().await;
     if let Some(since) = cache.last_request.map(|at| at.elapsed()).filter(|since| *since < WAIT_LIST_MIN_INTERVAL) {
-        if let Some((_, response)) = cache.response.as_ref().filter(|(key, _)| key == api_key) {
+        if let Some((_, response)) = cache.response.as_ref().filter(|(key, _)| *key == account.key) {
             return Ok(response.clone());
         }
         tokio::time::sleep(WAIT_LIST_MIN_INTERVAL - since).await;
     }
     cache.last_request = Some(std::time::Instant::now());
     // RedLine adds the item name and code type (sms/voice/missed_call) to each row.
-    let query: &[(&str, &str)] = if crate::platform::active() == crate::platform::Platform::RedLine {
+    let query: &[(&str, &str)] = if account.platform == Platform::RedLine {
         &[("act", "GetWaitPhoneList"), ("Details", "1")]
     } else {
         &[("act", "GetWaitPhoneList")]
     };
-    let result: Result<WaitPhoneListResponse> = do_get(client, api_key, query).await;
-    cache.response = result.as_ref().ok().map(|response| (api_key.to_string(), response.clone()));
+    let result: Result<WaitPhoneListResponse> = do_get(client, account, query).await;
+    cache.response = result.as_ref().ok().map(|response| (account.key.clone(), response.clone()));
     result
 }
 
@@ -599,14 +628,14 @@ pub struct ResultPhoneListResponse {
 /// Query SMS result for a specific phone number / item on the platform.
 pub async fn get_result_phone_list(
     client: &reqwest::Client,
-    api_key: &str,
+    account: &Account,
     country_id: &str,
     phone_num: &str,
     item_id: &str,
 ) -> Result<ResultPhoneListResponse> {
     do_get(
         client,
-        api_key,
+        account,
         &[
             ("act", "GetResultPhoneList"),
             ("Country_ID", country_id),
@@ -622,7 +651,7 @@ pub async fn get_result_phone_list(
 /// Upload a received SMS back to the 火狐狸 platform.
 pub async fn upload_sms(
     client: &reqwest::Client,
-    api_key: &str,
+    account: &Account,
     country_id: &str,
     phone_num: &str,
     sms_content: &str,
@@ -642,22 +671,26 @@ pub async fn upload_sms(
         Phone_Num: phone_num.to_string(),
         Phone_SmsContent: sms_content.to_string(),
     };
+    let tag = account.platform.id();
     log::info!(
-        "[火狐狸平台] UploadSms request: phone={}, country_id={}, content={:?}",
+        "[{}] UploadSms request: phone={}, country_id={}, content={:?}",
+        tag,
         phone_num,
         country_id,
         payload.Phone_SmsContent
     );
-    let first_resp: anyhow::Result<ApiResponse> = do_post(client, api_key, &payload).await;
+    let first_resp: anyhow::Result<ApiResponse> = do_post(client, account, &payload).await;
     match &first_resp {
         Ok(r) => log::info!(
-            "[火狐狸平台] UploadSms response: phone={}, code={}, data={:?}",
+            "[{}] UploadSms response: phone={}, code={}, data={:?}",
+            tag,
             phone_num,
             r.code,
             r.data
         ),
         Err(e) => log::warn!(
-            "[火狐狸平台] UploadSms failed: phone={}, error={}",
+            "[{}] UploadSms failed: phone={}, error={}",
+            tag,
             phone_num,
             e
         ),
@@ -683,7 +716,7 @@ pub async fn upload_sms(
             fallback_content
         );
 
-        let retry_resp: anyhow::Result<ApiResponse> = do_post(client, api_key, &fallback_payload).await;
+        let retry_resp: anyhow::Result<ApiResponse> = do_post(client, account, &fallback_payload).await;
         match &retry_resp {
             Ok(r) => log::info!(
                 "[火狐狸平台] UploadSms fallback response: phone={}, code={}, data={:?}",
@@ -718,6 +751,10 @@ pub async fn upload_sms(
 mod worldcode_tests {
     use super::*;
 
+    fn account(platform: Platform, key: &str, device_id: Option<&str>) -> Account {
+        Account { platform, key: key.to_string(), device_id: device_id.map(str::to_string) }
+    }
+
     #[test]
     fn worldcode_seller_requests_encode_keys_and_keep_documented_payloads() {
         let client = reqwest::Client::new();
@@ -725,22 +762,42 @@ mod worldcode_tests {
             act: "PhoneAddBatch",
             PhoneList: vec![PhoneAddEntry {
                 Country_ID: "vgb", Phone_Num: "1234567", Phone_ComName: "", Provi_Name: "", City_Name: "",
+                ICCID: None, IMSI: None,
             }],
         };
-        let request = seller_request(&client, reqwest::Method::POST, "test&key=+#value")
+        let request = seller_request(&client, reqwest::Method::POST, &account(Platform::WorldCode, "test&key=+#value", Some("77777")))
             .json(&payload).build().unwrap();
         assert_eq!(request.url().scheme(), "https");
         assert_eq!(request.url().host_str(), Some("www.worldcode.win"));
         assert_eq!(request.url().path(), "/ksapi.ashx");
-        assert_eq!(request.url().query_pairs().collect::<Vec<_>>(), vec![("key".into(), "test&key=+#value".into())]);
+        assert_eq!(request.url().query_pairs().collect::<Vec<_>>(), vec![
+            ("key".into(), "test&key=+#value".into()), ("DeviceID".into(), "77777".into()),
+        ]);
         let body: serde_json::Value = serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
         assert_eq!(body, serde_json::json!({"act":"PhoneAddBatch", "PhoneList":[{
             "Country_ID":"vgb", "Phone_Num":"1234567", "Phone_ComName":"", "Provi_Name":"", "City_Name":""
         }]}));
-        let get = seller_request(&client, reqwest::Method::GET, "test-key")
+        let get = seller_request(&client, reqwest::Method::GET, &account(Platform::WorldCode, "test-key", None))
             .query(&[("act", "GetWaitPhoneList")]).build().unwrap();
         assert!(get.url().query_pairs().any(|(name, value)| name == "act" && value == "GetWaitPhoneList"));
+        assert!(!get.url().query_pairs().any(|(name, _)| name == "DeviceID"));
         assert_eq!(API_KEY_SETTING, "worldcode_api_key");
+    }
+
+    #[test]
+    fn redline_batch_entries_carry_the_sim() {
+        let entry = PhoneAddEntry {
+            Country_ID: "eng", Phone_Num: "7700900100", Phone_ComName: "COM12", Provi_Name: "", City_Name: "",
+            ICCID: Some("8944100030515"), IMSI: Some("234159375"),
+        };
+        assert_eq!(serde_json::to_value(&entry).unwrap(), serde_json::json!({
+            "Country_ID":"eng", "Phone_Num":"7700900100", "Phone_ComName":"COM12", "Provi_Name":"", "City_Name":"",
+            "ICCID":"8944100030515", "IMSI":"234159375"
+        }));
+        let request = seller_request(&reqwest::Client::new(), reqwest::Method::GET, &account(Platform::RedLine, "k", Some("42")))
+            .build().unwrap();
+        assert_eq!(request.url().host_str(), Some("api.redline.fun"));
+        assert!(request.url().query_pairs().any(|(name, value)| name == "DeviceID" && value == "42"));
     }
 
     #[test]

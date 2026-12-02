@@ -244,8 +244,12 @@ class ApiClient {
         return FetchApi.post(`/api/platforms/${platformId}/test`, {});
     }
 
-    async setActivePlatform(platformId, removeFromOld = true) {
-        return FetchApi.post('/api/platforms/active', { platform: platformId, remove_from_old: removeFromOld });
+    async setPlatformEnabled(platformId, enabled, removeNumbers = true) {
+        return FetchApi.post(`/api/platforms/${platformId}/enabled`, { enabled, remove_numbers: removeNumbers });
+    }
+
+    async setPlatformDeviceId(platformId, deviceId) {
+        return FetchApi.put(`/api/platforms/${platformId}/device-id`, { device_id: deviceId }, {}, 'application/json');
     }
 
     async setWorldcodeAutoUpload(enabled, countryId) {
@@ -268,12 +272,13 @@ class ApiClient {
     }
 
     /**
-     * Upload selected SIM phone numbers to the 火狐狸 platform.
+     * Upload selected SIM phone numbers to the platforms (empty = every enabled platform).
      * @param {string[]} simIds
      * @param {string} countryId
+     * @param {string[]} platforms
      */
-    async uploadToFirefox(simIds, countryId) {
-        return FetchApi.post('/api/firefox/upload', { sim_ids: simIds, country_id: countryId }, {}, 'application/json');
+    async uploadToFirefox(simIds, countryId, platforms = []) {
+        return FetchApi.post('/api/firefox/upload', { sim_ids: simIds, country_id: countryId, platforms }, {}, 'application/json');
     }
 
     // ── Voice call methods ──────────────────────────────────────────────────
@@ -379,8 +384,8 @@ class ApiClient {
     /**
      * Delete all phone numbers from the 火狐狸 platform.
      */
-    async deleteAllFromPlatform() {
-        return FetchApi.post('/api/firefox/delete-all', {}, {}, 'application/json');
+    async deleteAllFromPlatform(platforms = []) {
+        return FetchApi.post('/api/firefox/delete-all', { platforms }, {}, 'application/json');
     }
 
     /**

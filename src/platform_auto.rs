@@ -1,12 +1,13 @@
-//! Automatic WorldCode number upload, and removal of all numbers when the gateway exits.
+//! Automatic number upload to every enabled platform, and removal of all numbers when the gateway exits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::db::{AppSetting, FirefoxBatchUpload, SimCard};
 use crate::firefox_api;
 use crate::modem::manager::ModemManager;
+use crate::platform::{Account, Platform};
 
 const SETTING: &str = "worldcode_auto_upload";
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
@@ -60,69 +61,77 @@ pub struct UploadOutcome {
     pub responses: Vec<firefox_api::ApiResponse>,
 }
 
-/// Uploads the SIMs' numbers under `country_id`; SIMs in batches the platform accepted get the
-/// country saved, which marks them as uploaded.
+/// Uploads the SIMs' numbers under `country_id`; SIMs in batches the platform accepted are
+/// marked as uploaded to that platform.
 pub async fn upload_sim_numbers(
     mm: &ModemManager,
     client: &reqwest::Client,
-    api_key: &str,
+    account: &Account,
     country_id: &str,
     cards: Vec<SimCard>,
 ) -> anyhow::Result<UploadOutcome> {
-    let mut numbers = Vec::new();
+    let mut phones = Vec::new();
     let mut card_by_number = HashMap::new();
     for card in cards {
         let number: String = card.phone_number.as_deref().unwrap_or("")
             .chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
-        if !number.is_empty() {
-            numbers.push(number.clone());
-            card_by_number.insert(number, card);
+        if number.is_empty() {
+            continue;
         }
+        let com_name = match mm.get_modem(&card.id).await {
+            Some(modem) => modem.com_port.clone(),
+            None => String::new(),
+        };
+        phones.push(firefox_api::PhoneUpload {
+            phone: number.clone(),
+            com_name,
+            iccid: card.id.clone(),
+            imsi: card.imsi.clone().unwrap_or_default(),
+        });
+        card_by_number.insert(number, card);
     }
-    if numbers.is_empty() {
+    if phones.is_empty() {
         anyhow::bail!("None of the selected SIM cards have a valid phone number");
     }
-    let results = firefox_api::upload_phone_batch(client, api_key, country_id, &numbers).await?;
+    let platform = account.platform;
+    let results = firefox_api::upload_phone_batch(client, account, country_id, &phones).await?;
     for result in &results {
-        if let Err(error) = FirefoxBatchUpload::insert(&result.batch_id, country_id, &result.phone_numbers).await {
-            log::warn!("Failed to persist WorldCode batch upload record (batch_id={}): {}", result.batch_id, error);
+        if let Err(error) = FirefoxBatchUpload::insert(platform.id(), &result.batch_id, country_id, &result.phone_numbers).await {
+            log::warn!("Failed to persist {} batch upload record (batch_id={}): {}", platform.name(), result.batch_id, error);
         }
         if result.response.code != "1" {
-            log::warn!("[WorldCode] PhoneAddBatch rejected {} number(s): {:?}", result.phone_numbers.len(), result.response.data);
+            log::warn!("[{}] PhoneAddBatch rejected {} number(s): {:?}", platform.id(), result.phone_numbers.len(), result.response.data);
             continue;
         }
         for number in &result.phone_numbers {
             if let Some(mut card) = card_by_number.get(number).cloned() {
-                if let Err(error) = card.update_country_code(Some(country_id.to_string())).await {
-                    log::warn!("Failed to update country_code for {}: {}", card.id, error);
+                if let Err(error) = crate::db::mark_sim_platform(&card.id, platform.id(), country_id).await {
+                    log::warn!("Failed to mark {} as uploaded to {}: {}", card.id, platform.name(), error);
                 }
+                card.country_code = Some(country_id.to_string());
                 mm.update_sim_cache(card).await;
             }
         }
     }
     Ok(UploadOutcome {
-        uploaded_count: numbers.len(),
+        uploaded_count: phones.len(),
         batch_ids: results.iter().map(|r| r.batch_id.clone()).collect(),
         responses: results.into_iter().map(|r| r.response).collect(),
     })
 }
 
-/// Every 30 s uploads numbers that are known, on a registered network and not yet on the platform.
+/// Every 30 s uploads numbers that are known, on a registered network and not yet on an enabled platform.
 pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
     let client = match reqwest::Client::builder().timeout(Duration::from_secs(30)).build() {
         Ok(client) => client,
         Err(error) => {
-            log::error!("[WorldCode auto] cannot build HTTP client: {}", error);
+            log::error!("[auto upload] cannot build HTTP client: {}", error);
             return;
         }
     };
-    let mut skip_checks = 0;
+    let mut skip_checks: HashMap<Platform, u32> = HashMap::new();
     loop {
         tokio::time::sleep(CHECK_INTERVAL).await;
-        if skip_checks > 0 {
-            skip_checks -= 1;
-            continue;
-        }
         if !crate::service_control::is_running() {
             continue;
         }
@@ -130,10 +139,16 @@ pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
         if !settings.enabled {
             continue;
         }
-        let Some(api_key) = crate::platform::active().api_key().await else { continue };
-        if let Err(error) = upload_ready_numbers(&mm, &client, &api_key, &settings).await {
-            log::warn!("[WorldCode auto] upload failed, retrying in 5 minutes: {:#}", error);
-            skip_checks = BACKOFF_CHECKS;
+        for account in crate::platform::enabled_accounts().await {
+            let skip = skip_checks.entry(account.platform).or_insert(0);
+            if *skip > 0 {
+                *skip -= 1;
+                continue;
+            }
+            if let Err(error) = upload_ready_numbers(&mm, &client, &account, &settings).await {
+                log::warn!("[auto upload {}] upload failed, retrying in 5 minutes: {:#}", account.platform.id(), error);
+                *skip = BACKOFF_CHECKS;
+            }
         }
     }
 }
@@ -141,16 +156,21 @@ pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
 async fn upload_ready_numbers(
     mm: &ModemManager,
     client: &reqwest::Client,
-    api_key: &str,
+    account: &Account,
     settings: &AutoUploadSettings,
 ) -> anyhow::Result<()> {
     let cards = SimCard::query_all().await?;
+    let uploaded: HashSet<String> = crate::db::all_sim_platforms().await?
+        .into_iter()
+        .filter(|(_, platform)| platform == account.platform.id())
+        .map(|(sim_id, _)| sim_id)
+        .collect();
     let mut by_country: HashMap<String, Vec<SimCard>> = HashMap::new();
     for sim_id in mm.get_sim_ids().await {
-        let Some(card) = cards.iter().find(|card| card.id == sim_id) else { continue };
-        if card.country_code.as_deref().is_some_and(|code| !code.trim().is_empty()) {
+        if uploaded.contains(&sim_id) {
             continue;
         }
+        let Some(card) = cards.iter().find(|card| card.id == sim_id) else { continue };
         if !card.phone_number.as_deref()
             .is_some_and(|phone| !phone.trim().is_empty() && !crate::phone_number::is_placeholder_msisdn(phone))
         {
@@ -173,8 +193,8 @@ async fn upload_ready_numbers(
         }
     }
     for (country, cards) in by_country {
-        let outcome = upload_sim_numbers(mm, client, api_key, &country, cards).await?;
-        log::info!("[WorldCode auto] uploaded {} number(s) for {}: batches {:?}", outcome.uploaded_count, country, outcome.batch_ids);
+        let outcome = upload_sim_numbers(mm, client, account, &country, cards).await?;
+        log::info!("[auto upload {}] uploaded {} number(s) for {}: batches {:?}", account.platform.id(), outcome.uploaded_count, country, outcome.batch_ids);
         if outcome.responses.iter().any(|response| response.code != "1") {
             anyhow::bail!("the platform rejected part of the upload");
         }
@@ -195,24 +215,27 @@ pub fn remove_numbers_on_exit_blocking() {
     }
 }
 
-/// With auto upload on, numbers must not stay on the platform while the gateway is down.
+/// With auto upload on, numbers must not stay on any platform while the gateway is down.
 pub async fn remove_numbers_on_exit() {
     if !AutoUploadSettings::load().await.enabled {
         return;
     }
-    let Some(api_key) = crate::platform::active().api_key().await else { return };
     let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(10)).build() else { return };
-    match tokio::time::timeout(Duration::from_secs(15), firefox_api::delete_phone_all(&client, &api_key)).await {
+    let accounts = crate::platform::enabled_accounts().await;
+    futures::future::join_all(accounts.iter().map(|account| remove_all_numbers(&client, account))).await;
+}
+
+async fn remove_all_numbers(client: &reqwest::Client, account: &Account) {
+    let tag = account.platform.id();
+    match tokio::time::timeout(Duration::from_secs(15), firefox_api::delete_phone_all(client, account)).await {
         Ok(Ok(response)) if response.code == "1" => {
-            log::info!("[WorldCode auto] removed all numbers from the platform on exit: {:?}", response.data);
-            if let Ok(cards) = SimCard::query_all().await {
-                for mut card in cards.into_iter().filter(|card| card.country_code.is_some()) {
-                    let _ = card.update_country_code(None).await;
-                }
+            log::info!("[auto upload {}] removed all numbers from the platform on exit: {:?}", tag, response.data);
+            if let Err(error) = crate::db::clear_sim_platform(tag, None, None).await {
+                log::warn!("[auto upload {}] cannot clear the upload marks: {}", tag, error);
             }
         }
-        Ok(Ok(response)) => log::warn!("[WorldCode auto] platform refused to remove numbers on exit: {:?}", response.data),
-        Ok(Err(error)) => log::warn!("[WorldCode auto] removing numbers on exit failed: {}", error),
-        Err(_) => log::warn!("[WorldCode auto] removing numbers on exit timed out"),
+        Ok(Ok(response)) => log::warn!("[auto upload {}] platform refused to remove numbers on exit: {:?}", tag, response.data),
+        Ok(Err(error)) => log::warn!("[auto upload {}] removing numbers on exit failed: {}", tag, error),
+        Err(_) => log::warn!("[auto upload {}] removing numbers on exit timed out", tag),
     }
 }

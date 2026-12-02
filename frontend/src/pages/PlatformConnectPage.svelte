@@ -8,12 +8,15 @@
 
   // ── State ──────────────────────────────────────────────────────────────────
   let platforms = $state([]);
-  let activePlatform = $state('worldcode');
   let keyDrafts = $state({});
   let keyVisible = $state({});
+  let deviceDrafts = $state({});
   let platformBusy = $state('');
   let platformMsg = $state({});
-  const activeInfo = $derived(platforms.find(p => p.id === activePlatform));
+  let simPlatforms = $state({});
+  let uploadTargets = $state(new Set());
+  const enabledPlatforms = $derived(platforms.filter(p => p.enabled));
+  const targetPlatforms = $derived(enabledPlatforms.filter(p => uploadTargets.has(p.id) && p.api_key));
 
   let countries = $state([]);
   let selectedCountry = $state('');
@@ -158,8 +161,10 @@
       ]);
       const platformData = platformsRes?.data ?? platformsRes ?? {};
       platforms = platformData.platforms ?? [];
-      activePlatform = platformData.active ?? 'worldcode';
+      simPlatforms = platformData.sim_platforms ?? {};
       keyDrafts = Object.fromEntries(platforms.map(p => [p.id, p.api_key ?? '']));
+      deviceDrafts = Object.fromEntries(platforms.map(p => [p.id, p.device_id ?? '']));
+      uploadTargets = new Set(platforms.filter(p => p.enabled).map(p => p.id));
       const auto = autoRes?.data ?? autoRes ?? {};
       autoUpload = auto.enabled !== false;
       if (!selectedCountry && auto.country_id) selectedCountry = auto.country_id;
@@ -259,18 +264,44 @@
     }
   }
 
-  async function activatePlatform(id) {
-    const target = platforms.find(p => p.id === id);
-    if (!target || id === activePlatform) return;
-    if (!confirm($t('platform_switch_confirm', { name: target.name, old: activeInfo?.name ?? '' }))) return;
-    platformBusy = id;
+  function platformName(id) {
+    return platforms.find(p => p.id === id)?.name ?? id;
+  }
+
+  function toggleUploadTarget(id) {
+    const next = new Set(uploadTargets);
+    next.has(id) ? next.delete(id) : next.add(id);
+    uploadTargets = next;
+  }
+
+  async function setPlatformEnabled(platform, input) {
+    const on = input.checked;
+    if (!on && !confirm($t('platform_disable_confirm', { name: platform.name }))) {
+      input.checked = true;
+      return;
+    }
+    platformBusy = platform.id;
     try {
-      await apiClient.setActivePlatform(id, true);
-      activePlatform = id;
-      setPlatformMsg(id, true, $t('platform_switched', { name: target.name }));
+      await apiClient.setPlatformEnabled(platform.id, on, true);
+      setPlatformMsg(platform.id, true, $t(on ? 'platform_enabled_msg' : 'platform_disabled_msg', { name: platform.name }));
       await fetchData();
     } catch (e) {
-      setPlatformMsg(id, false, e?.data?.error ?? e?.message ?? $t('err_switch_platform'));
+      setPlatformMsg(platform.id, false, e?.data?.error ?? e?.message ?? $t('err_switch_platform'));
+      input.checked = !on;
+    } finally {
+      platformBusy = '';
+    }
+  }
+
+  async function saveDeviceId(id) {
+    platformBusy = id;
+    try {
+      const deviceId = (deviceDrafts[id] ?? '').trim();
+      await apiClient.setPlatformDeviceId(id, deviceId);
+      platforms = platforms.map(p => (p.id === id ? { ...p, device_id: deviceId } : p));
+      setPlatformMsg(id, true, $t('msg_device_id_saved'));
+    } catch (e) {
+      setPlatformMsg(id, false, e?.data?.error ?? e?.message ?? $t('err_key_save_failed'));
     } finally {
       platformBusy = '';
     }
@@ -279,11 +310,15 @@
   async function handleDelete() {
     deleteResult = '';
     deleteError = '';
-    if (!confirm($t('delete_platform_confirm'))) return;
+    if (targetPlatforms.length === 0) {
+      deleteError = $t('err_no_platform_selected');
+      return;
+    }
+    if (!confirm($t('delete_platform_confirm', { names: targetPlatforms.map(p => p.name).join('、') }))) return;
 
     deleting = true;
     try {
-      await apiClient.deleteAllFromPlatform();
+      await apiClient.deleteAllFromPlatform(targetPlatforms.map(p => p.id));
       deleteResult = $t('msg_delete_success');
       selected = new Set();
       await fetchData();
@@ -313,8 +348,8 @@
       uploadError = $t('err_no_country_selected');
       return;
     }
-    if (!activeInfo?.api_key) {
-      uploadError = $t('err_no_api_key');
+    if (targetPlatforms.length === 0) {
+      uploadError = $t('err_no_platform_selected');
       return;
     }
 
@@ -323,6 +358,7 @@
       const response = await apiClient.uploadToFirefox(
         eligibleSimIds,
         selectedCountry,
+        targetPlatforms.map(p => p.id),
       );
       uploadResult = response.data ?? response;
       await fetchData(); // refresh country_code persistence
@@ -374,30 +410,28 @@
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
             {#each platforms as platform (platform.id)}
-              {@const isActive = platform.id === activePlatform}
+              {@const isActive = platform.enabled}
               {@const busy = platformBusy === platform.id}
               {@const msg = platformMsg[platform.id]}
               <div class="rounded-xl border-2 p-4 transition
                           {isActive ? 'border-blue-500 bg-blue-50/50 dark:bg-blue-900/10' : 'border-gray-200 dark:border-zinc-700'}">
                 <div class="flex items-start justify-between gap-2 mb-1">
-                  <div class="flex items-center gap-2 min-w-0">
-                    <Icon icon={isActive ? 'carbon:checkmark-filled' : 'carbon:circle-dash'}
-                      class="w-5 h-5 shrink-0 {isActive ? 'text-blue-600' : 'text-gray-400'}" />
+                  <label class="flex items-center gap-2 min-w-0 cursor-pointer" title={platform.api_key ? '' : $t('platform_key_missing')}>
+                    <input
+                      type="checkbox"
+                      class="w-4 h-4 rounded accent-blue-600 shrink-0"
+                      checked={isActive}
+                      disabled={busy || (!isActive && !platform.api_key)}
+                      onchange={(e) => setPlatformEnabled(platform, e.currentTarget)}
+                    />
                     <span class="text-sm font-semibold text-gray-800 dark:text-gray-100 truncate">{platform.name}</span>
-                  </div>
+                    <span class="text-xs text-gray-500 dark:text-gray-400 shrink-0">{$t('platform_enable_label')}</span>
+                  </label>
                   {#if isActive}
                     <span class="shrink-0 text-xs px-2 py-0.5 rounded-full bg-blue-600 text-white">{$t('platform_active_badge')}</span>
-                  {:else}
-                    <button
-                      onclick={() => activatePlatform(platform.id)}
-                      disabled={busy || !platform.api_key}
-                      title={platform.api_key ? '' : $t('platform_key_missing')}
-                      class="shrink-0 text-xs px-2.5 py-1 rounded-full border border-blue-600 text-blue-600 hover:bg-blue-600 hover:text-white
-                             disabled:opacity-50 disabled:cursor-not-allowed transition"
-                    >{$t('btn_set_active')}</button>
                   {/if}
                 </div>
-                <p class="text-xs text-gray-400 dark:text-gray-500 mb-3 ml-7 truncate">{platform.api_base}</p>
+                <p class="text-xs text-gray-400 dark:text-gray-500 mb-3 ml-6 truncate">{platform.api_base}</p>
 
                 <div class="flex gap-2">
                   <div class="relative flex-1 min-w-0">
@@ -433,6 +467,31 @@
                   >{$t('btn_test_key')}</button>
                 </div>
 
+                {#if platform.device_id_editable}
+                  <label for="device-{platform.id}" class="block mt-3 mb-1 text-xs font-medium text-gray-700 dark:text-gray-300">{$t('device_id_label')}</label>
+                  <div class="flex gap-2">
+                    <input
+                      id="device-{platform.id}"
+                      type="text"
+                      inputmode="numeric"
+                      bind:value={deviceDrafts[platform.id]}
+                      placeholder={$t('device_id_ph')}
+                      class="flex-1 min-w-0 px-3 py-2 rounded-lg border border-gray-300 dark:border-zinc-700
+                             bg-white dark:bg-zinc-950 text-gray-900 dark:text-gray-100 text-sm font-mono
+                             focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <button
+                      onclick={() => saveDeviceId(platform.id)}
+                      disabled={busy || (deviceDrafts[platform.id] ?? '').trim() === (platform.device_id ?? '')}
+                      class="px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium
+                             disabled:opacity-60 disabled:cursor-not-allowed"
+                    >{$t('btn_save_key')}</button>
+                  </div>
+                  <p class="mt-1 text-xs text-gray-400 dark:text-gray-500">{$t('device_id_hint')}</p>
+                {:else if platform.device_id}
+                  <p class="mt-3 text-xs text-gray-500 dark:text-gray-400">{$t('device_id_fixed', { id: platform.device_id })}</p>
+                {/if}
+
                 <p class="mt-2 text-xs flex items-center gap-1
                           {msg ? (msg.ok ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400') : 'text-gray-400'}">
                   {#if msg}
@@ -448,9 +507,18 @@
 
         <!-- Country + Upload card -->
         <div class="bg-white dark:bg-zinc-900 rounded-xl border border-gray-200 dark:border-zinc-800 shadow-sm p-6">
-          <p class="mb-3 text-xs font-medium text-blue-600 dark:text-blue-400 flex items-center gap-1">
-            <Icon icon="carbon:cloud-upload" class="w-4 h-4" /> {$t('platform_upload_target', { name: activeInfo?.name ?? '' })}
-          </p>
+          <div class="mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-medium text-blue-600 dark:text-blue-400">
+            <span class="flex items-center gap-1"><Icon icon="carbon:cloud-upload" class="w-4 h-4" /> {$t('platform_upload_target')}</span>
+            {#each enabledPlatforms as platform (platform.id)}
+              <label class="inline-flex items-center gap-1.5 text-sm text-gray-700 dark:text-gray-200 cursor-pointer">
+                <input type="checkbox" class="rounded accent-blue-600" checked={uploadTargets.has(platform.id)}
+                  disabled={!platform.api_key} onchange={() => toggleUploadTarget(platform.id)} />
+                {platform.name}
+              </label>
+            {:else}
+              <span class="text-red-600 dark:text-red-400">{$t('err_no_platform_selected')}</span>
+            {/each}
+          </div>
           <div class="flex flex-col sm:flex-row sm:items-end gap-4 mb-4">
             <div class="flex-1">
               <label for="country" class="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1.5">
@@ -534,6 +602,9 @@
               {#if uploadResult.batch_ids?.length}
                 <p class="mt-1">{$t('batch_ids')}: {uploadResult.batch_ids.join(', ')}</p>
               {/if}
+              {#each uploadResult.platforms ?? [] as result}
+                <p class="mt-1 {result.ok ? '' : 'text-red-600 dark:text-red-400'}">{result.name}: {result.ok ? 'OK' : result.error}</p>
+              {/each}
             </div>
           {/if}
           {#if uploadError}
@@ -572,7 +643,7 @@
                   <th class="px-3 py-2 text-left font-semibold text-gray-600 dark:text-gray-300">{$t('col_phone_number')}</th>
                   <th class="px-3 py-2 text-left font-semibold text-gray-600 dark:text-gray-300">{$t('col_iccid')}</th>
                   <th class="px-3 py-2 text-left font-semibold text-gray-600 dark:text-gray-300">{$t('col_network_status')}</th>
-                  <th class="px-3 py-2 text-left font-semibold text-gray-600 dark:text-gray-300">{$t('saved_country_label')}</th>
+                  <th class="px-3 py-2 text-left font-semibold text-gray-600 dark:text-gray-300">{$t('col_uploaded_platforms')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -593,7 +664,14 @@
                     <td class="px-3 py-2 font-mono text-gray-700 dark:text-gray-200">{sim.card?.phone_number ?? '—'}</td>
                     <td class="px-3 py-2 font-mono text-gray-500 dark:text-gray-400">{sim.sim_id}</td>
                     <td class="px-3 py-2 text-gray-600 dark:text-gray-300 whitespace-nowrap">{getNetworkStatusLabel(sim)}</td>
-                    <td class="px-3 py-2 text-gray-600 dark:text-gray-300">{countryName(sim.card?.country_code) ?? '—'}</td>
+                    <td class="px-3 py-2 text-gray-600 dark:text-gray-300">
+                      {#each simPlatforms[sim.sim_id] ?? [] as id}
+                        <span class="inline-block mr-1 mb-0.5 px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300"
+                          title={countryName(sim.card?.country_code)}>{platformName(id)}</span>
+                      {:else}
+                        —
+                      {/each}
+                    </td>
                   </tr>
                 {:else}
                   <tr>

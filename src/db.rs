@@ -1285,17 +1285,19 @@ pub struct FirefoxBatchUpload {
     pub country_id: String,
     pub phone_numbers: String,
     pub created_at: Option<chrono::NaiveDateTime>,
+    pub platform: String,
 }
 
 impl FirefoxBatchUpload {
-    pub async fn insert(batch_id: &str, country_id: &str, phone_numbers: &[String]) -> Result<()> {
+    pub async fn insert(platform: &str, batch_id: &str, country_id: &str, phone_numbers: &[String]) -> Result<()> {
         let pool = get_pool()?;
         sqlx::query(
-            "INSERT INTO firefox_batch_uploads (batch_id, country_id, phone_numbers) VALUES (?, ?, ?)",
+            "INSERT INTO firefox_batch_uploads (batch_id, country_id, phone_numbers, platform) VALUES (?, ?, ?, ?)",
         )
         .bind(batch_id)
         .bind(country_id)
         .bind(phone_numbers.join(","))
+        .bind(platform)
         .execute(pool)
         .await?;
         Ok(())
@@ -1305,7 +1307,7 @@ impl FirefoxBatchUpload {
     pub async fn query_by_country(country_id: &str) -> Result<Vec<Self>> {
         let pool = get_pool()?;
         let uploads = sqlx::query_as(
-            "SELECT id, batch_id, country_id, phone_numbers, created_at FROM firefox_batch_uploads WHERE country_id = ? ORDER BY created_at DESC",
+            "SELECT id, batch_id, country_id, phone_numbers, created_at, platform FROM firefox_batch_uploads WHERE country_id = ? ORDER BY created_at DESC",
         )
         .bind(country_id)
         .fetch_all(pool)
@@ -1316,7 +1318,7 @@ impl FirefoxBatchUpload {
     pub async fn query_recent(limit: i64) -> Result<Vec<Self>> {
         let pool = get_pool()?;
         let uploads = sqlx::query_as(
-            "SELECT id, batch_id, country_id, phone_numbers, created_at FROM firefox_batch_uploads ORDER BY created_at DESC LIMIT ?",
+            "SELECT id, batch_id, country_id, phone_numbers, created_at, platform FROM firefox_batch_uploads ORDER BY created_at DESC LIMIT ?",
         )
         .bind(limit)
         .fetch_all(pool)
@@ -1327,7 +1329,7 @@ impl FirefoxBatchUpload {
     pub async fn query_by_batch_id(batch_id: &str) -> Result<Option<Self>> {
         let pool = get_pool()?;
         let upload = sqlx::query_as(
-            "SELECT id, batch_id, country_id, phone_numbers, created_at FROM firefox_batch_uploads WHERE batch_id = ? ORDER BY created_at DESC LIMIT 1",
+            "SELECT id, batch_id, country_id, phone_numbers, created_at, platform FROM firefox_batch_uploads WHERE batch_id = ? ORDER BY created_at DESC LIMIT 1",
         )
         .bind(batch_id)
         .fetch_optional(pool)
@@ -1456,7 +1458,7 @@ pub struct FirefoxPlatformItem {
 
 impl FirefoxPlatformItem {
     #[allow(dead_code)]
-    pub async fn upsert(item_id: &str, country_id: &str, phone_num: &str) -> Result<()> {
+    pub async fn upsert(platform: &str, item_id: &str, country_id: &str, phone_num: &str) -> Result<()> {
         let pool = get_pool()?;
         // sim_cards.id is the ICCID
         let sim_info: Option<(String,)> =
@@ -1471,11 +1473,12 @@ impl FirefoxPlatformItem {
         };
 
         sqlx::query(
-            "INSERT INTO firefox_platform_items (item_id, country_id, phone_num, iccid, sim_id) \
-             VALUES (?, ?, ?, ?, ?) \
+            "INSERT INTO firefox_platform_items (item_id, country_id, phone_num, iccid, sim_id, platform) \
+             VALUES (?, ?, ?, ?, ?, ?) \
              ON CONFLICT(item_id, country_id, phone_num) DO UPDATE SET \
              iccid = excluded.iccid, \
              sim_id = excluded.sim_id, \
+             platform = excluded.platform, \
              updated_at = datetime('now')",
         )
         .bind(item_id)
@@ -1483,9 +1486,22 @@ impl FirefoxPlatformItem {
         .bind(phone_num)
         .bind(iccid)
         .bind(sim_id)
+        .bind(platform)
         .execute(pool)
         .await?;
         Ok(())
+    }
+
+    /// Platforms that recently had orders on this phone, newest first.
+    pub async fn recent_platforms_for_phone(phone_num: &str) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT platform FROM firefox_platform_items WHERE phone_num = ? \
+             GROUP BY platform ORDER BY MAX(updated_at) DESC",
+        )
+        .bind(phone_num)
+        .fetch_all(get_pool()?)
+        .await?;
+        Ok(rows.into_iter().map(|row| row.0).collect())
     }
 
     pub async fn query_all() -> Result<Vec<Self>> {
@@ -1543,19 +1559,6 @@ impl FirefoxPlatformItem {
         .fetch_all(pool)
         .await?;
         Ok(rows.into_iter().map(|row| row.0).collect())
-    }
-
-    pub async fn find_latest_country_for_phone(phone_num: &str) -> Result<Option<String>> {
-        let pool = get_pool()?;
-        let result: Option<(String,)> = sqlx::query_as(
-            "SELECT country_id FROM firefox_platform_items \
-             WHERE phone_num = ? AND TRIM(country_id) <> '' \
-             ORDER BY updated_at DESC LIMIT 1",
-        )
-        .bind(phone_num)
-        .fetch_optional(pool)
-        .await?;
-        Ok(result.map(|r| r.0))
     }
 
     /// (item_id, item_name) the platform is waiting on for this number now; the poll worker
@@ -2070,6 +2073,69 @@ pub async fn remember_item_name(item_id: &str, item_name: &str) -> Result<()> {
     .execute(get_pool()?)
     .await?;
     Ok(())
+}
+
+/// `sim_cards.country_code` stays the "uploaded somewhere" country the rest of the app shows.
+async fn sync_sim_country_codes() -> Result<()> {
+    sqlx::query(
+        "UPDATE sim_cards SET country_code = \
+         (SELECT p.country_id FROM sim_platforms p WHERE p.sim_id = sim_cards.id ORDER BY p.uploaded_at DESC LIMIT 1) \
+         WHERE country_code IS NOT \
+         (SELECT p.country_id FROM sim_platforms p WHERE p.sim_id = sim_cards.id ORDER BY p.uploaded_at DESC LIMIT 1)",
+    )
+    .execute(get_pool()?)
+    .await?;
+    Ok(())
+}
+
+/// (platform, country_id) for every platform the SIM's number is uploaded to.
+pub async fn sim_platforms(sim_id: &str) -> Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as("SELECT platform, country_id FROM sim_platforms WHERE sim_id = ?")
+        .bind(sim_id)
+        .fetch_all(get_pool()?)
+        .await?)
+}
+
+/// (sim_id, platform) for all uploads.
+pub async fn all_sim_platforms() -> Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as("SELECT sim_id, platform FROM sim_platforms ORDER BY sim_id, platform")
+        .fetch_all(get_pool()?)
+        .await?)
+}
+
+pub async fn mark_sim_platform(sim_id: &str, platform: &str, country_id: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO sim_platforms (sim_id, platform, country_id) VALUES (?, ?, ?) \
+         ON CONFLICT(sim_id, platform) DO UPDATE SET country_id = excluded.country_id, uploaded_at = CURRENT_TIMESTAMP",
+    )
+    .bind(sim_id)
+    .bind(platform)
+    .bind(country_id)
+    .execute(get_pool()?)
+    .await?;
+    sync_sim_country_codes().await
+}
+
+/// Forgets uploads on `platform`; `sim_ids` None means every SIM, `country_id` limits to one country.
+pub async fn clear_sim_platform(platform: &str, sim_ids: Option<&[String]>, country_id: Option<&str>) -> Result<()> {
+    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new("DELETE FROM sim_platforms WHERE platform = ");
+    query.push_bind(platform);
+    if let Some(country_id) = country_id {
+        query.push(" AND country_id = ").push_bind(country_id);
+    }
+    if let Some(sim_ids) = sim_ids {
+        if sim_ids.is_empty() {
+            return Ok(());
+        }
+        query.push(" AND sim_id IN (");
+        let mut separated = query.separated(", ");
+        for sim_id in sim_ids {
+            separated.push_bind(sim_id);
+        }
+        separated.push_unseparated(")");
+    }
+    query.build().execute(get_pool()?).await?;
+    sync_sim_country_codes().await
 }
 
 pub async fn upsert_firefox_item_prices(items: &[FirefoxItemPriceUpsert]) -> Result<()> {

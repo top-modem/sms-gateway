@@ -1652,125 +1652,86 @@ impl Modem {
         Ok(())
     }
 
-    /// Uploads received messages (already stored in the `sms` table) to the WorldCode platform.
+    /// Uploads received messages (already stored in the `sms` table) to the enabled platforms
+    /// the number is on; with several, only to those waiting for the number.
     pub(crate) async fn upload_incoming_sms(&self, sms_list: &[ModemSMS]) {
-        let sms_list = sms_list.to_vec();
-        // ── Upload received SMS to 火狐狸 platform ────────────────
         let sim_id = self.sim_id.read().await.clone().unwrap_or_default();
         if sim_id.is_empty() {
+            log::warn!("Skipping SMS upload: SIM ID is empty on device {}", self.name);
+            return;
+        }
+        let card = match SimCard::query_all().await {
+            Ok(cards) => cards.into_iter().find(|c| c.id == sim_id),
+            Err(e) => {
+                log::warn!("[{}] Skipping SMS upload: failed to query sim_cards: {}", sim_id, e);
+                return;
+            }
+        };
+        let Some(phone_num) = card.and_then(|card| card.phone_number).filter(|p| !p.trim().is_empty()) else {
+            log::warn!("[{}] Skipping SMS upload: SIM card has no phone number", sim_id);
+            return;
+        };
+        let uploads = crate::db::sim_platforms(&sim_id).await.unwrap_or_else(|e| {
+            log::warn!("[{}] Failed to read platform uploads: {}", sim_id, e);
+            Vec::new()
+        });
+        let mut targets = Vec::new();
+        for account in crate::platform::enabled_accounts().await {
+            if let Some((_, country_id)) = uploads.iter().find(|(platform, _)| platform == account.platform.id()) {
+                targets.push((account, country_id.clone()));
+            }
+        }
+        if targets.is_empty() {
             log::warn!(
-                "Skipping 火狐狸 SMS upload: SIM ID is empty on device {}",
-                self.name
+                "[{}] Skipping SMS upload: number {} is not uploaded to any enabled platform (e.g. removed on exit and not uploaded again)",
+                sim_id, phone_num
             );
-        } else {
-            match SimCard::query_all().await {
-                Ok(cards) => {
-                    if let Some(mut card) = cards.into_iter().find(|c| c.id == sim_id) {
-                        if let Some(phone_num) = card.phone_number.clone().filter(|p| !p.trim().is_empty()) {
-                            let mut country_id = card.country_code.clone().filter(|c| !c.trim().is_empty());
+            return;
+        }
+        let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build() {
+            Ok(client) => client,
+            Err(e) => {
+                log::error!("[{}] Failed to build HTTP client for SMS upload: {}", sim_id, e);
+                return;
+            }
+        };
+        if targets.len() > 1 {
+            let mut waiting = Vec::new();
+            for (account, country_id) in &targets {
+                if wait_list_items_for_phone(&client, account, &phone_num).await.is_some_and(|items| !items.is_empty()) {
+                    waiting.push((account.clone(), country_id.clone()));
+                }
+            }
+            if !waiting.is_empty() {
+                targets = waiting;
+            } else {
+                // Nobody waits now (order just finished or list unreachable): use the platform of the latest order.
+                let recent = crate::db::FirefoxPlatformItem::recent_platforms_for_phone(&phone_num).await.unwrap_or_default();
+                if let Some(latest) = recent.first() {
+                    if targets.iter().any(|(account, _)| account.platform.id() == latest) {
+                        targets.retain(|(account, _)| account.platform.id() == latest);
+                    }
+                }
+            }
+        }
+        for (account, country_id) in &targets {
+            self.upload_incoming_sms_to(&client, account, country_id, &sim_id, &phone_num, sms_list).await;
+        }
+    }
 
-                            if country_id.is_none() {
-                                match crate::db::FirefoxPlatformItem::find_latest_country_for_phone(&phone_num).await {
-                                    Ok(resolved_country_id) => {
-                                        if let Some(resolved_country_id) = resolved_country_id.filter(|c| !c.trim().is_empty()) {
-                                            log::info!(
-                                                "[{}] Backfilled SIM country_code from latest platform item for phone {}: {}",
-                                                sim_id,
-                                                phone_num,
-                                                resolved_country_id
-                                            );
-                                            if let Err(e) = card.update_country_code(Some(resolved_country_id.clone())).await {
-                                                log::warn!(
-                                                    "[{}] Failed to persist backfilled country_code for phone {}: {}",
-                                                    sim_id,
-                                                    phone_num,
-                                                    e
-                                                );
-                                            }
-                                            country_id = Some(resolved_country_id);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        log::warn!(
-                                            "[{}] Failed to resolve latest country_id for phone {}: {}",
-                                            sim_id,
-                                            phone_num,
-                                            e
-                                        );
-                                    }
-                                }
-                            }
-
-                            if let Some(country_id) = country_id {
-                            match crate::db::AppSetting::get(crate::platform::active().key_setting()).await {
-                                Ok(Some(api_key)) => {
-                                    match reqwest::Client::builder()
-                                        .timeout(std::time::Duration::from_secs(10))
-                                        .build()
-                                    {
-                                        Ok(client) => {
-                                            let normalized_phone = phone_num
-                                                .chars()
-                                                .filter(|c| c.is_ascii_digit())
-                                                .collect::<String>()
-                                                .trim_start_matches('0')
-                                                .to_string();
-
-                                            let wait_list_item_ids: Vec<String> = match crate::firefox_api::get_wait_phone_list(&client, &api_key).await {
-                                                Ok(wait_resp) => {
-                                                    wait_resp
-                                                        .data
-                                                        .and_then(|d| d.as_array().cloned())
-                                                        .map(|items| {
-                                                            items.into_iter().filter_map(|item| {
-                                                                let phone_match = item
-                                                                    .get("Phone_Num")
-                                                                    .and_then(|v| v.as_str())
-                                                                    .map(|p| {
-                                                                        let np = p
-                                                                            .chars()
-                                                                            .filter(|c| c.is_ascii_digit())
-                                                                            .collect::<String>()
-                                                                            .trim_start_matches('0')
-                                                                            .to_string();
-                                                                        !np.is_empty() && np == normalized_phone
-                                                                    })
-                                                                    .unwrap_or(false);
-
-                                                                if !phone_match {
-                                                                    return None;
-                                                                }
-
-                                                                item.get("Item_ID").and_then(|v| {
-                                                                    if let Some(s) = v.as_str() {
-                                                                        let trimmed = s.trim();
-                                                                        if trimmed.is_empty() {
-                                                                            None
-                                                                        } else {
-                                                                            Some(trimmed.to_string())
-                                                                        }
-                                                                    } else if let Some(n) = v.as_i64() {
-                                                                        Some(n.to_string())
-                                                                    } else if let Some(n) = v.as_u64() {
-                                                                        Some(n.to_string())
-                                                                    } else {
-                                                                        None
-                                                                    }
-                                                                })
-                                                            }).collect()
-                                                        })
-                                                        .unwrap_or_default()
-                                                }
-                                                Err(e) => {
-                                                    log::warn!(
-                                                        "[{}] Failed to read wait-list for phone {}: {}",
-                                                        sim_id,
-                                                        phone_num,
-                                                        e
-                                                    );
-                                                    Vec::new()
-                                                }
-                                            };
+    async fn upload_incoming_sms_to(
+        &self,
+        client: &reqwest::Client,
+        api_key: &crate::platform::Account,
+        country_id: &str,
+        sim_id: &str,
+        phone_num: &str,
+        sms_list: &[ModemSMS],
+    ) {
+                                            let sms_list = sms_list.to_vec();
+                                        {
+                                            let wait_list_item_ids: Vec<String> =
+                                                wait_list_items_for_phone(client, api_key, phone_num).await.unwrap_or_default();
 
                                             let recent_item_ids = match crate::db::FirefoxPlatformItem::recent_items_for_phone(&phone_num, 5).await {
                                                 Ok(v) => v,
@@ -1938,6 +1899,7 @@ impl Modem {
                                                             };
 
                                                             let retry_item = crate::firefox_upload_retry::FirefoxUploadRetryItem::new(
+                                                                api_key.platform,
                                                                 sms_id,
                                                                 phone_num.to_string(),
                                                                 country_id.to_string(),
@@ -2011,6 +1973,7 @@ impl Modem {
                                                         };
 
                                                         let retry_item = crate::firefox_upload_retry::FirefoxUploadRetryItem::new(
+                                                            api_key.platform,
                                                             sms_id,
                                                             phone_num.to_string(),
                                                             country_id.to_string(),
@@ -2032,111 +1995,6 @@ impl Modem {
                                                 }
                                             }
                                         }
-                                        Err(e) => {
-                                            log::error!(
-                                                "[{}] Failed to build HTTP client for 火狐狸 SMS upload: {}",
-                                                sim_id,
-                                                e
-                                            );
-
-                                            // Enqueue all SMS for retry when HTTP client fails
-                                            for sms in &sms_list {
-                                                if sms.send {
-                                                    continue;
-                                                }
-
-                                                let sms_id = match crate::db::Sms::find_latest_incoming_id_by_sim_message(
-                                                    &sim_id,
-                                                    &sms.message,
-                                                )
-                                                .await
-                                                {
-                                                    Ok(Some(id)) => id,
-                                                    Ok(None) => {
-                                                        log::error!(
-                                                            "[{}] Failed to enqueue retry after HTTP client build failure: sms row not found (sim_id={}, phone={})",
-                                                            sim_id,
-                                                            sim_id,
-                                                            phone_num
-                                                        );
-                                                        continue;
-                                                    }
-                                                    Err(resolve_err) => {
-                                                        log::error!(
-                                                            "[{}] Failed to resolve sms_id after HTTP client build failure: {}",
-                                                            sim_id,
-                                                            resolve_err
-                                                        );
-                                                        continue;
-                                                    }
-                                                };
-
-                                                let retry_item = crate::firefox_upload_retry::FirefoxUploadRetryItem::new(
-                                                    sms_id,
-                                                    phone_num.to_string(),
-                                                    country_id.to_string(),
-                                                    sms.message.clone(),
-                                                    format!("HTTP client build failed: {}", e),
-                                                    None,
-                                                );
-
-                                                if let Ok(pool) = crate::db::get_pool() {
-                                                    if let Err(enqueue_err) = crate::firefox_upload_retry::FirefoxUploadRetryItem::insert(pool, &retry_item).await {
-                                                        log::error!(
-                                                            "[{}] Failed to enqueue retry after HTTP client build failure: {}",
-                                                            sim_id,
-                                                            enqueue_err
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(None) => {
-                                    log::warn!(
-                                        "[{}] Skipping WorldCode SMS upload: app_settings.worldcode_api_key is not set",
-                                        sim_id
-                                    );
-                                }
-                                Err(e) => {
-                                    log::warn!(
-                                        "[{}] Skipping WorldCode SMS upload: failed to read worldcode_api_key: {}",
-                                        sim_id,
-                                        e
-                                    );
-                                }
-                            }
-                            } else {
-                                log::warn!(
-                                    "[{}] Skipping SMS upload: number {} is not uploaded to {} (no country set, e.g. removed on platform switch/exit and not uploaded again)",
-                                    sim_id,
-                                    phone_num,
-                                    crate::platform::active().name()
-                                );
-                            }
-                        } else {
-                            log::warn!(
-                                "[{}] Skipping 火狐狸 SMS upload: SIM card missing country_code or phone_number",
-                                sim_id
-                            );
-                        }
-                    } else {
-                        log::warn!(
-                            "[{}] Skipping 火狐狸 SMS upload: SIM card record not found in database",
-                            sim_id
-                        );
-                    }
-                }
-                Err(e) => {
-                    log::warn!(
-                        "[{}] Skipping 火狐狸 SMS upload: failed to query sim_cards: {}",
-                        sim_id,
-                        e
-                    );
-                }
-            }
-        }
     }
 
     /// Lists all stored SMS, saves them to the database and only then deletes the handled
@@ -4740,6 +4598,30 @@ mod tests {
 
 /// Decode a UCS2 hex string (e.g. "00410042" → "AB").
 /// Parse `+CUSD: <m>[,"<str>"[,<dcs>]]`; the text may contain commas.
+/// Item ids the platform waits for on this phone; None when the waiting list cannot be read.
+async fn wait_list_items_for_phone(client: &reqwest::Client, account: &crate::platform::Account, phone: &str) -> Option<Vec<String>> {
+    fn normalize(phone: &str) -> String {
+        phone.chars().filter(|c| c.is_ascii_digit()).collect::<String>().trim_start_matches('0').to_string()
+    }
+    let wanted = normalize(phone);
+    let response = match crate::firefox_api::get_wait_phone_list(client, account).await {
+        Ok(response) => response,
+        Err(e) => {
+            log::warn!("[{}] Failed to read wait-list for phone {}: {:#}", account.platform.id(), phone, e);
+            return None;
+        }
+    };
+    let rows = response.data.and_then(|data| data.as_array().cloned()).unwrap_or_default();
+    Some(rows.iter()
+        .filter(|row| row.get("Phone_Num").and_then(|v| v.as_str()).is_some_and(|p| !wanted.is_empty() && normalize(p) == wanted))
+        .filter_map(|row| match row.get("Item_ID")? {
+            serde_json::Value::String(id) => Some(id.trim().to_string()).filter(|id| !id.is_empty()),
+            serde_json::Value::Number(id) => Some(id.to_string()),
+            _ => None,
+        })
+        .collect())
+}
+
 /// Last field of `+COPS: <mode>,<format>,<oper>,<AcT>`; None when not registered.
 fn cops_access_technology(response: &str) -> Option<u8> {
     let line = response.lines().find_map(|line| line.trim().strip_prefix("+COPS:"))?;

@@ -19,11 +19,13 @@ pub struct FirefoxUploadRetryItem {
     pub last_response_code: Option<String>,
     pub created_at: chrono::NaiveDateTime,
     pub updated_at: chrono::NaiveDateTime,
+    pub platform: String,
 }
 
 impl FirefoxUploadRetryItem {
     /// Create a new retry item with exponential backoff
     pub fn new(
+        platform: crate::platform::Platform,
         sms_id: i64,
         phone_number: String,
         country_id: String,
@@ -49,6 +51,7 @@ impl FirefoxUploadRetryItem {
             last_response_code: response_code,
             created_at: now,
             updated_at: now,
+            platform: platform.id().to_string(),
         }
     }
 
@@ -67,7 +70,7 @@ impl FirefoxUploadRetryItem {
             INSERT INTO firefox_upload_retry_queue
             (id, sms_id, phone_number, country_id, message, retry_count, max_retries, platform,
              next_retry_at, last_error, last_response_code, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'worldcode', ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&item.id)
@@ -77,6 +80,7 @@ impl FirefoxUploadRetryItem {
         .bind(&item.message)
         .bind(item.retry_count)
         .bind(item.max_retries)
+        .bind(&item.platform)
         .bind(item.next_retry_at)
         .bind(&item.last_error)
         .bind(&item.last_response_code)
@@ -94,7 +98,7 @@ impl FirefoxUploadRetryItem {
         let items = sqlx::query_as::<_, Self>(
             r#"
             SELECT * FROM firefox_upload_retry_queue
-            WHERE platform = 'worldcode' AND next_retry_at <= ? AND retry_count < max_retries
+            WHERE platform IN ('worldcode', 'redline') AND next_retry_at <= ? AND retry_count < max_retries
             ORDER BY next_retry_at ASC
             LIMIT ?
             "#,
@@ -251,7 +255,7 @@ mod worldcode_retry_tests {
             .execute(&pool).await.unwrap();
         sqlx::raw_sql(include_str!("../migrations/20261106000002_worldcode_retry_provider.sql"))
             .execute(&pool).await.unwrap();
-        let mut current = FirefoxUploadRetryItem::new(1, "7848998171".into(), "eng".into(), "test".into(), "test".into(), None);
+        let mut current = FirefoxUploadRetryItem::new(crate::platform::Platform::RedLine, 1, "7848998171".into(), "eng".into(), "test".into(), "test".into(), None);
         current.next_retry_at = Utc::now().naive_utc() - Duration::minutes(1);
         FirefoxUploadRetryItem::insert(&pool, &current).await.unwrap();
         let mut legacy = current.clone();
@@ -262,6 +266,7 @@ mod worldcode_retry_tests {
         let ready = FirefoxUploadRetryItem::get_ready_for_retry(&pool, 10).await.unwrap();
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].id, current.id);
+        assert_eq!(ready[0].platform, "redline");
         let retained: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM firefox_upload_retry_queue WHERE id = ?")
             .bind(&legacy.id).fetch_one(&pool).await.unwrap();
         assert_eq!(retained, 1);

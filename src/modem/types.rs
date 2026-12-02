@@ -142,6 +142,10 @@ impl SignalQuality {
                 }
             })
     }
+
+    pub fn rssi(&self) -> i32 {
+        self.rssi
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

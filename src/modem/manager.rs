@@ -2541,7 +2541,7 @@ impl ModemManager {
                     };
                 }
 
-                log::info!(
+                log::debug!(
                     "SIM status on {} is READY (was {}); checking ICCID for stale cached state.",
                     modem.com_port, iccid
                 );
@@ -3640,12 +3640,12 @@ impl ModemManager {
         modem.send_ussd(code).await.map_err(Into::into)
     }
 
-    pub async fn send_ussd_on_legacy_network(&self, sim_id: &str, code: &str, stop: &std::sync::atomic::AtomicBool) -> Result<String, String> {
+    pub async fn send_ussd_on_legacy_network(&self, sim_id: &str, code: &str, stop: &std::sync::atomic::AtomicBool, max_wait: Option<Duration>) -> Result<String, String> {
         let modem = self
             .get_modem(sim_id)
             .await
             .ok_or_else(|| format!("Modem not found for SIM ID: {}", sim_id))?;
-        modem.send_ussd_on_legacy_network(code, stop).await
+        modem.send_ussd_on_legacy_network(code, stop, max_wait).await
     }
 
     pub async fn read_spn(&self, sim_id: &str) -> Option<String> {

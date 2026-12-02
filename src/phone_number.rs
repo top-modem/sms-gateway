@@ -26,6 +26,9 @@ pub struct PhoneNumberTask {
     /// Same as `cancel_requested`, readable by a port waiting for 2G registration.
     #[serde(skip)]
     pub stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Ports in the middle of a lookup (radio mode switched); they must not be restarted.
+    #[serde(skip)]
+    pub busy_ports: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -409,7 +412,9 @@ where
                 return PhoneResult { com_port: info.com_port, sim_id: info.sim_id, phone_number: None,
                     status: PhoneResultStatus::Skipped, message: "已停止".to_string() };
             }
+            task.write().await.busy_ports.insert(info.com_port.to_ascii_uppercase());
             let outcome = lookup(mm.clone(), info.clone()).await;
+            task.write().await.busy_ports.remove(&info.com_port.to_ascii_uppercase());
             let (phone_number, status, message) = match outcome {
                 Ok(Some(phone)) => match write_phone_number(&mm, &info.sim_id, &phone).await {
                     Ok(()) => (Some(phone), PhoneResultStatus::Success, "已获取并保存号码".to_string()),
@@ -445,10 +450,12 @@ where
 /// `auto`, rounds repeat until every selected Vodafone SIM has a number or the task is stopped:
 /// a SIM without a number is useless.
 pub async fn ussd_batch(mm: Arc<ModemManager>, task: TaskHandle, code: String, com_ports: Vec<String>, auto: bool) {
-    const AUTO_ROUND_PAUSE_SECS: u64 = 30;
+    const AUTO_ROUND_PAUSE_SECS: u64 = 10;
+    // A port without 2G coverage must not hold the round; it is tried again next round.
+    let max_wait = auto.then_some(Duration::from_secs(180));
     let mut round = 1;
     loop {
-        ussd_round(mm.clone(), task.clone(), &code, com_ports.clone()).await;
+        ussd_round(mm.clone(), task.clone(), &code, com_ports.clone(), max_wait).await;
         if !auto || task.read().await.cancel_requested {
             break;
         }
@@ -480,7 +487,7 @@ pub async fn ussd_batch(mm: Arc<ModemManager>, task: TaskHandle, code: String, c
     t.current = "取号完成".to_string();
 }
 
-async fn ussd_round(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_ports: Vec<String>) {
+async fn ussd_round(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_ports: Vec<String>, max_wait: Option<Duration>) {
     let stop = task.read().await.stop.clone();
     lookup_missing_numbers(mm, task, "ussd", com_ports, false, |mm, info| {
         let code = code.to_string();
@@ -489,7 +496,7 @@ async fn ussd_round(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_por
             if let Some(reason) = ussd_unavailable_reason(info.imsi.as_deref()) {
                 return Err(reason.to_string());
             }
-            let response = mm.send_ussd_on_legacy_network(&info.sim_id, &code, &stop).await?;
+            let response = mm.send_ussd_on_legacy_network(&info.sim_id, &code, &stop, max_wait).await?;
             match extract_phone_from_ussd(&response) {
                 Some(phone) => Ok(Some(phone)),
                 None => Err(format!("USSD 回复中未找到号码: {}", response)),

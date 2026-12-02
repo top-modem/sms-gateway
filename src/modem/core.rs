@@ -3009,23 +3009,41 @@ impl Modem {
         Ok(())
     }
 
-    /// Waits for 2G (CREG) registration until it succeeds, `stop` is set or the port is closed.
-    async fn wait_2g_registration(&self, stop: &std::sync::atomic::AtomicBool) -> bool {
+    /// Access technology of the serving cell from AT+COPS? (0/1/3 = GSM, 2 = 3G, 7 = 4G).
+    async fn serving_access_technology(&self) -> Option<u8> {
+        cops_access_technology(&self.send_command("AT+COPS?\r\n").await.ok()?)
+    }
+
+    async fn csq_rssi(&self) -> Option<i32> {
+        self.get_signal_quality().await.ok().flatten().map(|signal| signal.rssi())
+    }
+
+    /// Waits until the module is registered on a GSM cell, `stop` is set, the port is closed or
+    /// `max_wait` passes. CREG alone is not enough: right after the switch it still reports the
+    /// LTE combined attach.
+    async fn wait_2g_registration(&self, stop: &std::sync::atomic::AtomicBool, max_wait: Option<Duration>) -> Result<(), String> {
         let started = Instant::now();
         let mut next_report = Duration::from_secs(60);
         loop {
-            if self.wait_registered(&[false], Duration::from_secs(10)).await.is_some() {
-                return true;
+            let registered = self.wait_registered(&[false], Duration::from_secs(1)).await.is_some();
+            let act = self.serving_access_technology().await;
+            if registered && matches!(act, Some(0 | 1 | 3)) {
+                return Ok(());
             }
             if stop.load(std::sync::atomic::Ordering::SeqCst)
                 || matches!(*self._connection_state.read().await, ConnectionState::Disconnected)
             {
-                return false;
+                return Err("等待注册到 2G 时已停止".to_string());
+            }
+            if max_wait.is_some_and(|limit| started.elapsed() >= limit) {
+                return Err(format!("{} 秒内未注册到 2G（{}），下一轮再试", started.elapsed().as_secs(), signal_note(self.csq_rssi().await)));
             }
             if started.elapsed() >= next_report {
-                info!("[USSD {}] still waiting for 2G registration after {} s", self.com_port, started.elapsed().as_secs());
+                info!("[USSD {}] still waiting for 2G after {} s: creg_registered={} act={:?} {}",
+                    self.com_port, started.elapsed().as_secs(), registered, act, signal_note(self.csq_rssi().await));
                 next_report += Duration::from_secs(60);
             }
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
 
@@ -3053,21 +3071,26 @@ impl Modem {
     }
 
     /// USSD only works on 2G: switch to GSM only, send the code, then restore automatic (4G) mode.
-    /// Without 2G registration no number can be read, so the wait only ends when `stop` is set.
-    pub async fn send_ussd_on_legacy_network(&self, code: &str, stop: &std::sync::atomic::AtomicBool) -> Result<String, String> {
+    /// Without 2G registration no number can be read, so with no `max_wait` the wait only ends when `stop` is set.
+    pub async fn send_ussd_on_legacy_network(&self, code: &str, stop: &std::sync::atomic::AtomicBool, max_wait: Option<Duration>) -> Result<String, String> {
         let original = self.nwscanmode().await.map_err(|e| format!("读取网络模式失败: {}", e))?;
         info!("[USSD {}] original nwscanmode={}, switching to 2G for {}", self.com_port, original, code);
         let result = match self.set_nwscanmode(1).await {
-            Err(e) => Err(format!("切换到 2G 失败: {}", e)),
-            Ok(()) => {
-                if self.wait_2g_registration(stop).await {
-                    info!("[USSD {}] registered on 2G, sending {}", self.com_port, code);
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    self.send_ussd(code).await.map_err(|e| format!("2G USSD 失败: {}", e))
-                } else {
-                    Err("等待注册到 2G 时已停止".to_string())
-                }
+            Err(e) => {
+                // Some modules reject GSM-only mode (CME ERROR 3); USSD may still pass on the current network.
+                warn!("[USSD {}] module rejected 2G-only mode ({}); sending {} on the current network", self.com_port, Self::format_log(&e.to_string()), code);
+                self.send_ussd(code).await.map_err(|ussd_error| format!(
+                    "模块拒绝切换到 2G（{}），在当前网络发送也失败: {}", Self::format_log(&e.to_string()), ussd_error))
             }
+            Ok(()) => match self.wait_2g_registration(stop, max_wait).await {
+                Ok(()) => {
+                    let rssi = self.csq_rssi().await;
+                    info!("[USSD {}] registered on 2G ({}), sending {}", self.com_port, signal_note(rssi), code);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    self.send_ussd(code).await.map_err(|e| format!("2G USSD 失败（{}）: {}", signal_note(rssi), e))
+                }
+                Err(error) => Err(error),
+            },
         };
         // A port that was already 2G/3G-only still goes back to automatic (4G) selection.
         let restore = if matches!(original, 1 | 2) { 0 } else { original };
@@ -4535,6 +4558,15 @@ mod tests {
     use super::Modem;
 
     #[test]
+    fn cops_access_technology_reads_last_field() {
+        use super::cops_access_technology;
+        assert_eq!(cops_access_technology("\r\n+COPS: 0,0,\"vodafone UK\",0\r\n\r\nOK\r\n"), Some(0));
+        assert_eq!(cops_access_technology("+COPS: 0,2,\"23415\",7\r\nOK"), Some(7));
+        assert_eq!(cops_access_technology("+COPS: 0,0,\"0076006F0064\",3"), Some(3));
+        assert_eq!(cops_access_technology("+COPS: 0\r\nOK"), None);
+    }
+
+    #[test]
     fn sim_busy_is_transient_not_recoverable() {
         for response in ["+CME ERROR: 14", "Command failed: \\r\\n+CME ERROR: 14\\r\\n", "+cme error 14"] {
             assert!(Modem::is_sim_busy_error(&std::io::Error::other(response)), "{}", response);
@@ -4665,6 +4697,23 @@ mod tests {
 
 /// Decode a UCS2 hex string (e.g. "00410042" → "AB").
 /// Parse `+CUSD: <m>[,"<str>"[,<dcs>]]`; the text may contain commas.
+/// Last field of `+COPS: <mode>,<format>,<oper>,<AcT>`; None when not registered.
+fn cops_access_technology(response: &str) -> Option<u8> {
+    let line = response.lines().find_map(|line| line.trim().strip_prefix("+COPS:"))?;
+    if line.split(',').count() < 4 {
+        return None;
+    }
+    line.rsplit(',').next()?.trim().parse().ok()
+}
+
+fn signal_note(rssi: Option<i32>) -> String {
+    match rssi {
+        None | Some(99) => "无信号 CSQ 99".to_string(),
+        Some(rssi) if rssi < 10 => format!("信号弱 CSQ {}", rssi),
+        Some(rssi) => format!("CSQ {}", rssi),
+    }
+}
+
 fn parse_cusd(line: &str) -> io::Result<String> {
     let body = line.trim().strip_prefix("+CUSD:").unwrap_or(line).trim();
     let status = body.split(',').next().unwrap_or("").trim();

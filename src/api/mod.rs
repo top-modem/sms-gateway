@@ -1226,7 +1226,10 @@ async fn restart_ports(
     let mut seen = HashSet::new();
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
-    let phone_task_running = get_phone_number_task().read().await.running;
+    let busy_ports = {
+        let task = get_phone_number_task().read().await;
+        if task.running { task.busy_ports.clone() } else { HashSet::new() }
+    };
 
     for requested in request.com_ports {
         let normalized = requested.trim().to_ascii_uppercase();
@@ -1242,8 +1245,8 @@ async fn restart_ports(
             }));
             continue;
         };
-        let block = if phone_task_running {
-            Some("Phone-number task (USSD/free SMS) is running".to_string())
+        let block = if busy_ports.contains(&com_port.to_ascii_uppercase()) {
+            Some("该端口正在取号（USSD/短信），请先停止取号任务".to_string())
         } else {
             state.mm.restart_block_reason(&com_port).await
         };
@@ -1837,6 +1840,7 @@ async fn phone_numbers_status() -> Response {
         results: task.results.clone(),
         cancel_requested: task.cancel_requested,
         stop: task.stop.clone(),
+        busy_ports: Default::default(),
     };
     Json(task_clone).into_response()
 }

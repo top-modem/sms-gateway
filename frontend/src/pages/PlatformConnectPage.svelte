@@ -7,10 +7,13 @@
   let { onBack = () => {} } = $props();
 
   // ── State ──────────────────────────────────────────────────────────────────
-  let apiKey = $state('');
-  let savingKey = $state(false);
-  let keyMessage = $state('');
-  let keyError = $state('');
+  let platforms = $state([]);
+  let activePlatform = $state('worldcode');
+  let keyDrafts = $state({});
+  let keyVisible = $state({});
+  let platformBusy = $state('');
+  let platformMsg = $state({});
+  const activeInfo = $derived(platforms.find(p => p.id === activePlatform));
 
   let countries = $state([]);
   let selectedCountry = $state('');
@@ -146,14 +149,17 @@
     loading = true;
     error = '';
     try {
-      const [keyRes, countriesRes, infoRes, cardsRes, autoRes] = await Promise.all([
-        apiClient.getFirefoxApiKey(),
+      const [platformsRes, countriesRes, infoRes, cardsRes, autoRes] = await Promise.all([
+        apiClient.getPlatforms(),
         apiClient.getFirefoxCountries(),
         apiClient.getAllSimsInfo(),
         apiClient.getAllSimCards(),
         apiClient.getWorldcodeAutoUpload(),
       ]);
-      apiKey = keyRes?.data?.api_key ?? '';
+      const platformData = platformsRes?.data ?? platformsRes ?? {};
+      platforms = platformData.platforms ?? [];
+      activePlatform = platformData.active ?? 'worldcode';
+      keyDrafts = Object.fromEntries(platforms.map(p => [p.id, p.api_key ?? '']));
       const auto = autoRes?.data ?? autoRes ?? {};
       autoUpload = auto.enabled !== false;
       if (!selectedCountry && auto.country_id) selectedCountry = auto.country_id;
@@ -219,17 +225,54 @@
     return countries.find(c => c.id === code)?.name ?? code;
   }
 
-  async function saveApiKey() {
-    keyMessage = '';
-    keyError = '';
-    savingKey = true;
+  function setPlatformMsg(id, ok, text) {
+    platformMsg = { ...platformMsg, [id]: { ok, text } };
+  }
+
+  async function savePlatformKey(id) {
+    const key = (keyDrafts[id] ?? '').trim();
+    platformBusy = id;
     try {
-      await apiClient.setFirefoxApiKey(apiKey.trim());
-      keyMessage = $t('msg_key_saved');
+      await apiClient.setPlatformKey(id, key);
+      platforms = platforms.map(p => (p.id === id ? { ...p, api_key: key } : p));
+      setPlatformMsg(id, true, $t('msg_key_saved'));
+      return true;
     } catch (e) {
-      keyError = e?.data?.error ?? e?.message ?? $t('err_key_save_failed');
+      setPlatformMsg(id, false, e?.data?.error ?? e?.message ?? $t('err_key_save_failed'));
+      return false;
     } finally {
-      savingKey = false;
+      platformBusy = '';
+    }
+  }
+
+  async function testPlatformKey(id) {
+    const saved = platforms.find(p => p.id === id)?.api_key ?? '';
+    if ((keyDrafts[id] ?? '').trim() !== saved && !(await savePlatformKey(id))) return;
+    platformBusy = id;
+    try {
+      await apiClient.testPlatformKey(id);
+      setPlatformMsg(id, true, $t('platform_test_ok'));
+    } catch (e) {
+      setPlatformMsg(id, false, e?.data?.error ?? e?.message ?? $t('err_test_key'));
+    } finally {
+      platformBusy = '';
+    }
+  }
+
+  async function activatePlatform(id) {
+    const target = platforms.find(p => p.id === id);
+    if (!target || id === activePlatform) return;
+    if (!confirm($t('platform_switch_confirm', { name: target.name, old: activeInfo?.name ?? '' }))) return;
+    platformBusy = id;
+    try {
+      await apiClient.setActivePlatform(id, true);
+      activePlatform = id;
+      setPlatformMsg(id, true, $t('platform_switched', { name: target.name }));
+      await fetchData();
+    } catch (e) {
+      setPlatformMsg(id, false, e?.data?.error ?? e?.message ?? $t('err_switch_platform'));
+    } finally {
+      platformBusy = '';
     }
   }
 
@@ -270,7 +313,7 @@
       uploadError = $t('err_no_country_selected');
       return;
     }
-    if (!apiKey.trim()) {
+    if (!activeInfo?.api_key) {
       uploadError = $t('err_no_api_key');
       return;
     }
@@ -324,47 +367,90 @@
       </div>
     {:else}
       <div class="max-w-4xl mx-auto space-y-6">
-        <!-- API Key card -->
+        <!-- Platforms card -->
         <div class="bg-white dark:bg-zinc-900 rounded-xl border border-gray-200 dark:border-zinc-800 shadow-sm p-6">
-          <h2 class="text-sm font-semibold text-gray-800 dark:text-gray-100 mb-1">{$t('platform_api_key_title')}</h2>
-          <p class="text-xs text-gray-500 dark:text-gray-400 mb-4">{$t('platform_api_key_desc')}</p>
+          <h2 class="text-sm font-semibold text-gray-800 dark:text-gray-100 mb-1">{$t('platform_select_title')}</h2>
+          <p class="text-xs text-gray-500 dark:text-gray-400 mb-4">{$t('platform_select_desc')}</p>
 
-          <div class="flex gap-3">
-            <input
-              type="text"
-              bind:value={apiKey}
-              placeholder={$t('platform_api_key_ph')}
-              class="flex-1 px-3 py-2 rounded-lg border border-gray-300 dark:border-zinc-700
-                     bg-white dark:bg-zinc-950 text-gray-900 dark:text-gray-100 text-sm
-                     focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
-            <button
-              onclick={saveApiKey}
-              disabled={savingKey}
-              class="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium
-                     disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-2"
-            >
-              {#if savingKey}
-                <Icon icon="carbon:loading" class="w-4 h-4 animate-spin" />
-              {/if}
-              {$t('btn_save_key')}
-            </button>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {#each platforms as platform (platform.id)}
+              {@const isActive = platform.id === activePlatform}
+              {@const busy = platformBusy === platform.id}
+              {@const msg = platformMsg[platform.id]}
+              <div class="rounded-xl border-2 p-4 transition
+                          {isActive ? 'border-blue-500 bg-blue-50/50 dark:bg-blue-900/10' : 'border-gray-200 dark:border-zinc-700'}">
+                <div class="flex items-start justify-between gap-2 mb-1">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <Icon icon={isActive ? 'carbon:checkmark-filled' : 'carbon:circle-dash'}
+                      class="w-5 h-5 shrink-0 {isActive ? 'text-blue-600' : 'text-gray-400'}" />
+                    <span class="text-sm font-semibold text-gray-800 dark:text-gray-100 truncate">{platform.name}</span>
+                  </div>
+                  {#if isActive}
+                    <span class="shrink-0 text-xs px-2 py-0.5 rounded-full bg-blue-600 text-white">{$t('platform_active_badge')}</span>
+                  {:else}
+                    <button
+                      onclick={() => activatePlatform(platform.id)}
+                      disabled={busy || !platform.api_key}
+                      title={platform.api_key ? '' : $t('platform_key_missing')}
+                      class="shrink-0 text-xs px-2.5 py-1 rounded-full border border-blue-600 text-blue-600 hover:bg-blue-600 hover:text-white
+                             disabled:opacity-50 disabled:cursor-not-allowed transition"
+                    >{$t('btn_set_active')}</button>
+                  {/if}
+                </div>
+                <p class="text-xs text-gray-400 dark:text-gray-500 mb-3 ml-7 truncate">{platform.api_base}</p>
+
+                <div class="flex gap-2">
+                  <div class="relative flex-1 min-w-0">
+                    <input
+                      type={keyVisible[platform.id] ? 'text' : 'password'}
+                      bind:value={keyDrafts[platform.id]}
+                      placeholder={$t('platform_api_key_ph')}
+                      autocomplete="off"
+                      class="w-full px-3 py-2 pr-14 rounded-lg border border-gray-300 dark:border-zinc-700
+                             bg-white dark:bg-zinc-950 text-gray-900 dark:text-gray-100 text-sm font-mono
+                             focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <button
+                      type="button"
+                      onclick={() => (keyVisible = { ...keyVisible, [platform.id]: !keyVisible[platform.id] })}
+                      class="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-gray-500 hover:text-gray-700 dark:hover:text-gray-200"
+                    >{keyVisible[platform.id] ? $t('btn_hide_key') : $t('btn_show_key')}</button>
+                  </div>
+                  <button
+                    onclick={() => savePlatformKey(platform.id)}
+                    disabled={busy}
+                    class="px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium
+                           disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-1.5"
+                  >
+                    {#if busy}<Icon icon="carbon:loading" class="w-4 h-4 animate-spin" />{/if}
+                    {$t('btn_save_key')}
+                  </button>
+                  <button
+                    onclick={() => testPlatformKey(platform.id)}
+                    disabled={busy || !(keyDrafts[platform.id] ?? '').trim()}
+                    class="px-3 py-2 rounded-lg border border-gray-300 dark:border-zinc-700 text-sm text-gray-700 dark:text-gray-200
+                           hover:bg-gray-50 dark:hover:bg-zinc-800 disabled:opacity-60 disabled:cursor-not-allowed"
+                  >{$t('btn_test_key')}</button>
+                </div>
+
+                <p class="mt-2 text-xs flex items-center gap-1
+                          {msg ? (msg.ok ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400') : 'text-gray-400'}">
+                  {#if msg}
+                    <Icon icon={msg.ok ? 'carbon:checkmark' : 'carbon:warning'} class="w-4 h-4 shrink-0" /> {msg.text}
+                  {:else}
+                    {platform.api_key ? $t('platform_key_saved') : $t('platform_key_missing')}
+                  {/if}
+                </p>
+              </div>
+            {/each}
           </div>
-
-          {#if keyMessage}
-            <p class="mt-3 text-xs text-green-600 dark:text-green-400 flex items-center gap-1">
-              <Icon icon="carbon:checkmark" class="w-4 h-4" /> {keyMessage}
-            </p>
-          {/if}
-          {#if keyError}
-            <p class="mt-3 text-xs text-red-600 dark:text-red-400 flex items-center gap-1">
-              <Icon icon="carbon:warning" class="w-4 h-4" /> {keyError}
-            </p>
-          {/if}
         </div>
 
         <!-- Country + Upload card -->
         <div class="bg-white dark:bg-zinc-900 rounded-xl border border-gray-200 dark:border-zinc-800 shadow-sm p-6">
+          <p class="mb-3 text-xs font-medium text-blue-600 dark:text-blue-400 flex items-center gap-1">
+            <Icon icon="carbon:cloud-upload" class="w-4 h-4" /> {$t('platform_upload_target', { name: activeInfo?.name ?? '' })}
+          </p>
           <div class="flex flex-col sm:flex-row sm:items-end gap-4 mb-4">
             <div class="flex-1">
               <label for="country" class="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1.5">

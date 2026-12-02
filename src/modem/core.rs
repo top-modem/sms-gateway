@@ -1702,7 +1702,7 @@ impl Modem {
                             }
 
                             if let Some(country_id) = country_id {
-                            match crate::db::AppSetting::get(crate::firefox_api::API_KEY_SETTING).await {
+                            match crate::db::AppSetting::get(crate::platform::active().key_setting()).await {
                                 Ok(Some(api_key)) => {
                                     match reqwest::Client::builder()
                                         .timeout(std::time::Duration::from_secs(10))

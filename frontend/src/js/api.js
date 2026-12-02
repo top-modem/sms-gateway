@@ -232,6 +232,22 @@ class ApiClient {
         return FetchApi.get('/api/settings/worldcode-auto-upload');
     }
 
+    async getPlatforms() {
+        return FetchApi.get('/api/platforms');
+    }
+
+    async setPlatformKey(platformId, apiKey) {
+        return FetchApi.put(`/api/platforms/${platformId}/key`, { api_key: apiKey }, {}, 'application/json');
+    }
+
+    async testPlatformKey(platformId) {
+        return FetchApi.post(`/api/platforms/${platformId}/test`, {});
+    }
+
+    async setActivePlatform(platformId, removeFromOld = true) {
+        return FetchApi.post('/api/platforms/active', { platform: platformId, remove_from_old: removeFromOld });
+    }
+
     async setWorldcodeAutoUpload(enabled, countryId) {
         return FetchApi.put('/api/settings/worldcode-auto-upload', { enabled, country_id: countryId ?? '' }, {}, 'application/json');
     }

@@ -30,6 +30,7 @@ mod mms_retrieve;
 mod mms_worker;
 mod modem;
 mod phone_number;
+mod platform;
 mod platform_auto;
 mod service_control;
 mod sound_player;
@@ -134,6 +135,7 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
     if let Err(err) = db_init().await {
         return Err(err.into());
     }
+    platform::load_active().await;
     #[cfg(debug_assertions)]
     let config = match config::AppConfig::load(&PathBuf::from("./config.toml")) {
         Ok(config) => config,
@@ -283,6 +285,10 @@ async fn firefox_item_catalog_sync_worker() {
 }
 
 async fn sync_firefox_item_catalog_if_due() -> anyhow::Result<()> {
+    // The catalog is WorldCode's; RedLine names come from its waiting list.
+    if platform::active() != platform::Platform::WorldCode {
+        return Ok(());
+    }
     let now = Utc::now().naive_utc();
     let last_sync = db::AppSetting::get("worldcode_item_catalog_last_sync_at")
         .await?
@@ -539,7 +545,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
             continue;
         }
 
-        let api_key = match db::AppSetting::get(firefox_api::API_KEY_SETTING).await {
+        let api_key = match db::AppSetting::get(platform::active().key_setting()).await {
             Ok(Some(key)) => key,
             _ => continue,
         };
@@ -587,6 +593,12 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
 
                             if phone_num == "?" || item_id == "?" || country_id == "?" {
                                 continue;
+                            }
+
+                            if let Some(item_name) = item.get("Item_Name").and_then(|v| v.as_str()).map(str::trim).filter(|name| !name.is_empty()) {
+                                if let Err(e) = db::remember_item_name(&item_id, item_name).await {
+                                    log::warn!("[火狐狸轮询] 保存项目名称失败 - Item_ID: {}, 错误: {}", item_id, e);
+                                }
                             }
 
                             if let Err(e) = db::FirefoxPlatformItem::upsert(&item_id, country_id, phone_num).await {

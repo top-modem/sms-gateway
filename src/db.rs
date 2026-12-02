@@ -2043,6 +2043,20 @@ pub struct FirefoxItemPriceUpsert {
     pub country_title: Option<String>,
 }
 
+/// Item name reported by the platform's waiting list (RedLine `Details=1`).
+pub async fn remember_item_name(item_id: &str, item_name: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO firefox_item_names (item_id, item_name) VALUES (?, ?) \
+         ON CONFLICT(item_id) DO UPDATE SET item_name = excluded.item_name \
+         WHERE firefox_item_names.item_name IS NOT excluded.item_name",
+    )
+    .bind(item_id)
+    .bind(item_name)
+    .execute(get_pool()?)
+    .await?;
+    Ok(())
+}
+
 pub async fn upsert_firefox_item_prices(items: &[FirefoxItemPriceUpsert]) -> Result<()> {
     if items.is_empty() {
         return Ok(());

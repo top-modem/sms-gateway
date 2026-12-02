@@ -346,6 +346,10 @@ pub async fn run_api(
         .route("/settings/worldcode-api-key", get(get_firefox_api_key).put(set_firefox_api_key))
         .route("/settings/welcome-sms-sync", get(get_welcome_sms_sync).put(set_welcome_sms_sync))
         .route("/settings/worldcode-auto-upload", get(get_worldcode_auto_upload).put(set_worldcode_auto_upload))
+        .route("/platforms", get(list_platforms))
+        .route("/platforms/active", post(set_active_platform))
+        .route("/platforms/{id}/key", put(set_platform_key))
+        .route("/platforms/{id}/test", post(test_platform_key))
         .route("/settings/voice-otp", get(get_voice_otp_settings).put(set_voice_otp_settings).with_state(modem_manager.clone()))
         .route("/settings/aliyun-asr", get(get_aliyun_asr_settings).put(set_aliyun_asr_settings))
         .route("/settings/aliyun-asr/test", post(test_aliyun_asr))
@@ -2728,6 +2732,102 @@ async fn set_welcome_sms_sync(Json(request): Json<WelcomeSmsSyncSetting>) -> Res
     }
 }
 
+async fn list_platforms() -> Response {
+    let mut platforms = Vec::new();
+    for platform in crate::platform::Platform::ALL {
+        platforms.push(json!({
+            "id": platform.id(),
+            "name": platform.name(),
+            "api_base": platform.api_base(),
+            "api_key": platform.api_key().await.unwrap_or_default(),
+        }));
+    }
+    Json(json!({ "active": crate::platform::active().id(), "platforms": platforms })).into_response()
+}
+
+fn platform_from_path(id: &str) -> Result<crate::platform::Platform, Response> {
+    crate::platform::Platform::from_id(id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": format!("Unknown platform: {}", id)}))).into_response())
+}
+
+async fn set_platform_key(Path(id): Path<String>, Json(request): Json<SetFirefoxApiKeyRequest>) -> Response {
+    let platform = match platform_from_path(&id) {
+        Ok(platform) => platform,
+        Err(response) => return response,
+    };
+    let api_key = request.api_key.trim();
+    match AppSetting::set(platform.key_setting(), (!api_key.is_empty()).then_some(api_key)).await {
+        Ok(()) => Json(json!({"message": "API key saved"})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Failed to save API key: {}", e)}))).into_response(),
+    }
+}
+
+async fn test_platform_key(Path(id): Path<String>) -> Response {
+    let platform = match platform_from_path(&id) {
+        Ok(platform) => platform,
+        Err(response) => return response,
+    };
+    let Some(api_key) = platform.api_key().await else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "API key not configured"}))).into_response();
+    };
+    let client = match reqwest::Client::builder().timeout(Duration::from_secs(15)).build() {
+        Ok(client) => client,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": e.to_string()}))).into_response(),
+    };
+    match firefox_api::check_key(&client, platform, &api_key).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"ok": false, "error": format!("{:#}", e)}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetActivePlatformRequest {
+    platform: String,
+    /// Delete every number from the platform being left, so orders are not taken there any more.
+    #[serde(default)]
+    remove_from_old: bool,
+}
+
+async fn set_active_platform(Json(request): Json<SetActivePlatformRequest>) -> Response {
+    let platform = match platform_from_path(&request.platform) {
+        Ok(platform) => platform,
+        Err(response) => return response,
+    };
+    let previous = crate::platform::active();
+    if platform == previous {
+        return Json(json!({"active": platform.id(), "removed_from_old": false})).into_response();
+    }
+    let mut removed = false;
+    if request.remove_from_old {
+        if let Some(api_key) = previous.api_key().await {
+            let client = match reqwest::Client::builder().timeout(Duration::from_secs(15)).build() {
+                Ok(client) => client,
+                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+            };
+            match firefox_api::delete_phone_all(&client, &api_key).await {
+                Ok(response) if response.code == "1" => removed = true,
+                Ok(response) => return (StatusCode::BAD_GATEWAY, Json(json!({
+                    "error": format!("{} refused to delete the numbers: {}", previous.name(), response.data.unwrap_or_default())
+                }))).into_response(),
+                Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({
+                    "error": format!("Deleting the numbers from {} failed: {:#}", previous.name(), e)
+                }))).into_response(),
+            }
+        }
+    }
+    // The saved country marks a SIM as uploaded to the active platform.
+    if let Ok(cards) = SimCard::query_all().await {
+        for mut card in cards.into_iter().filter(|card| card.country_code.is_some()) {
+            let _ = card.update_country_code(None).await;
+        }
+    }
+    if let Err(e) = crate::platform::set_active(platform).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Failed to save the active platform: {}", e)}))).into_response();
+    }
+    log::info!("[platform] switched from {} to {} (numbers removed from old: {})", previous.name(), platform.name(), removed);
+    Json(json!({"active": platform.id(), "removed_from_old": removed})).into_response()
+}
+
 async fn get_worldcode_auto_upload() -> Response {
     Json(json!(crate::platform_auto::AutoUploadSettings::load().await)).into_response()
 }
@@ -2871,7 +2971,7 @@ async fn firefox_upload(
 // ─── Helper: read api key + build http client ────────────────────────────
 
 async fn get_firefox_client() -> Result<(String, reqwest::Client), Response> {
-    let api_key = AppSetting::get(firefox_api::API_KEY_SETTING)
+    let api_key = AppSetting::get(crate::platform::active().key_setting())
         .await
         .map_err(|e| {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Failed to read API key: {}", e)}))).into_response()
@@ -3297,7 +3397,7 @@ async fn firefox_money_stats(State(modem_manager): State<ModemManagerRef>) -> Re
 
     let mut wait_count_by_phone: HashMap<String, i64> = HashMap::new();
     let mut wait_count_by_sim: HashMap<String, i64> = HashMap::new();
-    if let Ok(Some(api_key)) = AppSetting::get(firefox_api::API_KEY_SETTING).await {
+    if let Ok(Some(api_key)) = AppSetting::get(crate::platform::active().key_setting()).await {
         if !api_key.trim().is_empty() {
             if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
                 if let Ok(wait_resp) = firefox_api::get_wait_phone_list(&client, &api_key).await {

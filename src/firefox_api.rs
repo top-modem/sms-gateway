@@ -1,7 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-const API_BASE: &str = "https://www.worldcode.win/ksapi.ashx";
 const USER_API_BASE: &str = "https://www.worldcode.win/yhapi.ashx";
 pub const API_KEY_SETTING: &str = "worldcode_api_key";
 
@@ -175,7 +174,24 @@ where
 }
 
 fn seller_request(client: &reqwest::Client, method: reqwest::Method, api_key: &str) -> reqwest::RequestBuilder {
-    client.request(method, API_BASE).query(&[("key", api_key)])
+    client.request(method, crate::platform::active().api_base()).query(&[("key", api_key)])
+}
+
+/// Checks a key against a platform; "key不存在" is the platforms' reply to a wrong token.
+pub async fn check_key(client: &reqwest::Client, platform: crate::platform::Platform, api_key: &str) -> Result<()> {
+    let response = client.get(platform.api_base())
+        .query(&[("key", api_key), ("act", "GetWaitPhoneList")])
+        .send().await.map_err(reqwest::Error::without_url)
+        .context("Failed to reach the platform")?;
+    if !response.status().is_success() {
+        bail!("Platform returned HTTP {}", response.status());
+    }
+    let text = response.text().await.map_err(reqwest::Error::without_url)?;
+    if text.contains("key不存在") {
+        bail!("key不存在（API Key 不正确或未开通 KS API）");
+    }
+    serde_json::from_str::<serde_json::Value>(&text).context("Unexpected platform reply")?;
+    Ok(())
 }
 
 fn user_catalog_request(client: &reqwest::Client, keyword: Option<&str>) -> reqwest::RequestBuilder {
@@ -541,7 +557,13 @@ pub async fn get_wait_phone_list(
         tokio::time::sleep(WAIT_LIST_MIN_INTERVAL - since).await;
     }
     cache.last_request = Some(std::time::Instant::now());
-    let result: Result<WaitPhoneListResponse> = do_get(client, api_key, &[("act", "GetWaitPhoneList")]).await;
+    // RedLine adds the item name and code type (sms/voice/missed_call) to each row.
+    let query: &[(&str, &str)] = if crate::platform::active() == crate::platform::Platform::RedLine {
+        &[("act", "GetWaitPhoneList"), ("Details", "1")]
+    } else {
+        &[("act", "GetWaitPhoneList")]
+    };
+    let result: Result<WaitPhoneListResponse> = do_get(client, api_key, query).await;
     cache.response = result.as_ref().ok().map(|response| (api_key.to_string(), response.clone()));
     result
 }

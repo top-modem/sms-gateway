@@ -130,8 +130,7 @@ pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
         if !settings.enabled {
             continue;
         }
-        let Some(api_key) = AppSetting::get(firefox_api::API_KEY_SETTING).await.ok().flatten()
-            .filter(|key| !key.trim().is_empty()) else { continue };
+        let Some(api_key) = crate::platform::active().api_key().await else { continue };
         if let Err(error) = upload_ready_numbers(&mm, &client, &api_key, &settings).await {
             log::warn!("[WorldCode auto] upload failed, retrying in 5 minutes: {:#}", error);
             skip_checks = BACKOFF_CHECKS;
@@ -201,8 +200,7 @@ pub async fn remove_numbers_on_exit() {
     if !AutoUploadSettings::load().await.enabled {
         return;
     }
-    let Some(api_key) = AppSetting::get(firefox_api::API_KEY_SETTING).await.ok().flatten()
-        .filter(|key| !key.trim().is_empty()) else { return };
+    let Some(api_key) = crate::platform::active().api_key().await else { return };
     let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(10)).build() else { return };
     match tokio::time::timeout(Duration::from_secs(15), firefox_api::delete_phone_all(&client, &api_key)).await {
         Ok(Ok(response)) if response.code == "1" => {

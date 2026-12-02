@@ -3009,6 +3009,26 @@ impl Modem {
         Ok(())
     }
 
+    /// Waits for 2G (CREG) registration until it succeeds, `stop` is set or the port is closed.
+    async fn wait_2g_registration(&self, stop: &std::sync::atomic::AtomicBool) -> bool {
+        let started = Instant::now();
+        let mut next_report = Duration::from_secs(60);
+        loop {
+            if self.wait_registered(&[false], Duration::from_secs(10)).await.is_some() {
+                return true;
+            }
+            if stop.load(std::sync::atomic::Ordering::SeqCst)
+                || matches!(*self._connection_state.read().await, ConnectionState::Disconnected)
+            {
+                return false;
+            }
+            if started.elapsed() >= next_report {
+                info!("[USSD {}] still waiting for 2G registration after {} s", self.com_port, started.elapsed().as_secs());
+                next_report += Duration::from_secs(60);
+            }
+        }
+    }
+
     /// Waits until one of the domains (true = EPS/4G via CEREG, false = CS via CREG) is registered
     /// and returns which one.
     async fn wait_registered(&self, domains: &[bool], timeout: Duration) -> Option<bool> {
@@ -3033,22 +3053,21 @@ impl Modem {
     }
 
     /// USSD only works on 2G: switch to GSM only, send the code, then restore automatic (4G) mode.
-    pub async fn send_ussd_on_legacy_network(&self, code: &str) -> Result<String, String> {
+    /// Without 2G registration no number can be read, so the wait only ends when `stop` is set.
+    pub async fn send_ussd_on_legacy_network(&self, code: &str, stop: &std::sync::atomic::AtomicBool) -> Result<String, String> {
         let original = self.nwscanmode().await.map_err(|e| format!("读取网络模式失败: {}", e))?;
         info!("[USSD {}] original nwscanmode={}, switching to 2G for {}", self.com_port, original, code);
         let result = match self.set_nwscanmode(1).await {
             Err(e) => Err(format!("切换到 2G 失败: {}", e)),
-            Ok(()) => match self.wait_registered(&[false], Duration::from_secs(45)).await {
-                None => {
-                    info!("[USSD {}] not registered on 2G within 45s", self.com_port);
-                    Err("无法注册到 2G 网络".to_string())
-                }
-                Some(_) => {
+            Ok(()) => {
+                if self.wait_2g_registration(stop).await {
                     info!("[USSD {}] registered on 2G, sending {}", self.com_port, code);
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     self.send_ussd(code).await.map_err(|e| format!("2G USSD 失败: {}", e))
+                } else {
+                    Err("等待注册到 2G 时已停止".to_string())
                 }
-            },
+            }
         };
         // A port that was already 2G/3G-only still goes back to automatic (4G) selection.
         let restore = if matches!(original, 1 | 2) { 0 } else { original };

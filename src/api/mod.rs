@@ -1791,6 +1791,7 @@ async fn phone_numbers_cancel() -> Response {
     let mut task = get_phone_number_task().write().await;
     if task.running {
         task.cancel_requested = true;
+        task.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         task.current = "正在停止：等待进行中的端口完成并恢复网络".to_string();
     }
     (StatusCode::OK, Json(json!({"status": "stopping"}))).into_response()
@@ -1812,6 +1813,7 @@ async fn claim_phone_number_task(task: &TaskHandle, task_type: &str) -> bool {
     }
     t.running = true;
     t.cancel_requested = false;
+    t.stop.store(false, std::sync::atomic::Ordering::SeqCst);
     t.task_type = task_type.to_string();
     t.done = 0;
     t.total = 0;
@@ -1830,6 +1832,7 @@ async fn phone_numbers_status() -> Response {
         errors: task.errors.clone(),
         results: task.results.clone(),
         cancel_requested: task.cancel_requested,
+        stop: task.stop.clone(),
     };
     Json(task_clone).into_response()
 }

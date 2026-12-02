@@ -4,27 +4,36 @@ use super::core::Modem;
 use crate::api::SseManager;
 use crate::db::{Call, FirefoxPlatformItem, SimCard};
 
-/// WorldCode item for Viber (see firefox_item_names); used when the item name is unknown.
+/// WorldCode items for Viber and WhatsApp (see firefox_item_names); used when the item name is unknown.
 const VIBER_ITEM_ID: &str = "1049";
+const WHATSAPP_ITEM_ID: &str = "1000";
 
 /// What the platform is waiting on for the SIM's number when a call rings.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum WaitingFor {
     /// Viber flash call: the code is the last 4 digits of the caller number; never answer.
     Viber,
-    /// Another app (e.g. WhatsApp) that may deliver its code by voice.
+    /// WhatsApp voice call: press the key the IVR names, then hear the code.
+    WhatsApp,
+    /// Another app that reads its code out in the call.
     OtherApp,
     Nothing,
 }
 
+fn names(items: &[(String, Option<String>)], item_id: &str, word: &str) -> bool {
+    items.iter().any(|(id, name)| id == item_id || name.as_deref().is_some_and(|name| name.to_lowercase().contains(word)))
+}
+
 pub(super) fn classify(items: &[(String, Option<String>)]) -> WaitingFor {
     if items.is_empty() {
-        return WaitingFor::Nothing;
+        WaitingFor::Nothing
+    } else if names(items, VIBER_ITEM_ID, "viber") {
+        WaitingFor::Viber
+    } else if names(items, WHATSAPP_ITEM_ID, "whats") {
+        WaitingFor::WhatsApp
+    } else {
+        WaitingFor::OtherApp
     }
-    let is_viber = |(item_id, name): &(String, Option<String>)| {
-        item_id == VIBER_ITEM_ID || name.as_deref().is_some_and(|name| name.to_lowercase().contains("viber"))
-    };
-    if items.iter().any(is_viber) { WaitingFor::Viber } else { WaitingFor::OtherApp }
 }
 
 pub(super) async fn waiting_for(sim_id: &str) -> WaitingFor {
@@ -93,6 +102,8 @@ mod tests {
         assert_eq!(classify(&[item("1049", Some("Viber"))]), WaitingFor::Viber);
         assert_eq!(classify(&[item("1049", None)]), WaitingFor::Viber);
         assert_eq!(classify(&[item("2000", Some("Viber（VB）"))]), WaitingFor::Viber);
-        assert_eq!(classify(&[item("1000", Some("whatsapp（WS/WA）"))]), WaitingFor::OtherApp);
+        assert_eq!(classify(&[item("1000", Some("whatsapp（WS/WA）"))]), WaitingFor::WhatsApp);
+        assert_eq!(classify(&[item("1000", None)]), WaitingFor::WhatsApp);
+        assert_eq!(classify(&[item("1006", Some("Telegram/TG（飞机）"))]), WaitingFor::OtherApp);
     }
 }

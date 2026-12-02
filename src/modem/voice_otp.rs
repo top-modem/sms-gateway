@@ -389,9 +389,29 @@ async fn run(
     state(io, progress, "completed").await
 }
 
+/// How an answered call on a voice OTP port is handled, from what the platform waits for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum CallMode {
+    /// WhatsApp: press the key the IVR names, then read the code.
+    VoiceOtp,
+    /// Another app the platform waits for: read the spoken code and upload it, no key press.
+    SpokenCode,
+    /// Not on the waiting list: transcribe only.
+    TranscribeOnly,
+}
+
 /// Callers the platform is not waiting on: record the first seconds, hang up and transcribe,
 /// without pressing any key.
 const LISTEN_ONLY: Duration = Duration::from_secs(10);
+
+/// Spoken codes differ in length between apps; the configured length is preferred.
+fn spoken_code(text: &str, preferred: usize) -> Result<String> {
+    crate::transcribe::extract_voice_otp(text, preferred).or_else(|error| {
+        (4..=8).filter(|length| *length != preferred)
+            .find_map(|length| crate::transcribe::extract_voice_otp(text, length).ok())
+            .ok_or(error)
+    })
+}
 
 async fn listen(
     io: &impl CallIo,
@@ -400,6 +420,7 @@ async fn listen(
     cancel: &mut VoiceCancellation,
     file: &str,
     record_for: Duration,
+    read_code: bool,
 ) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(settings.deadline_seconds);
     cancellable(async { Ok(()) }, cancel, deadline).await?;
@@ -422,13 +443,16 @@ async fn listen(
     state(io, progress, "transcribing_prompt").await?;
     let text = survives_hangup(io.transcribe(&audio, crate::aliyun_asr::Priority::Background), cancel, deadline).await?;
     progress.app = crate::transcribe::detect_voice_app(&text);
-    progress.prompt_transcript = Some(text);
+    progress.prompt_transcript = Some(text.clone());
+    if read_code {
+        progress.otp = Some(spoken_code(&text, settings.otp_length)?);
+    }
     state(io, progress, "completed").await
 }
 
 pub(super) async fn maybe_start(
     modem: Arc<Modem>, call_id: String, sim_id: String,
-    config: Option<Arc<TranscribeConfig>>, sse: Arc<SseManager>, listen_only: bool,
+    config: Option<Arc<TranscribeConfig>>, sse: Arc<SseManager>, mode: CallMode,
 ) -> Result<bool> {
     let settings = VoiceOtpSettings::load().await?;
     if !settings.handles(&modem.com_port) {
@@ -458,10 +482,12 @@ pub(super) async fn maybe_start(
     tokio::spawn(async move {
         let _permit = permit;
         let mut progress = VoiceOtpProgress { provider: "aliyun".into(), ..Default::default() };
-        let outcome = if listen_only {
-            listen(&io, &settings, &mut progress, &mut cancellation, &prompt_file, LISTEN_ONLY).await
-        } else {
-            run(&io, &settings, &mut progress, &mut cancellation, &prompt_file, &code_file).await
+        let outcome = match mode {
+            CallMode::VoiceOtp => run(&io, &settings, &mut progress, &mut cancellation, &prompt_file, &code_file).await,
+            CallMode::SpokenCode => listen(&io, &settings, &mut progress, &mut cancellation, &code_file,
+                Duration::from_secs(settings.code_seconds), true).await,
+            CallMode::TranscribeOnly => listen(&io, &settings, &mut progress, &mut cancellation, &prompt_file,
+                LISTEN_ONLY, false).await,
         };
         if let (Ok(()), Some(otp)) = (&outcome, progress.otp.clone()) {
             tokio::spawn(deliver_as_sms(modem.clone(), io.sim_id.clone(), call_id.clone(),
@@ -702,7 +728,7 @@ mod tests {
         let (_sender, receiver) = oneshot::channel();
         let (_user_sender, mut cancellation) = VoiceCancellation::for_test(receiver);
         let mut progress = VoiceOtpProgress::default();
-        listen(&io, &settings(), &mut progress, &mut cancellation, "listen.amr", Duration::ZERO).await.unwrap();
+        listen(&io, &settings(), &mut progress, &mut cancellation, "listen.amr", Duration::ZERO, false).await.unwrap();
         assert_eq!(progress.state, "completed");
         assert_eq!(progress.prompt_transcript.as_deref(), Some("Hello, this is your delivery driver."));
         assert_eq!(progress.otp, None);
@@ -711,6 +737,18 @@ mod tests {
         assert!(events.iter().all(|event| !event.starts_with("dtmf:")));
         assert!(position("record:listen.amr") < position("hangup"));
         assert!(position("hangup") < position("download:listen.amr"));
+    }
+
+    #[tokio::test]
+    async fn spoken_code_of_another_app_is_read_without_pressing_a_key() {
+        let io = FakeCall::new(&["Your Telegram code is 4 8 2 1. Your Telegram code is 4 8 2 1."]);
+        let (_sender, receiver) = oneshot::channel();
+        let (_user_sender, mut cancellation) = VoiceCancellation::for_test(receiver);
+        let mut progress = VoiceOtpProgress::default();
+        listen(&io, &settings(), &mut progress, &mut cancellation, "code.amr", Duration::ZERO, true).await.unwrap();
+        assert_eq!(progress.otp.as_deref(), Some("4821"));
+        assert_eq!(progress.app.as_deref(), Some("Telegram"));
+        assert!(io.events.lock().unwrap().iter().all(|event| !event.starts_with("dtmf:")));
     }
 
     #[test]

@@ -3640,12 +3640,12 @@ impl ModemManager {
         modem.send_ussd(code).await.map_err(Into::into)
     }
 
-    pub async fn send_ussd_on_legacy_network(&self, sim_id: &str, code: &str) -> Result<String, String> {
+    pub async fn send_ussd_on_legacy_network(&self, sim_id: &str, code: &str, stop: &std::sync::atomic::AtomicBool) -> Result<String, String> {
         let modem = self
             .get_modem(sim_id)
             .await
             .ok_or_else(|| format!("Modem not found for SIM ID: {}", sim_id))?;
-        modem.send_ussd_on_legacy_network(code).await
+        modem.send_ussd_on_legacy_network(code, stop).await
     }
 
     pub async fn read_spn(&self, sim_id: &str) -> Option<String> {
@@ -3905,9 +3905,9 @@ impl ModemManager {
 
     async fn start_inbound_audio(
         modem: Arc<Modem>, sim_id: String, call_id: String,
-        config: Option<Arc<TranscribeConfig>>, sse: Arc<SseManager>, listen_only: bool,
+        config: Option<Arc<TranscribeConfig>>, sse: Arc<SseManager>, mode: super::voice_otp::CallMode,
     ) -> anyhow::Result<()> {
-        match super::voice_otp::maybe_start(modem.clone(), call_id.clone(), sim_id.clone(), config, sse, listen_only).await {
+        match super::voice_otp::maybe_start(modem.clone(), call_id.clone(), sim_id.clone(), config, sse, mode).await {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(error) => {
@@ -4009,7 +4009,7 @@ impl ModemManager {
                 direction: "inbound".into(),
             });
             Self::start_inbound_audio(modem, sim_id.to_string(), call_id,
-                self.transcribe_config.read().await.clone(), sse, false).await?;
+                self.transcribe_config.read().await.clone(), sse, super::voice_otp::CallMode::VoiceOtp).await?;
         }
 
         Ok(())
@@ -4213,9 +4213,13 @@ impl ModemManager {
                             }
                             let voice_port = crate::transcribe::VoiceOtpSettings::load().await
                                 .is_ok_and(|settings| settings.handles(&modem.com_port));
-                            let listen_only = voice_port && waiting == super::flash_call::WaitingFor::Nothing;
-                            if listen_only {
-                                info!("[URC {}] call {} from {:?}: number is not on the platform waiting list; answering to record and transcribe 10 s", sim_id, id, current_phone);
+                            let call_mode = match waiting {
+                                super::flash_call::WaitingFor::WhatsApp => super::voice_otp::CallMode::VoiceOtp,
+                                super::flash_call::WaitingFor::OtherApp => super::voice_otp::CallMode::SpokenCode,
+                                _ => super::voice_otp::CallMode::TranscribeOnly,
+                            };
+                            if voice_port {
+                                info!("[URC {}] call {} from {:?}: platform waits for {:?}; answering as {:?}", sim_id, id, current_phone, waiting, call_mode);
                             }
                             // Check if auto-answer is enabled
                             let should_auto_answer = transcribe_cfg
@@ -4278,7 +4282,7 @@ impl ModemManager {
                                         direction: "inbound".into(),
                                     });
                                     if let Err(error) = Self::start_inbound_audio(modem.clone(), sim_id.clone(), id.clone(),
-                                        transcribe_cfg.clone(), sse.clone(), listen_only).await {
+                                        transcribe_cfg.clone(), sse.clone(), call_mode).await {
                                         error!("[URC {}] cannot start call audio: {}", sim_id, error);
                                     }
                                 }

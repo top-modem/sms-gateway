@@ -23,6 +23,9 @@ pub struct PhoneNumberTask {
     /// Set by the stop button; ports not yet started are skipped.
     #[serde(skip)]
     pub cancel_requested: bool,
+    /// Same as `cancel_requested`, readable by a port waiting for 2G registration.
+    #[serde(skip)]
+    pub stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -71,10 +74,13 @@ pub(crate) fn is_placeholder_msisdn(raw: &str) -> bool {
     digits.len() < 6 || trailing_zeros >= 6 || digits.chars().all(|digit| Some(digit) == digits.chars().next())
 }
 
-/// Three UK has no 2G and switched off 3G, so USSD over the legacy network cannot work.
+/// USSD number lookup (*#100#) is a Vodafone UK network service (IMSI 234-15, incl. Lebara).
 fn ussd_unavailable_reason(imsi: Option<&str>) -> Option<&'static str> {
-    imsi.filter(|imsi| imsi.starts_with("23420"))
-        .map(|_| "Three UK 没有 2G/3G 网络，无法使用 USSD；请用欢迎短信或短信取号")
+    if imsi.is_some_and(|imsi| imsi.starts_with("23415")) {
+        None
+    } else {
+        Some("只有沃达丰（Vodafone，IMSI 23415）网络的卡支持 USSD 取号；请用欢迎短信或短信取号")
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -435,20 +441,18 @@ where
     t.current = "取号完成".to_string();
 }
 
-/// Send a USSD code on 2G to SIMs without a phone number, then return them to 4G. With `auto`,
-/// rounds repeat until every SIM on the selected ports that can still answer has a number.
+/// Send a USSD code on 2G to Vodafone SIMs without a phone number, then return them to 4G. With
+/// `auto`, rounds repeat until every selected Vodafone SIM has a number or the task is stopped:
+/// a SIM without a number is useless.
 pub async fn ussd_batch(mm: Arc<ModemManager>, task: TaskHandle, code: String, com_ports: Vec<String>, auto: bool) {
-    const AUTO_MAX_ROUNDS: usize = 10;
     const AUTO_ROUND_PAUSE_SECS: u64 = 30;
-    // Selecting exactly one port is a deliberate retry.
-    let skip_silent_sims = com_ports.len() != 1;
     let mut round = 1;
     loop {
-        ussd_round(mm.clone(), task.clone(), &code, com_ports.clone(), skip_silent_sims).await;
-        if !auto || round >= AUTO_MAX_ROUNDS || task.read().await.cancel_requested {
+        ussd_round(mm.clone(), task.clone(), &code, com_ports.clone()).await;
+        if !auto || task.read().await.cancel_requested {
             break;
         }
-        let pending = ussd_pending(&mm, &com_ports, skip_silent_sims).await;
+        let pending = ussd_pending(&mm, &com_ports).await;
         if pending == 0 {
             break;
         }
@@ -472,29 +476,20 @@ pub async fn ussd_batch(mm: Arc<ModemManager>, task: TaskHandle, code: String, c
     let mut t = task.write().await;
     t.running = false;
     t.cancel_requested = false;
+    t.stop.store(false, std::sync::atomic::Ordering::SeqCst);
     t.current = "取号完成".to_string();
 }
 
-async fn ussd_round(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_ports: Vec<String>, skip_silent_sims: bool) {
+async fn ussd_round(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_ports: Vec<String>) {
+    let stop = task.read().await.stop.clone();
     lookup_missing_numbers(mm, task, "ussd", com_ports, false, |mm, info| {
         let code = code.to_string();
+        let stop = stop.clone();
         async move {
             if let Some(reason) = ussd_unavailable_reason(info.imsi.as_deref()) {
                 return Err(reason.to_string());
             }
-            if skip_silent_sims && ussd_silent_count(&info.sim_id).await >= USSD_SILENT_LIMIT {
-                return Err(format!("此卡已 {} 次未回复 USSD，已跳过（只选这一个端口可再试）", USSD_SILENT_LIMIT));
-            }
-            let response = match mm.send_ussd_on_legacy_network(&info.sim_id, &code).await {
-                Ok(response) => response,
-                Err(error) => {
-                    if error.contains("No USSD reply") {
-                        note_ussd_result(&info.sim_id, false).await;
-                    }
-                    return Err(error);
-                }
-            };
-            note_ussd_result(&info.sim_id, true).await;
+            let response = mm.send_ussd_on_legacy_network(&info.sim_id, &code, &stop).await?;
             match extract_phone_from_ussd(&response) {
                 Some(phone) => Ok(Some(phone)),
                 None => Err(format!("USSD 回复中未找到号码: {}", response)),
@@ -504,52 +499,13 @@ async fn ussd_round(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_por
     .await;
 }
 
-/// SIMs on the selected ports that still lack a number and would be tried again.
-async fn ussd_pending(mm: &Arc<ModemManager>, com_ports: &[String], skip_silent_sims: bool) -> usize {
-    let mut pending = 0;
-    for info in list_sims(mm).await {
-        if info.phone_number.is_some()
-            || !(com_ports.is_empty() || com_ports.iter().any(|port| port.eq_ignore_ascii_case(&info.com_port)))
-            || ussd_unavailable_reason(info.imsi.as_deref()).is_some()
-            || (skip_silent_sims && ussd_silent_count(&info.sim_id).await >= USSD_SILENT_LIMIT)
-        {
-            continue;
-        }
-        pending += 1;
-    }
-    pending
-}
-
-/// A SIM either always answers *#100# or never does (11-29..12-01 logs: 215 vs 87 SIMs),
-/// and each silent try costs 30 s plus a 2G switch.
-const USSD_SILENT_LIMIT: u32 = 2;
-const USSD_SILENT_SETTING: &str = "ussd_silent_sims";
-static USSD_SILENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-async fn ussd_silent_counts() -> std::collections::HashMap<String, u32> {
-    crate::db::AppSetting::get(USSD_SILENT_SETTING).await.ok().flatten()
-        .and_then(|value| serde_json::from_str(&value).ok())
-        .unwrap_or_default()
-}
-
-async fn ussd_silent_count(sim_id: &str) -> u32 {
-    ussd_silent_counts().await.get(sim_id).copied().unwrap_or(0)
-}
-
-async fn note_ussd_result(sim_id: &str, replied: bool) {
-    let _guard = USSD_SILENT_LOCK.lock().await;
-    let mut counts = ussd_silent_counts().await;
-    if replied {
-        if counts.remove(sim_id).is_none() {
-            return;
-        }
-    } else {
-        *counts.entry(sim_id.to_string()).or_insert(0) += 1;
-    }
-    let value = serde_json::to_string(&counts).unwrap_or_else(|_| "{}".into());
-    if let Err(error) = crate::db::AppSetting::set(USSD_SILENT_SETTING, Some(&value)).await {
-        log::warn!("[ussd] cannot save the no-reply count for {}: {}", sim_id, error);
-    }
+/// Vodafone SIMs on the selected ports that still lack a number.
+async fn ussd_pending(mm: &Arc<ModemManager>, com_ports: &[String]) -> usize {
+    list_sims(mm).await.into_iter()
+        .filter(|info| info.phone_number.is_none()
+            && (com_ports.is_empty() || com_ports.iter().any(|port| port.eq_ignore_ascii_case(&info.com_port)))
+            && ussd_unavailable_reason(info.imsi.as_deref()).is_none())
+        .count()
 }
 
 #[derive(Debug, PartialEq)]
@@ -643,6 +599,8 @@ mod number_lookup_tests {
             assert!(!is_placeholder_msisdn(real), "{real}");
         }
         assert!(ussd_unavailable_reason(Some("234201234567890")).is_some());
+        assert!(ussd_unavailable_reason(Some("234301234567890")).is_some());
+        assert!(ussd_unavailable_reason(None).is_some());
         assert!(ussd_unavailable_reason(Some("234151234567890")).is_none());
     }
 

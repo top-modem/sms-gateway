@@ -354,19 +354,13 @@ struct PhoneAddEntry<'a> {
     Phone_ComName: &'a str,
     Provi_Name: &'a str,
     City_Name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ICCID: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    IMSI: Option<&'a str>,
 }
 
-/// One number to add, with the SIM it lives on.
+/// One number to add, with the port it is on.
 #[derive(Debug, Clone, Default)]
 pub struct PhoneUpload {
     pub phone: String,
     pub com_name: String,
-    pub iccid: String,
-    pub imsi: String,
 }
 
 /// Upload a batch of phone numbers to the 火狐狸 platform (max 50 per batch).
@@ -376,7 +370,7 @@ pub struct BatchUploadResult {
     pub response: ApiResponse,
 }
 
-/// RedLine also takes the COM port, ICCID and IMSI so it knows which port holds each number.
+/// RedLine also takes the COM port so it knows which port holds each number.
 pub async fn upload_phone_batch(
     client: &reqwest::Client,
     account: &Account,
@@ -384,7 +378,7 @@ pub async fn upload_phone_batch(
     phones: &[PhoneUpload],
 ) -> Result<Vec<BatchUploadResult>> {
     const BATCH_SIZE: usize = 50;
-    let with_sim = account.platform == Platform::RedLine;
+    let with_port = account.platform == Platform::RedLine;
     let mut results = Vec::new();
 
     for chunk in phones.chunks(BATCH_SIZE) {
@@ -393,11 +387,9 @@ pub async fn upload_phone_batch(
             .map(|entry| PhoneAddEntry {
                 Country_ID: country_id,
                 Phone_Num: &entry.phone,
-                Phone_ComName: if with_sim { &entry.com_name } else { "" },
+                Phone_ComName: if with_port { &entry.com_name } else { "" },
                 Provi_Name: "",
                 City_Name: "",
-                ICCID: with_sim.then_some(entry.iccid.as_str()).filter(|v| !v.is_empty()),
-                IMSI: with_sim.then_some(entry.imsi.as_str()).filter(|v| !v.is_empty()),
             })
             .collect();
 
@@ -405,7 +397,10 @@ pub async fn upload_phone_batch(
             act: "PhoneAddBatch",
             PhoneList: phone_list,
         };
+        log::info!("[{}] PhoneAddBatch DeviceID={:?} body={}", account.platform.id(), account.device_id,
+            serde_json::to_string(&payload).unwrap_or_default());
         let resp: ApiResponse = do_post(client, account, &payload).await?;
+        log::info!("[{}] PhoneAddBatch response: code={}, data={:?}", account.platform.id(), resp.code, resp.data);
         let batch_id = resp.data.clone().unwrap_or_default();
         results.push(BatchUploadResult {
             batch_id,
@@ -762,7 +757,6 @@ mod worldcode_tests {
             act: "PhoneAddBatch",
             PhoneList: vec![PhoneAddEntry {
                 Country_ID: "vgb", Phone_Num: "1234567", Phone_ComName: "", Provi_Name: "", City_Name: "",
-                ICCID: None, IMSI: None,
             }],
         };
         let request = seller_request(&client, reqwest::Method::POST, &account(Platform::WorldCode, "test&key=+#value", Some("77777")))
@@ -785,14 +779,12 @@ mod worldcode_tests {
     }
 
     #[test]
-    fn redline_batch_entries_carry_the_sim() {
+    fn redline_batch_entries_carry_the_port() {
         let entry = PhoneAddEntry {
             Country_ID: "eng", Phone_Num: "7700900100", Phone_ComName: "COM12", Provi_Name: "", City_Name: "",
-            ICCID: Some("8944100030515"), IMSI: Some("234159375"),
         };
         assert_eq!(serde_json::to_value(&entry).unwrap(), serde_json::json!({
-            "Country_ID":"eng", "Phone_Num":"7700900100", "Phone_ComName":"COM12", "Provi_Name":"", "City_Name":"",
-            "ICCID":"8944100030515", "IMSI":"234159375"
+            "Country_ID":"eng", "Phone_Num":"7700900100", "Phone_ComName":"COM12", "Provi_Name":"", "City_Name":""
         }));
         let request = seller_request(&reqwest::Client::new(), reqwest::Method::GET, &account(Platform::RedLine, "k", Some("42")))
             .build().unwrap();

@@ -2816,6 +2816,8 @@ impl Modem {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "USSD code may only contain digits, *, # and +"));
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
+        // A USSD dialogue left open on the module or network makes the next request go unanswered.
+        let _ = self.send_command("AT+CUSD=2\r\n").await;
         *self.ussd_reply_tx.lock().await = Some(tx);
         let result = async {
             // The modem runs with AT+CSCS="UCS2", so the USSD string is UCS2 hex.
@@ -2828,9 +2830,9 @@ impl Modem {
             }
             let line = match response.lines().find(|line| line.trim_start().starts_with("+CUSD:")) {
                 Some(line) => line.to_string(),
-                None => tokio::time::timeout(Duration::from_secs(30), rx)
+                None => tokio::time::timeout(Duration::from_secs(USSD_REPLY_SECS), rx)
                     .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "No USSD reply within 30s"))?
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("No USSD reply within {}s", USSD_REPLY_SECS)))?
                     .map_err(|_| io::Error::other("USSD reply channel closed"))?,
             };
             parse_cusd(&line)
@@ -2869,6 +2871,28 @@ impl Modem {
     /// Access technology of the serving cell from AT+COPS? (0/1/3 = GSM, 2 = 3G, 7 = 4G).
     async fn serving_access_technology(&self) -> Option<u8> {
         cops_access_technology(&self.send_command("AT+COPS?\r\n").await.ok()?)
+    }
+
+    /// Registered on GSM: let the location update finish, then send; an unanswered request is
+    /// sent once more before leaving 2G (switching networks again costs far more).
+    async fn send_ussd_on_2g(&self, code: &str) -> Result<String, String> {
+        let rssi = self.csq_rssi().await;
+        info!("[USSD {}] registered on 2G ({}), sending {}", self.com_port, signal_note(rssi), code);
+        tokio::time::sleep(Duration::from_secs(USSD_SETTLE_SECS)).await;
+        let mut last_error = String::new();
+        for attempt in 1..=USSD_ATTEMPTS_ON_2G {
+            match self.send_ussd(code).await {
+                Ok(text) => return Ok(text),
+                Err(error) => {
+                    last_error = error.to_string();
+                    if attempt < USSD_ATTEMPTS_ON_2G {
+                        warn!("[USSD {}] attempt {}/{} failed ({}), sending again on 2G", self.com_port, attempt, USSD_ATTEMPTS_ON_2G, error);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        }
+        Err(format!("2G USSD 失败（{}，已尝试 {} 次）: {}", signal_note(rssi), USSD_ATTEMPTS_ON_2G, last_error))
     }
 
     async fn csq_rssi(&self) -> Option<i32> {
@@ -2940,12 +2964,7 @@ impl Modem {
                     "模块拒绝切换到 2G（{}）；{}", Self::format_log(&e.to_string()), cops_error))
             }
             Ok(()) => match self.wait_2g_registration(stop, max_wait).await {
-                Ok(()) => {
-                    let rssi = self.csq_rssi().await;
-                    info!("[USSD {}] registered on 2G ({}), sending {}", self.com_port, signal_note(rssi), code);
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    self.send_ussd(code).await.map_err(|e| format!("2G USSD 失败（{}）: {}", signal_note(rssi), e))
-                }
+                Ok(()) => self.send_ussd_on_2g(code).await,
                 Err(error) => Err(error),
             },
         };
@@ -3003,12 +3022,7 @@ impl Modem {
         };
         let result = if selected {
             match self.wait_2g_registration(stop, max_wait.or(Some(Duration::from_secs(180)))).await {
-                Ok(()) => {
-                    let rssi = self.csq_rssi().await;
-                    info!("[USSD {}] on GSM by operator selection ({}), sending {}", self.com_port, signal_note(rssi), code);
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    self.send_ussd(code).await.map_err(|e| format!("按运营商选择 2G 后 USSD 失败（{}）: {}", signal_note(rssi), e))
-                }
+                Ok(()) => self.send_ussd_on_2g(code).await,
                 Err(error) => Err(error),
             }
         } else {
@@ -4598,6 +4612,12 @@ mod tests {
 
 /// Decode a UCS2 hex string (e.g. "00410042" → "AB").
 /// Parse `+CUSD: <m>[,"<str>"[,<dcs>]]`; the text may contain commas.
+/// Network USSD replies normally arrive within 10 s; give slow cells more time.
+const USSD_REPLY_SECS: u64 = 60;
+/// Pause after GSM registration so the location update completes before the request.
+const USSD_SETTLE_SECS: u64 = 5;
+const USSD_ATTEMPTS_ON_2G: u32 = 2;
+
 /// Item ids the platform waits for on this phone; None when the waiting list cannot be read.
 async fn wait_list_items_for_phone(client: &reqwest::Client, account: &crate::platform::Account, phone: &str) -> Option<Vec<String>> {
     fn normalize(phone: &str) -> String {

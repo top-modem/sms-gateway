@@ -380,10 +380,12 @@ pub async fn sms_exchange(mm: Arc<ModemManager>, task: TaskHandle) {
 
 /// Ports switch radio mode independently, so several can run at once.
 const NUMBER_LOOKUP_CONCURRENCY: usize = 8;
+/// Fewer USSD requests at a time: replies stopped coming when 8 ports asked at once for minutes.
+const USSD_CONCURRENCY: usize = 4;
 
 /// Run `lookup` for every SIM without a phone number (only `com_ports` when given), saving any number it returns.
 /// With `finish` false the task stays running for a caller that runs further rounds.
-async fn lookup_missing_numbers<F, Fut>(mm: Arc<ModemManager>, task: TaskHandle, task_type: &str, com_ports: Vec<String>, finish: bool, lookup: F)
+async fn lookup_missing_numbers<F, Fut>(mm: Arc<ModemManager>, task: TaskHandle, task_type: &str, com_ports: Vec<String>, finish: bool, concurrency: usize, lookup: F)
 where
     F: Fn(Arc<ModemManager>, SimInfo) -> Fut,
     Fut: std::future::Future<Output = Result<Option<String>, String>>,
@@ -426,7 +428,7 @@ where
             PhoneResult { com_port: info.com_port, sim_id: info.sim_id, phone_number, status, message }
         }
     }))
-    .buffer_unordered(NUMBER_LOOKUP_CONCURRENCY);
+    .buffer_unordered(concurrency);
     while let Some(result) = results.next().await {
         log::info!("[{}] {} {:?}: number={:?} {}", task_type, result.com_port, result.status, result.phone_number, result.message);
         let mut t = task.write().await;
@@ -489,7 +491,7 @@ pub async fn ussd_batch(mm: Arc<ModemManager>, task: TaskHandle, code: String, c
 
 async fn ussd_round(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_ports: Vec<String>, max_wait: Option<Duration>) {
     let stop = task.read().await.stop.clone();
-    lookup_missing_numbers(mm, task, "ussd", com_ports, false, |mm, info| {
+    lookup_missing_numbers(mm, task, "ussd", com_ports, false, USSD_CONCURRENCY, |mm, info| {
         let code = code.to_string();
         let stop = stop.clone();
         async move {
@@ -543,7 +545,7 @@ pub(crate) fn free_sms_route(spn: Option<&str>, imsi: Option<&str>) -> Option<Fr
 
 /// Text the operator's free number-lookup short code and read the number from its reply.
 pub async fn free_sms_batch(mm: Arc<ModemManager>, task: TaskHandle) {
-    lookup_missing_numbers(mm, task, "free_sms", Vec::new(), true, |mm, info| async move {
+    lookup_missing_numbers(mm, task, "free_sms", Vec::new(), true, NUMBER_LOOKUP_CONCURRENCY, |mm, info| async move {
         let spn = mm.read_spn(&info.sim_id).await;
         let imsi = mm.get_sim_card_cached(&info.sim_id).await.and_then(|card| card.imsi);
         let route = free_sms_route(spn.as_deref(), imsi.as_deref())

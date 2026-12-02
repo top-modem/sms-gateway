@@ -82,12 +82,7 @@ pub async fn upload_sim_numbers(
             Some(modem) => modem.com_port.clone(),
             None => String::new(),
         };
-        phones.push(firefox_api::PhoneUpload {
-            phone: number.clone(),
-            com_name,
-            iccid: card.id.clone(),
-            imsi: card.imsi.clone().unwrap_or_default(),
-        });
+        phones.push(firefox_api::PhoneUpload { phone: number.clone(), com_name });
         card_by_number.insert(number, card);
     }
     if phones.is_empty() {
@@ -103,6 +98,7 @@ pub async fn upload_sim_numbers(
             log::warn!("[{}] PhoneAddBatch rejected {} number(s): {:?}", platform.id(), result.phone_numbers.len(), result.response.data);
             continue;
         }
+        tokio::spawn(log_batch_result(client.clone(), account.clone(), result.batch_id.clone()));
         for number in &result.phone_numbers {
             if let Some(mut card) = card_by_number.get(number).cloned() {
                 if let Err(error) = crate::db::mark_sim_platform(&card.id, platform.id(), country_id).await {
@@ -118,6 +114,32 @@ pub async fn upload_sim_numbers(
         batch_ids: results.iter().map(|r| r.batch_id.clone()).collect(),
         responses: results.into_iter().map(|r| r.response).collect(),
     })
+}
+
+/// Logs each number's result, e.g. `[eng][COM12][7700900100]`, which shows the port the platform stored.
+async fn log_batch_result(client: reqwest::Client, account: Account, batch_id: String) {
+    let tag = account.platform.id();
+    // The platform answers code 0 while the batch is processed: retry every 5 s, at most 7 times.
+    for _ in 0..7 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        match firefox_api::query_batch_status(&client, &account, &batch_id).await {
+            Ok(status) if status.code == "1" => {
+                for row in status.data.and_then(|d| d.as_array().cloned()).unwrap_or_default() {
+                    log::info!("[{}] batch {} number {}: status={} {}", tag, batch_id,
+                        row.get("Phone_Num").and_then(|v| v.as_str()).unwrap_or("?"),
+                        row.get("Phone_Status").and_then(|v| v.as_str()).unwrap_or("?"),
+                        row.get("Phone_Msg").and_then(|v| v.as_str()).unwrap_or(""));
+                }
+                return;
+            }
+            Ok(_) => continue,
+            Err(error) => {
+                log::warn!("[{}] batch {} result query failed: {:#}", tag, batch_id, error);
+                return;
+            }
+        }
+    }
+    log::warn!("[{}] batch {} still processing after 35 s", tag, batch_id);
 }
 
 /// Every 30 s uploads numbers that are known, on a registered network and not yet on an enabled platform.

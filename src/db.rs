@@ -1530,6 +1530,21 @@ impl FirefoxPlatformItem {
         Ok(result.map(|r| r.0))
     }
 
+    /// Distinct items recently ordered on this phone, newest first.
+    pub async fn recent_items_for_phone(phone_num: &str, limit: i64) -> Result<Vec<String>> {
+        let pool = get_pool()?;
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT item_id FROM firefox_platform_items \
+             WHERE phone_num = ? \
+             GROUP BY item_id ORDER BY MAX(updated_at) DESC LIMIT ?",
+        )
+        .bind(phone_num)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| row.0).collect())
+    }
+
     pub async fn find_latest_country_for_phone(phone_num: &str) -> Result<Option<String>> {
         let pool = get_pool()?;
         let result: Option<(String,)> = sqlx::query_as(

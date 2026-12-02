@@ -1772,16 +1772,16 @@ impl Modem {
                                                 }
                                             };
 
-                                            let latest_item_id = match crate::db::FirefoxPlatformItem::find_latest_item_for_phone(&phone_num).await {
+                                            let recent_item_ids = match crate::db::FirefoxPlatformItem::recent_items_for_phone(&phone_num, 5).await {
                                                 Ok(v) => v,
                                                 Err(e) => {
                                                     log::warn!(
-                                                        "[{}] Failed to resolve latest platform item for phone {}: {}",
+                                                        "[{}] Failed to resolve recent platform items for phone {}: {}",
                                                         sim_id,
                                                         phone_num,
                                                         e
                                                     );
-                                                    None
+                                                    Vec::new()
                                                 }
                                             };
 
@@ -1795,10 +1795,10 @@ impl Modem {
                                                 );
                                             } else {
                                                 log::info!(
-                                                    "[{}] Upload item source=db-latest for phone {}: {:?}",
+                                                    "[{}] Upload item source=db-recent for phone {}: {:?}",
                                                     sim_id,
                                                     phone_num,
-                                                    latest_item_id
+                                                    recent_item_ids
                                                 );
                                             }
 
@@ -1807,20 +1807,17 @@ impl Modem {
                                                     continue;
                                                 }
 
-                                                let preferred_item_id = if use_wait_list {
-                                                    match crate::db::pick_upload_item_for_message(&wait_list_item_ids, &sms.message).await {
-                                                        Ok(item_id) => item_id,
-                                                        Err(e) => {
-                                                            log::warn!("[{}] Failed to match SMS to a wait-list item: {}", sim_id, e);
-                                                            wait_list_item_ids.first().cloned()
-                                                        }
+                                                let candidates = if use_wait_list { &wait_list_item_ids } else { &recent_item_ids };
+                                                let preferred_item_id = match crate::db::pick_upload_item_for_message(candidates, &sms.message).await {
+                                                    Ok(item_id) => item_id,
+                                                    Err(e) => {
+                                                        log::warn!("[{}] Failed to match SMS to a platform item: {}", sim_id, e);
+                                                        candidates.first().cloned()
                                                     }
-                                                } else {
-                                                    latest_item_id.clone()
                                                 };
-                                                if wait_list_item_ids.len() > 1 {
-                                                    log::info!("[{}] Phone {} waits for {:?}; SMS matched item {:?}",
-                                                        sim_id, phone_num, wait_list_item_ids, preferred_item_id);
+                                                if candidates.len() > 1 {
+                                                    log::info!("[{}] Phone {} items {:?}; SMS matched item {:?}",
+                                                        sim_id, phone_num, candidates, preferred_item_id);
                                                 }
 
                                                 let upload_content = if let Some(item_id) = preferred_item_id.as_deref() {
@@ -2112,8 +2109,10 @@ impl Modem {
                             }
                             } else {
                                 log::warn!(
-                                    "[{}] Skipping 火狐狸 SMS upload: SIM card missing country_code and no latest platform country mapping found",
-                                    sim_id
+                                    "[{}] Skipping SMS upload: number {} is not uploaded to {} (no country set, e.g. removed on platform switch/exit and not uploaded again)",
+                                    sim_id,
+                                    phone_num,
+                                    crate::platform::active().name()
                                 );
                             }
                         } else {
@@ -3077,10 +3076,10 @@ impl Modem {
         info!("[USSD {}] original nwscanmode={}, switching to 2G for {}", self.com_port, original, code);
         let result = match self.set_nwscanmode(1).await {
             Err(e) => {
-                // Some modules reject GSM-only mode (CME ERROR 3); USSD may still pass on the current network.
-                warn!("[USSD {}] module rejected 2G-only mode ({}); sending {} on the current network", self.com_port, Self::format_log(&e.to_string()), code);
-                self.send_ussd(code).await.map_err(|ussd_error| format!(
-                    "模块拒绝切换到 2G（{}），在当前网络发送也失败: {}", Self::format_log(&e.to_string()), ussd_error))
+                // Some modules reject GSM-only scan mode (CME ERROR 3); selecting the home network on GSM still works on some.
+                warn!("[USSD {}] module rejected 2G-only mode ({}); selecting the home network on GSM instead", self.com_port, Self::format_log(&e.to_string()));
+                self.send_ussd_via_gsm_operator(code, stop, max_wait).await.map_err(|cops_error| format!(
+                    "模块拒绝切换到 2G（{}）；{}", Self::format_log(&e.to_string()), cops_error))
             }
             Ok(()) => match self.wait_2g_registration(stop, max_wait).await {
                 Ok(()) => {
@@ -3120,6 +3119,50 @@ impl Modem {
             };
         }
         result.map(|text| if restored.is_some() { text } else { format!("{} (已恢复网络模式，网络尚未注册)", text) })
+    }
+
+    /// Manually selects the SIM's home network with GSM access (AT+COPS=1,2,"<mccmnc>",0),
+    /// sends the code, then returns to automatic selection. Falls back to the current network.
+    async fn send_ussd_via_gsm_operator(&self, code: &str, stop: &std::sync::atomic::AtomicBool, max_wait: Option<Duration>) -> Result<String, String> {
+        let plmn = self.get_sim_imsi().await.ok().flatten()
+            .map(|imsi| imsi.chars().take(5).collect::<String>())
+            .filter(|plmn| plmn.len() == 5 && plmn.chars().all(|c| c.is_ascii_digit()));
+        let selected = match &plmn {
+            Some(plmn) => match self.send_command_outer_timeout(&format!("AT+COPS=1,2,\"{}\",0\r\n", plmn), 180).await {
+                Ok(response) if response.contains("OK") => true,
+                Ok(response) => {
+                    warn!("[USSD {}] GSM operator selection {} failed: {}", self.com_port, plmn, Self::format_log(&response));
+                    false
+                }
+                // The AT processor gives up after 8 s while the module keeps searching.
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => true,
+                Err(error) => {
+                    warn!("[USSD {}] GSM operator selection {} failed: {}", self.com_port, plmn, error);
+                    false
+                }
+            },
+            None => false,
+        };
+        let result = if selected {
+            match self.wait_2g_registration(stop, max_wait.or(Some(Duration::from_secs(180)))).await {
+                Ok(()) => {
+                    let rssi = self.csq_rssi().await;
+                    info!("[USSD {}] on GSM by operator selection ({}), sending {}", self.com_port, signal_note(rssi), code);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    self.send_ussd(code).await.map_err(|e| format!("按运营商选择 2G 后 USSD 失败（{}）: {}", signal_note(rssi), e))
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            self.send_ussd(code).await.map_err(|e| format!("无法选择 2G 网络，在当前网络发送也失败: {}", e))
+        };
+        if plmn.is_some() {
+            let _ = self.send_command("AT+CUSD=2\r\n").await;
+            if let Err(error) = self.send_command_outer_timeout("AT+COPS=0\r\n", 180).await {
+                warn!("[USSD {}] could not return to automatic operator selection: {}", self.com_port, error);
+            }
+        }
+        result
     }
 
     /// Sets nwscanmode and reads it back: the module can answer OK yet keep the old mode.

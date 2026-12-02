@@ -389,9 +389,46 @@ async fn run(
     state(io, progress, "completed").await
 }
 
+/// Callers the platform is not waiting on: record the first seconds, hang up and transcribe,
+/// without pressing any key.
+const LISTEN_ONLY: Duration = Duration::from_secs(10);
+
+async fn listen(
+    io: &impl CallIo,
+    settings: &VoiceOtpSettings,
+    progress: &mut VoiceOtpProgress,
+    cancel: &mut VoiceCancellation,
+    file: &str,
+    record_for: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(settings.deadline_seconds);
+    cancellable(async { Ok(()) }, cancel, deadline).await?;
+    io.active().await?;
+    io.prepare_audio().await?;
+    state(io, progress, "recording_prompt").await?;
+    io.record(file).await?;
+    match cancellable(async { tokio::time::sleep(record_for).await; Ok(()) }, cancel, deadline).await {
+        Ok(()) => {
+            io.stop().await?;
+            state(io, progress, "hanging_up").await?;
+            io.hangup().await?;
+        }
+        Err(error) if error.is::<RemoteCallEnded>() => io.finish_remote_recording().await?,
+        Err(error) => return Err(error),
+    }
+    state(io, progress, "downloading_prompt").await?;
+    let audio = io.download(file).await?;
+    io.save_audio(&audio, true).await?;
+    state(io, progress, "transcribing_prompt").await?;
+    let text = survives_hangup(io.transcribe(&audio, crate::aliyun_asr::Priority::Background), cancel, deadline).await?;
+    progress.app = crate::transcribe::detect_voice_app(&text);
+    progress.prompt_transcript = Some(text);
+    state(io, progress, "completed").await
+}
+
 pub(super) async fn maybe_start(
     modem: Arc<Modem>, call_id: String, sim_id: String,
-    config: Option<Arc<TranscribeConfig>>, sse: Arc<SseManager>,
+    config: Option<Arc<TranscribeConfig>>, sse: Arc<SseManager>, listen_only: bool,
 ) -> Result<bool> {
     let settings = VoiceOtpSettings::load().await?;
     if !settings.handles(&modem.com_port) {
@@ -421,7 +458,11 @@ pub(super) async fn maybe_start(
     tokio::spawn(async move {
         let _permit = permit;
         let mut progress = VoiceOtpProgress { provider: "aliyun".into(), ..Default::default() };
-        let outcome = run(&io, &settings, &mut progress, &mut cancellation, &prompt_file, &code_file).await;
+        let outcome = if listen_only {
+            listen(&io, &settings, &mut progress, &mut cancellation, &prompt_file, LISTEN_ONLY).await
+        } else {
+            run(&io, &settings, &mut progress, &mut cancellation, &prompt_file, &code_file).await
+        };
         if let (Ok(()), Some(otp)) = (&outcome, progress.otp.clone()) {
             tokio::spawn(deliver_as_sms(modem.clone(), io.sim_id.clone(), call_id.clone(),
                 progress.app.clone(), otp, io.sse.clone()));
@@ -653,6 +694,23 @@ mod tests {
         assert!(run(&io, &config, &mut progress, &mut cancellation, "prompt.amr", "code.amr").await.is_err());
         assert_eq!(progress.state, "awaiting_instruction");
         assert!(io.events.lock().unwrap().iter().all(|event| !event.starts_with("dtmf:")));
+    }
+
+    #[tokio::test]
+    async fn unknown_caller_is_recorded_and_transcribed_without_pressing_a_key() {
+        let io = FakeCall::new(&["Hello, this is your delivery driver."]);
+        let (_sender, receiver) = oneshot::channel();
+        let (_user_sender, mut cancellation) = VoiceCancellation::for_test(receiver);
+        let mut progress = VoiceOtpProgress::default();
+        listen(&io, &settings(), &mut progress, &mut cancellation, "listen.amr", Duration::ZERO).await.unwrap();
+        assert_eq!(progress.state, "completed");
+        assert_eq!(progress.prompt_transcript.as_deref(), Some("Hello, this is your delivery driver."));
+        assert_eq!(progress.otp, None);
+        let events = io.events.lock().unwrap();
+        let position = |name: &str| events.iter().position(|event| event == name).unwrap();
+        assert!(events.iter().all(|event| !event.starts_with("dtmf:")));
+        assert!(position("record:listen.amr") < position("hangup"));
+        assert!(position("hangup") < position("download:listen.amr"));
     }
 
     #[test]

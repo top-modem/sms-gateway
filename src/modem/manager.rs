@@ -3905,9 +3905,9 @@ impl ModemManager {
 
     async fn start_inbound_audio(
         modem: Arc<Modem>, sim_id: String, call_id: String,
-        config: Option<Arc<TranscribeConfig>>, sse: Arc<SseManager>,
+        config: Option<Arc<TranscribeConfig>>, sse: Arc<SseManager>, listen_only: bool,
     ) -> anyhow::Result<()> {
-        match super::voice_otp::maybe_start(modem.clone(), call_id.clone(), sim_id.clone(), config, sse).await {
+        match super::voice_otp::maybe_start(modem.clone(), call_id.clone(), sim_id.clone(), config, sse, listen_only).await {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(error) => {
@@ -4009,7 +4009,7 @@ impl ModemManager {
                 direction: "inbound".into(),
             });
             Self::start_inbound_audio(modem, sim_id.to_string(), call_id,
-                self.transcribe_config.read().await.clone(), sse).await?;
+                self.transcribe_config.read().await.clone(), sse, false).await?;
         }
 
         Ok(())
@@ -4213,9 +4213,9 @@ impl ModemManager {
                             }
                             let voice_port = crate::transcribe::VoiceOtpSettings::load().await
                                 .is_ok_and(|settings| settings.handles(&modem.com_port));
-                            if voice_port && waiting == super::flash_call::WaitingFor::Nothing {
-                                info!("[URC {}] call {} from {:?}: number is not on the platform waiting list, not answering", sim_id, id, current_phone);
-                                continue;
+                            let listen_only = voice_port && waiting == super::flash_call::WaitingFor::Nothing;
+                            if listen_only {
+                                info!("[URC {}] call {} from {:?}: number is not on the platform waiting list; answering to record and transcribe 10 s", sim_id, id, current_phone);
                             }
                             // Check if auto-answer is enabled
                             let should_auto_answer = transcribe_cfg
@@ -4278,7 +4278,7 @@ impl ModemManager {
                                         direction: "inbound".into(),
                                     });
                                     if let Err(error) = Self::start_inbound_audio(modem.clone(), sim_id.clone(), id.clone(),
-                                        transcribe_cfg.clone(), sse.clone()).await {
+                                        transcribe_cfg.clone(), sse.clone(), listen_only).await {
                                         error!("[URC {}] cannot start call audio: {}", sim_id, error);
                                     }
                                 }

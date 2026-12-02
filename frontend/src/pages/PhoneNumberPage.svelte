@@ -36,6 +36,7 @@
   let ussdCode = $state('*#100#');
   let ussdRunning = $state(false);
   let ussdSelected = $state([]);
+  let ussdAuto = $state(true);
   let stopping = $state(false);
   let emptySims = $derived(sims.filter(s => !String(s.phone_number ?? '').trim()));
   let ussdTargets = $derived(emptySims.filter(s => ussdSelected.includes(s.com_port)).map(s => s.com_port));
@@ -354,7 +355,7 @@
     if (ussdTargets.length === 0) return;
     ussdRunning = true;
     try {
-      await apiClient.sendUssdBatch(ussdCode.trim(), ussdTargets);
+      await apiClient.sendUssdBatch(ussdCode.trim(), ussdTargets, ussdAuto);
       startPolling();
     } catch (e) {
       error = e?.data?.error ?? e?.message ?? $t('err_upload_failed');
@@ -839,10 +840,15 @@
                   class="w-full rounded-lg border border-gray-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
                 />
               </div>
+              <div class="flex items-center gap-3">
+              <label class="inline-flex items-center gap-1.5 text-sm text-gray-700 dark:text-gray-300 whitespace-nowrap">
+                <input type="checkbox" class="accent-blue-600" bind:checked={ussdAuto} disabled={ussdRunning || taskStatus.running} />
+                {$t('ussd_auto')}
+              </label>
               <button
                 onclick={sendUssdBatch}
                 disabled={ussdRunning || taskStatus.running || ussdTargets.length === 0}
-                class="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition"
+                class="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition"
               >
                 {#if ussdRunning}
                   <Icon icon="carbon:loading" class="w-4 h-4 animate-spin" />
@@ -851,6 +857,7 @@
                 {/if}
                 {$t('btn_send_ussd')}
               </button>
+              </div>
             </div>
             <p class="text-xs text-gray-500 dark:text-gray-400">{$t('ussd_network_hint')}</p>
 

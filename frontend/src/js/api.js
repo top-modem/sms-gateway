@@ -228,6 +228,14 @@ class ApiClient {
         return FetchApi.get('/api/settings/worldcode-api-key');
     }
 
+    async getWorldcodeAutoUpload() {
+        return FetchApi.get('/api/settings/worldcode-auto-upload');
+    }
+
+    async setWorldcodeAutoUpload(enabled, countryId) {
+        return FetchApi.put('/api/settings/worldcode-auto-upload', { enabled, country_id: countryId ?? '' }, {}, 'application/json');
+    }
+
     /**
      * Save the 火狐狸 platform API key.
      * @param {string} apiKey
@@ -334,8 +342,8 @@ class ApiClient {
         return FetchApi.post('/api/phone-numbers/sms-exchange');
     }
 
-    async sendUssdBatch(code, comPorts = []) {
-        return FetchApi.post('/api/phone-numbers/ussd', { code, com_ports: comPorts });
+    async sendUssdBatch(code, comPorts = [], auto = false) {
+        return FetchApi.post('/api/phone-numbers/ussd', { code, com_ports: comPorts, auto });
     }
 
     async cancelPhoneNumberTask() {

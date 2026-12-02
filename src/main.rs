@@ -30,6 +30,7 @@ mod mms_retrieve;
 mod mms_worker;
 mod modem;
 mod phone_number;
+mod platform_auto;
 mod service_control;
 mod sound_player;
 mod transcribe;
@@ -207,6 +208,24 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
 
     tokio::spawn(firefox_poll_worker(modem_manager.clone()));
 
+    platform_auto::remember_runtime();
+    tokio::spawn(platform_auto::auto_upload_worker(modem_manager.clone()));
+    tokio::spawn(async {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            platform_auto::remove_numbers_on_exit().await;
+            std::process::exit(0);
+        }
+    });
+    #[cfg(target_os = "windows")]
+    tokio::spawn(async {
+        if let Ok(mut close) = tokio::signal::windows::ctrl_close() {
+            if close.recv().await.is_some() {
+                platform_auto::remove_numbers_on_exit().await;
+                std::process::exit(0);
+            }
+        }
+    });
+
     tokio::spawn(firefox_item_catalog_sync_worker());
 
     firefox_upload_retry_worker::start_retry_worker();
@@ -368,6 +387,7 @@ fn run_windows_tray(url: String) -> anyhow::Result<()> {
     })?;
 
     tray.add_menu_item("退出", || {
+        platform_auto::remove_numbers_on_exit_blocking();
         std::process::exit(0);
     })?;
 

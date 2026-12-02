@@ -345,6 +345,7 @@ pub async fn run_api(
         .route("/settings/firefox-api-key", put(set_firefox_api_key))
         .route("/settings/worldcode-api-key", get(get_firefox_api_key).put(set_firefox_api_key))
         .route("/settings/welcome-sms-sync", get(get_welcome_sms_sync).put(set_welcome_sms_sync))
+        .route("/settings/worldcode-auto-upload", get(get_worldcode_auto_upload).put(set_worldcode_auto_upload))
         .route("/settings/voice-otp", get(get_voice_otp_settings).put(set_voice_otp_settings).with_state(modem_manager.clone()))
         .route("/settings/aliyun-asr", get(get_aliyun_asr_settings).put(set_aliyun_asr_settings))
         .route("/settings/aliyun-asr/test", post(test_aliyun_asr))
@@ -1408,6 +1409,9 @@ struct PhoneNumberUssdRequest {
     /// Empty means every port without a number.
     #[serde(default)]
     com_ports: Vec<String>,
+    /// Repeat rounds until the selected ports have numbers.
+    #[serde(default)]
+    auto: bool,
 }
 
 fn get_phone_number_task() -> &'static TaskHandle {
@@ -1779,7 +1783,7 @@ async fn phone_numbers_ussd(
     if !claim_phone_number_task(&task, "ussd").await {
         return (StatusCode::CONFLICT, Json(json!({"error": "Another phone-number task is running"}))).into_response();
     }
-    tokio::spawn(ussd_batch(mm, task, code, payload.com_ports));
+    tokio::spawn(ussd_batch(mm, task, code, payload.com_ports, payload.auto));
     (StatusCode::ACCEPTED, Json(json!({"status": "started"}))).into_response()
 }
 
@@ -2721,6 +2725,17 @@ async fn set_welcome_sms_sync(Json(request): Json<WelcomeSmsSyncSetting>) -> Res
     }
 }
 
+async fn get_worldcode_auto_upload() -> Response {
+    Json(json!(crate::platform_auto::AutoUploadSettings::load().await)).into_response()
+}
+
+async fn set_worldcode_auto_upload(Json(settings): Json<crate::platform_auto::AutoUploadSettings>) -> Response {
+    match settings.save().await {
+        Ok(()) => Json(json!(settings)).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
 async fn get_firefox_api_key() -> Response {
     match AppSetting::get(firefox_api::API_KEY_SETTING).await {
         Ok(value) => (StatusCode::OK, Json(json!({ "api_key": value }))).into_response(),
@@ -2830,79 +2845,18 @@ async fn firefox_upload(
         }
     };
 
-    let mut phone_numbers = Vec::new();
-    let mut sim_ids_to_update = Vec::new();
-    for sim_id in &request.sim_ids {
-        if let Some(card) = sim_cards.iter().find(|c| &c.id == sim_id) {
-            if let Some(phone) = card.phone_number.as_deref().filter(|p| !p.is_empty()) {
-                // Normalize: keep only digits and plus sign.
-                let normalized: String = phone.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
-                if !normalized.is_empty() {
-                    phone_numbers.push(normalized);
-                    sim_ids_to_update.push(sim_id.clone());
-                    continue;
-                }
-            }
-        }
-    }
-
-    if phone_numbers.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "None of the selected SIM cards have a valid phone number"})),
+    let cards: Vec<SimCard> = sim_cards.into_iter().filter(|card| request.sim_ids.contains(&card.id)).collect();
+    match crate::platform_auto::upload_sim_numbers(&modem_manager, &client, &api_key, country_id, cards).await {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(json!({
+                "message": "Upload completed",
+                "uploaded_count": outcome.uploaded_count,
+                "batch_ids": outcome.batch_ids,
+                "results": outcome.responses,
+            })),
         )
-            .into_response();
-    }
-
-    // Persist the selected country code on each uploaded SIM.
-    for sim_id in &sim_ids_to_update {
-        if let Some(mut card) = sim_cards.iter().find(|c| &c.id == sim_id).cloned() {
-            if let Err(e) = card.update_country_code(Some(country_id.to_string())).await {
-                log::warn!("Failed to update country_code for {}: {}", sim_id, e);
-            }
-            modem_manager.update_sim_cache(card).await;
-        }
-    }
-
-    match firefox_api::upload_phone_batch(&client, &api_key, country_id, &phone_numbers).await {
-        Ok(results) => {
-            let batch_ids: Vec<String> = results
-                .iter()
-                .map(|r| r.batch_id.clone())
-                .collect();
-            let api_responses: Vec<firefox_api::ApiResponse> = results
-                .iter()
-                .map(|r| r.response.clone())
-                .collect();
-
-            // Persist each batch upload record with its own phone numbers
-            for result in &results {
-                if let Err(e) = crate::db::FirefoxBatchUpload::insert(
-                    &result.batch_id,
-                    country_id,
-                    &result.phone_numbers,
-                )
-                .await
-                {
-                    log::warn!(
-                        "Failed to persist firefox batch upload record (batch_id={}): {}",
-                        result.batch_id,
-                        e
-                    );
-                }
-            }
-
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "message": "Upload completed",
-                    "uploaded_count": phone_numbers.len(),
-                    "batch_ids": batch_ids,
-                    "results": api_responses,
-                })),
-            )
-                .into_response()
-        }
+            .into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({"error": format!("Upload failed: {}", e)})),

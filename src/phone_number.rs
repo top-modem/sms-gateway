@@ -373,7 +373,8 @@ pub async fn sms_exchange(mm: Arc<ModemManager>, task: TaskHandle) {
 const NUMBER_LOOKUP_CONCURRENCY: usize = 8;
 
 /// Run `lookup` for every SIM without a phone number (only `com_ports` when given), saving any number it returns.
-async fn lookup_missing_numbers<F, Fut>(mm: Arc<ModemManager>, task: TaskHandle, task_type: &str, com_ports: Vec<String>, lookup: F)
+/// With `finish` false the task stays running for a caller that runs further rounds.
+async fn lookup_missing_numbers<F, Fut>(mm: Arc<ModemManager>, task: TaskHandle, task_type: &str, com_ports: Vec<String>, finish: bool, lookup: F)
 where
     F: Fn(Arc<ModemManager>, SimInfo) -> Fut,
     Fut: std::future::Future<Output = Result<Option<String>, String>>,
@@ -425,18 +426,58 @@ where
         t.results.push(result);
         t.done += 1;
     }
+    if !finish {
+        return;
+    }
     let mut t = task.write().await;
     t.running = false;
     t.cancel_requested = false;
     t.current = "取号完成".to_string();
 }
 
-/// Send a USSD code on 2G/3G to SIMs without a phone number, then return them to 4G.
-pub async fn ussd_batch(mm: Arc<ModemManager>, task: TaskHandle, code: String, com_ports: Vec<String>) {
+/// Send a USSD code on 2G to SIMs without a phone number, then return them to 4G. With `auto`,
+/// rounds repeat until every SIM on the selected ports that can still answer has a number.
+pub async fn ussd_batch(mm: Arc<ModemManager>, task: TaskHandle, code: String, com_ports: Vec<String>, auto: bool) {
+    const AUTO_MAX_ROUNDS: usize = 10;
+    const AUTO_ROUND_PAUSE_SECS: u64 = 30;
     // Selecting exactly one port is a deliberate retry.
     let skip_silent_sims = com_ports.len() != 1;
-    lookup_missing_numbers(mm, task, "ussd", com_ports, |mm, info| {
-        let code = code.clone();
+    let mut round = 1;
+    loop {
+        ussd_round(mm.clone(), task.clone(), &code, com_ports.clone(), skip_silent_sims).await;
+        if !auto || round >= AUTO_MAX_ROUNDS || task.read().await.cancel_requested {
+            break;
+        }
+        let pending = ussd_pending(&mm, &com_ports, skip_silent_sims).await;
+        if pending == 0 {
+            break;
+        }
+        let mut cancelled = false;
+        for remaining in (1..=AUTO_ROUND_PAUSE_SECS).rev() {
+            {
+                let mut t = task.write().await;
+                if t.cancel_requested {
+                    cancelled = true;
+                    break;
+                }
+                t.current = format!("自动取号：第 {} 轮完成，还有 {} 个端口无号码，{} 秒后继续", round, pending, remaining);
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+        if cancelled {
+            break;
+        }
+        round += 1;
+    }
+    let mut t = task.write().await;
+    t.running = false;
+    t.cancel_requested = false;
+    t.current = "取号完成".to_string();
+}
+
+async fn ussd_round(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_ports: Vec<String>, skip_silent_sims: bool) {
+    lookup_missing_numbers(mm, task, "ussd", com_ports, false, |mm, info| {
+        let code = code.to_string();
         async move {
             if let Some(reason) = ussd_unavailable_reason(info.imsi.as_deref()) {
                 return Err(reason.to_string());
@@ -461,6 +502,22 @@ pub async fn ussd_batch(mm: Arc<ModemManager>, task: TaskHandle, code: String, c
         }
     })
     .await;
+}
+
+/// SIMs on the selected ports that still lack a number and would be tried again.
+async fn ussd_pending(mm: &Arc<ModemManager>, com_ports: &[String], skip_silent_sims: bool) -> usize {
+    let mut pending = 0;
+    for info in list_sims(mm).await {
+        if info.phone_number.is_some()
+            || !(com_ports.is_empty() || com_ports.iter().any(|port| port.eq_ignore_ascii_case(&info.com_port)))
+            || ussd_unavailable_reason(info.imsi.as_deref()).is_some()
+            || (skip_silent_sims && ussd_silent_count(&info.sim_id).await >= USSD_SILENT_LIMIT)
+        {
+            continue;
+        }
+        pending += 1;
+    }
+    pending
 }
 
 /// A SIM either always answers *#100# or never does (11-29..12-01 logs: 215 vs 87 SIMs),
@@ -523,7 +580,7 @@ pub(crate) fn free_sms_route(spn: Option<&str>, imsi: Option<&str>) -> Option<Fr
 
 /// Text the operator's free number-lookup short code and read the number from its reply.
 pub async fn free_sms_batch(mm: Arc<ModemManager>, task: TaskHandle) {
-    lookup_missing_numbers(mm, task, "free_sms", Vec::new(), |mm, info| async move {
+    lookup_missing_numbers(mm, task, "free_sms", Vec::new(), true, |mm, info| async move {
         let spn = mm.read_spn(&info.sim_id).await;
         let imsi = mm.get_sim_card_cached(&info.sim_id).await.and_then(|card| card.imsi);
         let route = free_sms_route(spn.as_deref(), imsi.as_deref())

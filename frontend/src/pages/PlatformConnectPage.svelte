@@ -298,7 +298,9 @@
     try {
       const deviceId = (deviceDrafts[id] ?? '').trim();
       await apiClient.setPlatformDeviceId(id, deviceId);
-      platforms = platforms.map(p => (p.id === id ? { ...p, device_id: deviceId } : p));
+      const saved = deviceId || (platforms.find(p => p.id === id)?.default_device_id ?? '');
+      platforms = platforms.map(p => (p.id === id ? { ...p, device_id: saved } : p));
+      deviceDrafts = { ...deviceDrafts, [id]: saved };
       setPlatformMsg(id, true, $t('msg_device_id_saved'));
     } catch (e) {
       setPlatformMsg(id, false, e?.data?.error ?? e?.message ?? $t('err_key_save_failed'));
@@ -467,30 +469,28 @@
                   >{$t('btn_test_key')}</button>
                 </div>
 
-                {#if platform.device_id_editable}
-                  <label for="device-{platform.id}" class="block mt-3 mb-1 text-xs font-medium text-gray-700 dark:text-gray-300">{$t('device_id_label')}</label>
-                  <div class="flex gap-2">
-                    <input
-                      id="device-{platform.id}"
-                      type="text"
-                      inputmode="numeric"
-                      bind:value={deviceDrafts[platform.id]}
-                      placeholder={$t('device_id_ph')}
-                      class="flex-1 min-w-0 px-3 py-2 rounded-lg border border-gray-300 dark:border-zinc-700
-                             bg-white dark:bg-zinc-950 text-gray-900 dark:text-gray-100 text-sm font-mono
-                             focus:outline-none focus:ring-2 focus:ring-blue-500"
-                    />
-                    <button
-                      onclick={() => saveDeviceId(platform.id)}
-                      disabled={busy || (deviceDrafts[platform.id] ?? '').trim() === (platform.device_id ?? '')}
-                      class="px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium
-                             disabled:opacity-60 disabled:cursor-not-allowed"
-                    >{$t('btn_save_key')}</button>
-                  </div>
-                  <p class="mt-1 text-xs text-gray-400 dark:text-gray-500">{$t('device_id_hint')}</p>
-                {:else if platform.device_id}
-                  <p class="mt-3 text-xs text-gray-500 dark:text-gray-400">{$t('device_id_fixed', { id: platform.device_id })}</p>
-                {/if}
+                <label for="device-{platform.id}" class="block mt-3 mb-1 text-xs font-medium text-gray-700 dark:text-gray-300">{$t('device_id_label')}</label>
+                <div class="flex gap-2">
+                  <input
+                    id="device-{platform.id}"
+                    type="text"
+                    inputmode="numeric"
+                    bind:value={deviceDrafts[platform.id]}
+                    placeholder={platform.default_device_id || $t('device_id_ph')}
+                    class="flex-1 min-w-0 px-3 py-2 rounded-lg border border-gray-300 dark:border-zinc-700
+                           bg-white dark:bg-zinc-950 text-gray-900 dark:text-gray-100 text-sm font-mono
+                           focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                  <button
+                    onclick={() => saveDeviceId(platform.id)}
+                    disabled={busy || (deviceDrafts[platform.id] ?? '').trim() === (platform.device_id ?? '')}
+                    class="px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium
+                           disabled:opacity-60 disabled:cursor-not-allowed"
+                  >{$t('btn_save_key')}</button>
+                </div>
+                <p class="mt-1 text-xs text-gray-400 dark:text-gray-500">
+                  {platform.default_device_id ? $t('device_id_hint_default', { id: platform.default_device_id }) : $t('device_id_hint')}
+                </p>
 
                 <p class="mt-2 text-xs flex items-center gap-1
                           {msg ? (msg.ok ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400') : 'text-gray-400'}">

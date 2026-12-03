@@ -16,9 +16,8 @@ const ENABLED_SETTING: &str = "platform_enabled";
 const LEGACY_ACTIVE_SETTING: &str = "platform_active";
 /// Bit `bit()` set = platform enabled.
 static ENABLED: AtomicU8 = AtomicU8::new(1);
-/// WorldCode identifies this program by a fixed device id.
-const WORLDCODE_DEVICE_ID: &str = "77777";
-const REDLINE_DEVICE_ID_SETTING: &str = "redline_device_id";
+/// WorldCode's device id when the user has not entered one.
+const WORLDCODE_DEFAULT_DEVICE_ID: &str = "77777";
 
 impl Platform {
     pub const ALL: [Platform; 2] = [Platform::WorldCode, Platform::RedLine];
@@ -60,18 +59,29 @@ impl Platform {
         AppSetting::get(self.key_setting()).await.ok().flatten().filter(|key| !key.trim().is_empty())
     }
 
-    /// RedLine's device id is chosen by the user; WorldCode's is fixed.
-    pub async fn device_id(self) -> Option<String> {
+    fn device_id_setting(self) -> &'static str {
         match self {
-            Platform::WorldCode => Some(WORLDCODE_DEVICE_ID.to_string()),
-            Platform::RedLine => AppSetting::get(REDLINE_DEVICE_ID_SETTING).await.ok().flatten()
-                .map(|id| id.trim().to_string())
-                .filter(|id| !id.is_empty()),
+            Platform::WorldCode => "worldcode_device_id",
+            Platform::RedLine => "redline_device_id",
         }
     }
 
-    pub fn device_id_editable(self) -> bool {
-        self == Platform::RedLine
+    /// What the user entered; WorldCode falls back to 77777, RedLine to none (device 0).
+    pub async fn device_id(self) -> Option<String> {
+        let saved = AppSetting::get(self.device_id_setting()).await.ok().flatten()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        match self {
+            Platform::WorldCode => saved.or_else(|| Some(WORLDCODE_DEFAULT_DEVICE_ID.to_string())),
+            Platform::RedLine => saved,
+        }
+    }
+
+    pub fn default_device_id(self) -> &'static str {
+        match self {
+            Platform::WorldCode => WORLDCODE_DEFAULT_DEVICE_ID,
+            Platform::RedLine => "",
+        }
     }
 
     fn bit(self) -> u8 {
@@ -89,14 +99,11 @@ pub fn valid_device_id(id: &str) -> bool {
 }
 
 pub async fn set_device_id(platform: Platform, device_id: &str) -> anyhow::Result<()> {
-    if !platform.device_id_editable() {
-        anyhow::bail!("{} uses a fixed device id", platform.name());
-    }
     let device_id = device_id.trim();
     if !device_id.is_empty() && !valid_device_id(device_id) {
         anyhow::bail!("DeviceID must be a whole number from 0 to 2147483647");
     }
-    AppSetting::set(REDLINE_DEVICE_ID_SETTING, (!device_id.is_empty()).then_some(device_id)).await
+    AppSetting::set(platform.device_id_setting(), (!device_id.is_empty()).then_some(device_id)).await
 }
 
 pub fn is_enabled(platform: Platform) -> bool {

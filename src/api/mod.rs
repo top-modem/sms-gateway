@@ -2747,7 +2747,7 @@ async fn list_platforms() -> Response {
             "api_key": platform.api_key().await.unwrap_or_default(),
             "enabled": crate::platform::is_enabled(platform),
             "device_id": platform.device_id().await.unwrap_or_default(),
-            "device_id_editable": platform.device_id_editable(),
+            "default_device_id": platform.default_device_id(),
         }));
     }
     let mut sim_platforms: HashMap<String, Vec<String>> = HashMap::new();

@@ -4615,8 +4615,8 @@ mod tests {
 
 /// Decode a UCS2 hex string (e.g. "00410042" → "AB").
 /// Parse `+CUSD: <m>[,"<str>"[,<dcs>]]`; the text may contain commas.
-/// Network USSD replies normally arrive within 10 s; give slow cells more time.
-const USSD_REPLY_SECS: u64 = 60;
+/// Network USSD replies arrive within 10 s when they come at all.
+const USSD_REPLY_SECS: u64 = 30;
 /// Pause after GSM registration so the location update completes before the request.
 const USSD_SETTLE_SECS: u64 = 5;
 const USSD_ATTEMPTS_ON_2G: u32 = 2;

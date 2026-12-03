@@ -1905,6 +1905,13 @@ impl FirefoxMoneyStat {
                 SELECT DISTINCT platform_item_id AS item_id
                 FROM sms
                 WHERE platform_item_id IS NOT NULL AND TRIM(platform_item_id) <> ''
+            ),
+            -- Ids the platforms actually send orders under; the price catalog uses other ids for
+            -- the same service (Vinted 1066 vs 1335, Ticketmaster 1113 vs 1168).
+            used AS (
+                SELECT item_id FROM firefox_platform_items
+                UNION
+                SELECT platform_item_id FROM sms WHERE platform_item_id IS NOT NULL
             )
             SELECT
                 i.item_id AS item_id,
@@ -1916,6 +1923,15 @@ impl FirefoxMoneyStat {
                 ?1 IS NULL
                 OR i.item_id LIKE ?1
                 OR COALESCE(fin.item_name, '') LIKE ?1
+            )
+            AND (
+                i.item_id IN (SELECT item_id FROM used)
+                OR NOT EXISTS (
+                    SELECT 1 FROM used u
+                    JOIN firefox_item_names other ON other.item_id = u.item_id
+                    WHERE other.item_id <> i.item_id
+                      AND LOWER(TRIM(other.item_name)) = LOWER(TRIM(fin.item_name))
+                )
             )
             ORDER BY i.item_id
             LIMIT ?2

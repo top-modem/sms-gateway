@@ -150,6 +150,29 @@ async fn log_batch_result(client: reqwest::Client, account: Account, batch_id: S
     log::warn!("[{}] batch {} still processing after 35 s", tag, batch_id);
 }
 
+/// RedLine shows a device as online from its heartbeats; send one every minute with our DeviceID.
+pub async fn heartbeat_worker() {
+    const INTERVAL: Duration = Duration::from_secs(60);
+    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(15)).build() else { return };
+    let mut last_state: HashMap<Platform, String> = HashMap::new();
+    loop {
+        tokio::time::sleep(INTERVAL).await;
+        if !crate::service_control::is_running() {
+            continue;
+        }
+        for account in crate::platform::enabled_accounts().await.into_iter().filter(|a| a.platform == Platform::RedLine) {
+            let state = match firefox_api::heartbeat(&client, &account).await {
+                Ok(response) => format!("code={} data={:?}", response.code, response.data),
+                Err(error) => format!("error: {:#}", error),
+            };
+            if last_state.get(&account.platform) != Some(&state) {
+                log::info!("[{}] HeartBeat DeviceID={}: {}", account.platform.id(), account.device_id.as_deref().unwrap_or("0"), state);
+                last_state.insert(account.platform, state);
+            }
+        }
+    }
+}
+
 /// Every 30 s uploads numbers that are known, on a registered network and not yet on an enabled platform.
 pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
     let client = match reqwest::Client::builder().timeout(Duration::from_secs(30)).build() {

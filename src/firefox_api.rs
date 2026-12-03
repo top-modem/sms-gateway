@@ -250,7 +250,7 @@ async fn do_post<T: Serialize, R: serde::de::DeserializeOwned>(
     let name = account.platform.name();
     let response = seller_request(client, reqwest::Method::POST, account)
         .header("Content-Type", "application/json")
-        .json(payload)
+        .json(&with_device_id(payload, account)?)
         .send()
         .await
         .map_err(reqwest::Error::without_url)
@@ -269,6 +269,24 @@ async fn do_post<T: Serialize, R: serde::de::DeserializeOwned>(
 
     serde_json::from_str(&text)
         .with_context(|| format!("Failed to parse {} response", name))
+}
+
+/// The device id goes in the URL and, as the documented example shows, as a number at the top of the JSON body.
+fn with_device_id<T: Serialize>(payload: &T, account: &Account) -> Result<serde_json::Value> {
+    let mut body = serde_json::to_value(payload)?;
+    if let (Some(object), Some(device_id)) = (body.as_object_mut(), account.device_id.as_deref().and_then(|id| id.trim().parse::<u32>().ok())) {
+        object.insert("DeviceID".to_string(), serde_json::Value::from(device_id));
+    }
+    Ok(body)
+}
+
+/// Tells the platform this program (DeviceID) is online.
+pub async fn heartbeat(client: &reqwest::Client, account: &Account) -> Result<ApiResponse> {
+    #[derive(Serialize)]
+    struct HeartBeatRequest {
+        act: &'static str,
+    }
+    do_post(client, account, &HeartBeatRequest { act: "HeartBeat" }).await
 }
 
 async fn do_get<R: serde::de::DeserializeOwned>(
@@ -396,8 +414,9 @@ pub async fn upload_phone_batch(
             act: "PhoneAddBatch",
             PhoneList: phone_list,
         };
-        log::info!("[{}] PhoneAddBatch DeviceID={:?} body={}", account.platform.id(), account.device_id,
-            serde_json::to_string(&payload).unwrap_or_default());
+        log::info!("[{}] PhoneAddBatch URL={}?key=***&DeviceID={} body={}", account.platform.id(), account.platform.api_base(),
+            account.device_id.as_deref().unwrap_or("(none)"),
+            serde_json::to_string(&with_device_id(&payload, account)?).unwrap_or_default());
         let resp: ApiResponse = do_post(client, account, &payload).await?;
         log::info!("[{}] PhoneAddBatch response: code={}, data={:?}", account.platform.id(), resp.code, resp.data);
         let batch_id = resp.data.clone().unwrap_or_default();
@@ -789,6 +808,10 @@ mod worldcode_tests {
             .build().unwrap();
         assert_eq!(request.url().host_str(), Some("api.redline.fun"));
         assert!(request.url().query_pairs().any(|(name, value)| name == "DeviceID" && value == "42"));
+        let body = with_device_id(&serde_json::json!({"act": "PhoneAddBatch", "PhoneList": []}), &account(Platform::RedLine, "k", Some("10010001"))).unwrap();
+        assert_eq!(body, serde_json::json!({"act": "PhoneAddBatch", "DeviceID": 10010001, "PhoneList": []}));
+        let without = with_device_id(&serde_json::json!({"act": "HeartBeat"}), &account(Platform::RedLine, "k", None)).unwrap();
+        assert_eq!(without, serde_json::json!({"act": "HeartBeat"}));
     }
 
     #[test]

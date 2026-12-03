@@ -812,6 +812,14 @@ mod worldcode_tests {
         assert_eq!(body, serde_json::json!({"act": "PhoneAddBatch", "DeviceID": 10010001, "PhoneList": []}));
         let without = with_device_id(&serde_json::json!({"act": "HeartBeat"}), &account(Platform::RedLine, "k", None)).unwrap();
         assert_eq!(without, serde_json::json!({"act": "HeartBeat"}));
+        let worldcode = account(Platform::WorldCode, "k", Some("10010001"));
+        let request = seller_request(&reqwest::Client::new(), reqwest::Method::POST, &worldcode)
+            .json(&with_device_id(&serde_json::json!({"act": "PhoneAddBatch", "PhoneList": []}), &worldcode).unwrap())
+            .build().unwrap();
+        assert_eq!(request.url().host_str(), Some("www.worldcode.win"));
+        assert!(request.url().query_pairs().any(|(name, value)| name == "DeviceID" && value == "10010001"));
+        let body: serde_json::Value = serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(body["DeviceID"], 10010001);
     }
 
     #[test]

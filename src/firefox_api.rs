@@ -250,7 +250,7 @@ async fn do_post<T: Serialize, R: serde::de::DeserializeOwned>(
     let name = account.platform.name();
     let response = seller_request(client, reqwest::Method::POST, account)
         .header("Content-Type", "application/json")
-        .json(&with_device_id(payload, account)?)
+        .json(payload)
         .send()
         .await
         .map_err(reqwest::Error::without_url)
@@ -269,15 +269,6 @@ async fn do_post<T: Serialize, R: serde::de::DeserializeOwned>(
 
     serde_json::from_str(&text)
         .with_context(|| format!("Failed to parse {} response", name))
-}
-
-/// The device id goes in the URL and, as the documented example shows, as a number at the top of the JSON body.
-fn with_device_id<T: Serialize>(payload: &T, account: &Account) -> Result<serde_json::Value> {
-    let mut body = serde_json::to_value(payload)?;
-    if let (Some(object), Some(device_id)) = (body.as_object_mut(), account.device_id.as_deref().and_then(|id| id.trim().parse::<u32>().ok())) {
-        object.insert("DeviceID".to_string(), serde_json::Value::from(device_id));
-    }
-    Ok(body)
 }
 
 /// Tells the platform this program (DeviceID) is online.
@@ -416,7 +407,7 @@ pub async fn upload_phone_batch(
         };
         log::info!("[{}] PhoneAddBatch URL={}?key=***&DeviceID={} body={}", account.platform.id(), account.platform.api_base(),
             account.device_id.as_deref().unwrap_or("(none)"),
-            serde_json::to_string(&with_device_id(&payload, account)?).unwrap_or_default());
+            serde_json::to_string(&payload).unwrap_or_default());
         let resp: ApiResponse = do_post(client, account, &payload).await?;
         log::info!("[{}] PhoneAddBatch response: code={}, data={:?}", account.platform.id(), resp.code, resp.data);
         let batch_id = resp.data.clone().unwrap_or_default();
@@ -808,18 +799,14 @@ mod worldcode_tests {
             .build().unwrap();
         assert_eq!(request.url().host_str(), Some("api.redline.fun"));
         assert!(request.url().query_pairs().any(|(name, value)| name == "DeviceID" && value == "42"));
-        let body = with_device_id(&serde_json::json!({"act": "PhoneAddBatch", "PhoneList": []}), &account(Platform::RedLine, "k", Some("10010001"))).unwrap();
-        assert_eq!(body, serde_json::json!({"act": "PhoneAddBatch", "DeviceID": 10010001, "PhoneList": []}));
-        let without = with_device_id(&serde_json::json!({"act": "HeartBeat"}), &account(Platform::RedLine, "k", None)).unwrap();
-        assert_eq!(without, serde_json::json!({"act": "HeartBeat"}));
         let worldcode = account(Platform::WorldCode, "k", Some("10010001"));
         let request = seller_request(&reqwest::Client::new(), reqwest::Method::POST, &worldcode)
-            .json(&with_device_id(&serde_json::json!({"act": "PhoneAddBatch", "PhoneList": []}), &worldcode).unwrap())
+            .json(&serde_json::json!({"act": "PhoneAddBatch", "PhoneList": []}))
             .build().unwrap();
         assert_eq!(request.url().host_str(), Some("www.worldcode.win"));
         assert!(request.url().query_pairs().any(|(name, value)| name == "DeviceID" && value == "10010001"));
         let body: serde_json::Value = serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
-        assert_eq!(body["DeviceID"], 10010001);
+        assert!(body.get("DeviceID").is_none());
     }
 
     #[test]

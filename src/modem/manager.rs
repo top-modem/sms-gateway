@@ -823,6 +823,7 @@ impl ModemManager {
         let mut stuck_since: Option<Instant> = None;
         let mut last_auto_reset: Option<Instant> = None;
         let mut auto_resets: u8 = 0;
+        let mut last_init_error = String::new();
 
         loop {
             // If the port is no longer in the unavailable list, this worker is done.
@@ -1062,11 +1063,14 @@ impl ModemManager {
                             })
                             .unwrap_or(false)
                     });
-                    log::warn!(
-                        "Port {} quick probe passed but full init failed: {}",
-                        com_port, e
-                    );
                     let e_raw = e.to_string();
+                    let repeated = e_raw == last_init_error;
+                    if repeated {
+                        log::debug!("Port {} quick probe passed but full init failed again: {}", com_port, e_raw);
+                    } else {
+                        log::warn!("Port {} quick probe passed but full init failed: {}", com_port, e_raw);
+                        last_init_error = e_raw.clone();
+                    }
                     let e_text = e_raw.to_ascii_lowercase();
                     let stuck = (e_raw.contains("SIM_REMOVED") && e_raw.contains("CME ERROR: 10")
                             && self.get_last_known_sim_card_for_port(&com_port).await.is_some())
@@ -1115,11 +1119,13 @@ impl ModemManager {
                         if let Some(imei) = Self::extract_imei_from_text(&e_raw) {
                             self.set_port_last_imei(&com_port, Some(imei)).await;
                         }
-                        log::info!(
-                            "Port {} modem is present but SIM is not ready/removed yet ({}); keeping fast retry loop.",
-                            com_port,
-                            e_raw
-                        );
+                        if !repeated {
+                            log::info!(
+                                "Port {} modem is present but SIM is not ready/removed yet ({}); keeping fast retry loop.",
+                                com_port,
+                                e_raw
+                            );
+                        }
                         self.mark_port_unavailable(&com_port, None).await;
                         consecutive_init_failures = 0;
                         tokio::time::sleep(probe_interval).await;

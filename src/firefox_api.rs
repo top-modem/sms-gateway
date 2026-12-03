@@ -370,7 +370,7 @@ pub struct BatchUploadResult {
     pub response: ApiResponse,
 }
 
-/// RedLine also takes the COM port so it knows which port holds each number.
+/// Both platforms take the COM port so the seller panel shows which port holds each number.
 pub async fn upload_phone_batch(
     client: &reqwest::Client,
     account: &Account,
@@ -378,7 +378,6 @@ pub async fn upload_phone_batch(
     phones: &[PhoneUpload],
 ) -> Result<Vec<BatchUploadResult>> {
     const BATCH_SIZE: usize = 50;
-    let with_port = account.platform == Platform::RedLine;
     let mut results = Vec::new();
 
     for chunk in phones.chunks(BATCH_SIZE) {
@@ -387,7 +386,7 @@ pub async fn upload_phone_batch(
             .map(|entry| PhoneAddEntry {
                 Country_ID: country_id,
                 Phone_Num: &entry.phone,
-                Phone_ComName: if with_port { &entry.com_name } else { "" },
+                Phone_ComName: &entry.com_name,
                 Provi_Name: "",
                 City_Name: "",
             })

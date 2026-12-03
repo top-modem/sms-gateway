@@ -96,13 +96,15 @@ pub async fn upload_sim_numbers(
     phones.sort_by_key(|entry| com_port_number(&entry.com_name));
     let platform = account.platform;
     let results = firefox_api::upload_phone_batch(client, account, country_id, &phones).await?;
+    let mut accepted = 0;
     for result in &results {
-        if let Err(error) = FirefoxBatchUpload::insert(platform.id(), &result.batch_id, country_id, &result.phone_numbers).await {
-            log::warn!("Failed to persist {} batch upload record (batch_id={}): {}", platform.name(), result.batch_id, error);
-        }
         if result.response.code != "1" {
             log::warn!("[{}] PhoneAddBatch rejected {} number(s): {:?}", platform.id(), result.phone_numbers.len(), result.response.data);
             continue;
+        }
+        accepted += result.phone_numbers.len();
+        if let Err(error) = FirefoxBatchUpload::insert(platform.id(), &result.batch_id, country_id, &result.phone_numbers).await {
+            log::warn!("Failed to persist {} batch upload record (batch_id={}): {}", platform.name(), result.batch_id, error);
         }
         tokio::spawn(log_batch_result(client.clone(), account.clone(), result.batch_id.clone()));
         for number in &result.phone_numbers {
@@ -116,8 +118,8 @@ pub async fn upload_sim_numbers(
         }
     }
     Ok(UploadOutcome {
-        uploaded_count: phones.len(),
-        batch_ids: results.iter().map(|r| r.batch_id.clone()).collect(),
+        uploaded_count: accepted,
+        batch_ids: results.iter().filter(|r| r.response.code == "1").map(|r| r.batch_id.clone()).collect(),
         responses: results.into_iter().map(|r| r.response).collect(),
     })
 }
@@ -223,8 +225,8 @@ async fn upload_ready_numbers(
     for (country, cards) in by_country {
         let outcome = upload_sim_numbers(mm, client, account, &country, cards).await?;
         log::info!("[auto upload {}] uploaded {} number(s) for {}: batches {:?}", account.platform.id(), outcome.uploaded_count, country, outcome.batch_ids);
-        if outcome.responses.iter().any(|response| response.code != "1") {
-            anyhow::bail!("the platform rejected part of the upload");
+        if let Some(rejected) = outcome.responses.iter().find(|response| response.code != "1") {
+            anyhow::bail!("the platform rejected the upload: {}", rejected.data.as_deref().unwrap_or("?"));
         }
     }
     Ok(())

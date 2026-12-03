@@ -2123,6 +2123,14 @@ pub async fn all_sim_platforms() -> Result<Vec<(String, String)>> {
         .await?)
 }
 
+/// (sim_id, country_id) of every SIM uploaded to `platform`.
+pub async fn platform_uploads(platform: &str) -> Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as("SELECT sim_id, country_id FROM sim_platforms WHERE platform = ?")
+        .bind(platform)
+        .fetch_all(get_pool()?)
+        .await?)
+}
+
 pub async fn mark_sim_platform(sim_id: &str, platform: &str, country_id: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO sim_platforms (sim_id, platform, country_id) VALUES (?, ?, ?) \

@@ -2009,10 +2009,14 @@ impl FirefoxMoneyStat {
     }
 
     /// Updates the seller's own price for an existing item, or inserts a new item row if none exists yet.
+    /// Items with the same name get the same price: the catalog has duplicates (Ticketmaster is
+    /// 1113 and 1168) and SMS may be filed under either id.
     pub async fn update_money_item_price(item_id: &str, seller_item_price: f64) -> Result<()> {
         let pool = get_pool()?;
         let updated = sqlx::query(
-            "UPDATE firefox_item_names SET seller_item_price = ? WHERE item_id = ?",
+            "UPDATE firefox_item_names SET seller_item_price = ?1 \
+             WHERE item_id = ?2 OR (TRIM(item_name) <> '' AND LOWER(TRIM(item_name)) = \
+               (SELECT LOWER(TRIM(item_name)) FROM firefox_item_names WHERE item_id = ?2 AND item_name <> item_id))",
         )
         .bind(seller_item_price)
         .bind(item_id)

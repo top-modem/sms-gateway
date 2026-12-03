@@ -815,6 +815,14 @@ impl ModemManager {
         let mut probe_miss_streak: u8 = 0;
         const MODULE_DISCONNECT_MISS_THRESHOLD: u8 = 10;
         const WINDOWS_PORT_REOPEN_SETTLE: Duration = Duration::from_millis(500);
+        // A module that answers AT but keeps reporting no SIM after a SIM swap (no hot-plug
+        // detection) or never finishes init only recovers by a reboot.
+        const AUTO_RESET_AFTER: Duration = Duration::from_secs(120);
+        const AUTO_RESET_EVERY: Duration = Duration::from_secs(600);
+        const AUTO_RESET_MAX: u8 = 3;
+        let mut stuck_since: Option<Instant> = None;
+        let mut last_auto_reset: Option<Instant> = None;
+        let mut auto_resets: u8 = 0;
 
         loop {
             // If the port is no longer in the unavailable list, this worker is done.
@@ -1060,6 +1068,34 @@ impl ModemManager {
                     );
                     let e_raw = e.to_string();
                     let e_text = e_raw.to_ascii_lowercase();
+                    let stuck = (e_raw.contains("SIM_REMOVED") && e_raw.contains("CME ERROR: 10")
+                            && self.get_last_known_sim_card_for_port(&com_port).await.is_some())
+                        || e_raw.contains("Modem initialization timed out")
+                        || e_raw.contains("Modem AT init failed");
+                    if !stuck {
+                        stuck_since = None;
+                        auto_resets = 0;
+                    } else if stuck_since.get_or_insert_with(Instant::now).elapsed() >= AUTO_RESET_AFTER
+                        && auto_resets < AUTO_RESET_MAX
+                        && last_auto_reset.is_none_or(|at| at.elapsed() >= AUTO_RESET_EVERY)
+                    {
+                        log::warn!(
+                            "[auto-recover {}] module stuck for {} s ({}); sending AT+CFUN=1,1 ({}/{})",
+                            com_port, stuck_since.map_or(0, |at| at.elapsed().as_secs()), e_raw, auto_resets + 1, AUTO_RESET_MAX
+                        );
+                        let sent = {
+                            let port_lock = self.port_open_lock(&com_port).await;
+                            let _port_open_guard = port_lock.lock().await;
+                            Modem::send_reset_on_port(&com_port, baud_rate).await
+                        };
+                        last_auto_reset = Some(Instant::now());
+                        stuck_since = None;
+                        auto_resets += 1;
+                        if sent {
+                            tokio::time::sleep(Duration::from_secs(35)).await;
+                            continue;
+                        }
+                    }
                     if Modem::is_sim_recovery_reboot(&e_raw) {
                         self.set_port_module_connected(&com_port, true).await;
                         if let Some(imei) = Self::extract_imei_from_text(&e_raw) {

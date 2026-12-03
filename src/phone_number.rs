@@ -449,47 +449,113 @@ where
 }
 
 /// Send a USSD code on 2G to Vodafone SIMs without a phone number, then return them to 4G. With
-/// `auto`, rounds repeat until the task is stopped: SIMs inserted later are picked up too.
+/// `auto`, runs until stopped and picks up SIMs inserted later.
 pub async fn ussd_batch(mm: Arc<ModemManager>, task: TaskHandle, code: String, com_ports: Vec<String>, auto: bool) {
-    const AUTO_ROUND_PAUSE_SECS: u64 = 10;
-    const IDLE_CHECK_SECS: u64 = 5;
-    // A port without 2G coverage must not hold the round; it is tried again next round.
-    let max_wait = auto.then_some(Duration::from_secs(180));
-    let mut round = 1;
-    'rounds: loop {
-        ussd_round(mm.clone(), task.clone(), &code, com_ports.clone(), max_wait).await;
-        if !auto || task.read().await.cancel_requested {
-            break;
-        }
-        let mut waited = 0;
-        loop {
-            let pending = ussd_pending(&mm, &com_ports).await;
-            if waited >= AUTO_ROUND_PAUSE_SECS && pending > 0 {
-                break;
-            }
-            for _ in 0..IDLE_CHECK_SECS {
-                {
-                    let mut t = task.write().await;
-                    if t.cancel_requested {
-                        break 'rounds;
-                    }
-                    t.current = if pending > 0 {
-                        format!("自动取号：第 {} 轮完成，还有 {} 个端口无号码，{} 秒后继续", round, pending, AUTO_ROUND_PAUSE_SECS.saturating_sub(waited))
-                    } else {
-                        format!("自动取号：第 {} 轮完成，所有沃达丰卡已有号码，等待新插入的 SIM 卡", round)
-                    };
-                }
-                sleep(Duration::from_secs(1)).await;
-                waited += 1;
-            }
-        }
-        round += 1;
+    if auto {
+        ussd_auto(mm, task.clone(), &code, &com_ports).await;
+    } else {
+        ussd_round(mm, task.clone(), &code, com_ports, None).await;
     }
     let mut t = task.write().await;
     t.running = false;
     t.cancel_requested = false;
     t.stop.store(false, std::sync::atomic::Ordering::SeqCst);
     t.current = "取号完成".to_string();
+}
+
+/// Auto mode keeps `USSD_CONCURRENCY` ports busy without rounds: a port without a number starts as
+/// soon as a slot is free, so a newly inserted SIM never waits for slow ports. Ports that failed
+/// wait a cooldown and go after ports not tried yet.
+async fn ussd_auto(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_ports: &[String]) {
+    use std::collections::{HashMap, HashSet};
+    const RETRY_COOLDOWN: Duration = Duration::from_secs(120);
+    const SCAN_INTERVAL: Duration = Duration::from_secs(3);
+    // A port without 2G coverage must not hold a slot for long; it gets another turn later.
+    const MAX_2G_WAIT: Duration = Duration::from_secs(180);
+    let stop = task.read().await.stop.clone();
+    {
+        let mut t = task.write().await;
+        t.running = true;
+        t.task_type = "ussd".to_string();
+        t.total = 0;
+        t.done = 0;
+        t.errors.clear();
+        t.results.clear();
+    }
+    let mut failures: HashMap<String, (u32, std::time::Instant)> = HashMap::new();
+    let mut in_flight: HashSet<String> = HashSet::new();
+    let mut running: tokio::task::JoinSet<(SimInfo, Result<String, String>)> = tokio::task::JoinSet::new();
+    let mut waiting = 0;
+    loop {
+        let cancelled = task.read().await.cancel_requested;
+        if !cancelled && running.len() < USSD_CONCURRENCY {
+            let now = std::time::Instant::now();
+            let mut candidates: Vec<SimInfo> = list_sims(&mm).await.into_iter()
+                .filter(|s| s.phone_number.is_none()
+                    && (com_ports.is_empty() || com_ports.iter().any(|port| port.eq_ignore_ascii_case(&s.com_port)))
+                    && ussd_unavailable_reason(s.imsi.as_deref()).is_none()
+                    && !in_flight.contains(&s.sim_id))
+                .collect();
+            waiting = candidates.len();
+            candidates.retain(|s| failures.get(&s.sim_id).is_none_or(|(_, at)| now.duration_since(*at) >= RETRY_COOLDOWN));
+            candidates.sort_by_key(|s| (failures.get(&s.sim_id).map_or(0, |(count, _)| *count), extract_com_index(&s.com_port)));
+            for info in candidates.into_iter().take(USSD_CONCURRENCY - running.len()) {
+                in_flight.insert(info.sim_id.clone());
+                task.write().await.busy_ports.insert(info.com_port.to_ascii_uppercase());
+                let (mm, code, stop) = (mm.clone(), code.to_string(), stop.clone());
+                running.spawn(async move {
+                    let outcome = match mm.send_ussd_on_legacy_network(&info.sim_id, &code, &stop, Some(MAX_2G_WAIT)).await {
+                        Ok(response) => extract_phone_from_ussd(&response).ok_or_else(|| format!("USSD 回复中未找到号码: {}", response)),
+                        Err(error) => Err(error),
+                    };
+                    (info, outcome)
+                });
+            }
+        }
+        if cancelled && running.is_empty() {
+            break;
+        }
+        {
+            let mut t = task.write().await;
+            t.total = t.done + running.len() + waiting.saturating_sub(running.len());
+            t.current = if cancelled {
+                format!("正在停止：等待 {} 个端口恢复 4G", running.len())
+            } else if running.is_empty() && waiting == 0 {
+                "自动取号：所有沃达丰卡已有号码，等待新插入的 SIM 卡".to_string()
+            } else {
+                format!("自动取号：{} 个端口取号中，{} 个无号码端口", running.len(), waiting)
+            };
+        }
+        let finished = tokio::select! {
+            Some(joined) = running.join_next(), if !running.is_empty() => joined.ok(),
+            _ = sleep(SCAN_INTERVAL) => None,
+        };
+        let Some((info, outcome)) = finished else { continue };
+        in_flight.remove(&info.sim_id);
+        task.write().await.busy_ports.remove(&info.com_port.to_ascii_uppercase());
+        let (phone_number, status, message) = match outcome {
+            Ok(phone) => match write_phone_number(&mm, &info.sim_id, &phone).await {
+                Ok(()) => (Some(phone), PhoneResultStatus::Success, "已获取并保存号码".to_string()),
+                Err(e) => (Some(phone), PhoneResultStatus::Failed, format!("获取到号码但保存失败: {}", e)),
+            },
+            Err(message) => (None, PhoneResultStatus::Failed, message),
+        };
+        if status == PhoneResultStatus::Success {
+            failures.remove(&info.sim_id);
+        } else {
+            let entry = failures.entry(info.sim_id.clone()).or_insert((0, std::time::Instant::now()));
+            *entry = (entry.0 + 1, std::time::Instant::now());
+        }
+        log::info!("[ussd] {} {:?}: number={:?} {}", info.com_port, status, phone_number, message);
+        let mut t = task.write().await;
+        t.errors.retain(|error| !error.starts_with(&format!("{}:", info.com_port)));
+        if status == PhoneResultStatus::Failed {
+            t.errors.push(format!("{}: {}", info.com_port, message));
+        }
+        t.results.retain(|result| result.com_port != info.com_port);
+        t.results.push(PhoneResult { com_port: info.com_port, sim_id: info.sim_id, phone_number, status, message });
+        t.done += 1;
+    }
 }
 
 async fn ussd_round(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_ports: Vec<String>, max_wait: Option<Duration>) {
@@ -509,15 +575,6 @@ async fn ussd_round(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_por
         }
     })
     .await;
-}
-
-/// Vodafone SIMs on the selected ports that still lack a number.
-async fn ussd_pending(mm: &Arc<ModemManager>, com_ports: &[String]) -> usize {
-    list_sims(mm).await.into_iter()
-        .filter(|info| info.phone_number.is_none()
-            && (com_ports.is_empty() || com_ports.iter().any(|port| port.eq_ignore_ascii_case(&info.com_port)))
-            && ussd_unavailable_reason(info.imsi.as_deref()).is_none())
-        .count()
 }
 
 #[derive(Debug, PartialEq)]

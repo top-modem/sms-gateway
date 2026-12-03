@@ -352,11 +352,11 @@
       error = $t('err_no_ussd_code');
       return;
     }
-    if (ussdTargets.length === 0) return;
+    if (!ussdAuto && ussdTargets.length === 0) return;
     ussdRunning = true;
     try {
-      // Auto with every port selected means all ports, so SIMs inserted later are included.
-      const ports = ussdAuto && ussdTargets.length === emptySims.length ? [] : ussdTargets;
+      // Auto covers every port, so SIMs inserted later are included.
+      const ports = ussdAuto ? [] : ussdTargets;
       await apiClient.sendUssdBatch(ussdCode.trim(), ports, ussdAuto);
       startPolling();
     } catch (e) {
@@ -849,7 +849,7 @@
               </label>
               <button
                 onclick={sendUssdBatch}
-                disabled={ussdRunning || taskStatus.running || ussdTargets.length === 0}
+                disabled={ussdRunning || taskStatus.running || (!ussdAuto && ussdTargets.length === 0)}
                 class="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition"
               >
                 {#if ussdRunning}

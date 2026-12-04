@@ -2123,22 +2123,35 @@ pub async fn all_sim_platforms() -> Result<Vec<(String, String)>> {
         .await?)
 }
 
-/// (sim_id, country_id) of every SIM uploaded to `platform`.
-pub async fn platform_uploads(platform: &str) -> Result<Vec<(String, String)>> {
-    Ok(sqlx::query_as("SELECT sim_id, country_id FROM sim_platforms WHERE platform = ?")
+/// (sim_id, country_id, com_port) of every SIM uploaded to `platform`.
+pub async fn platform_uploads(platform: &str) -> Result<Vec<(String, String, Option<String>)>> {
+    Ok(sqlx::query_as("SELECT sim_id, country_id, com_port FROM sim_platforms WHERE platform = ?")
         .bind(platform)
         .fetch_all(get_pool()?)
         .await?)
 }
 
-pub async fn mark_sim_platform(sim_id: &str, platform: &str, country_id: &str) -> Result<()> {
+/// Records the port of an upload made before ports were stored.
+pub async fn set_sim_platform_port(sim_id: &str, platform: &str, com_port: &str) -> Result<()> {
+    sqlx::query("UPDATE sim_platforms SET com_port = ? WHERE sim_id = ? AND platform = ?")
+        .bind(com_port)
+        .bind(sim_id)
+        .bind(platform)
+        .execute(get_pool()?)
+        .await?;
+    Ok(())
+}
+
+pub async fn mark_sim_platform(sim_id: &str, platform: &str, country_id: &str, com_port: &str) -> Result<()> {
     sqlx::query(
-        "INSERT INTO sim_platforms (sim_id, platform, country_id) VALUES (?, ?, ?) \
-         ON CONFLICT(sim_id, platform) DO UPDATE SET country_id = excluded.country_id, uploaded_at = CURRENT_TIMESTAMP",
+        "INSERT INTO sim_platforms (sim_id, platform, country_id, com_port) VALUES (?, ?, ?, ?) \
+         ON CONFLICT(sim_id, platform) DO UPDATE SET country_id = excluded.country_id, com_port = excluded.com_port, \
+         uploaded_at = CURRENT_TIMESTAMP",
     )
     .bind(sim_id)
     .bind(platform)
     .bind(country_id)
+    .bind(com_port)
     .execute(get_pool()?)
     .await?;
     sync_sim_country_codes().await

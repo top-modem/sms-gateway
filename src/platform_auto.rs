@@ -86,8 +86,8 @@ pub async fn upload_sim_numbers(
             Some(modem) => modem.com_port.clone(),
             None => String::new(),
         };
-        phones.push(firefox_api::PhoneUpload { phone: number.clone(), com_name });
-        card_by_number.insert(number, card);
+        phones.push(firefox_api::PhoneUpload { phone: number.clone(), com_name: com_name.clone() });
+        card_by_number.insert(number, (card, com_name));
     }
     if phones.is_empty() {
         anyhow::bail!("None of the selected SIM cards have a valid phone number");
@@ -108,8 +108,8 @@ pub async fn upload_sim_numbers(
         }
         tokio::spawn(log_batch_result(client.clone(), account.clone(), result.batch_id.clone()));
         for number in &result.phone_numbers {
-            if let Some(mut card) = card_by_number.get(number).cloned() {
-                if let Err(error) = crate::db::mark_sim_platform(&card.id, platform.id(), country_id).await {
+            if let Some((mut card, com_name)) = card_by_number.get(number).cloned() {
+                if let Err(error) = crate::db::mark_sim_platform(&card.id, platform.id(), country_id, &com_name).await {
                     log::warn!("Failed to mark {} as uploaded to {}: {}", card.id, platform.name(), error);
                 }
                 card.country_code = Some(country_id.to_string());
@@ -197,30 +197,36 @@ pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
             continue;
         }
         for account in crate::platform::enabled_accounts().await {
+            let skip = skip_checks.entry(account.platform).or_insert(0);
+            if *skip > 0 {
+                *skip -= 1;
+            } else if started.elapsed() >= UPLOAD_STARTUP_DELAY {
+                if let Err(error) = upload_ready_numbers(&mm, &client, &account, &settings).await {
+                    log::warn!("[auto upload {}] upload failed, retrying in 5 minutes: {:#}", account.platform.id(), error);
+                    *skip = BACKOFF_CHECKS;
+                }
+            }
             // Right after start most ports are still initialising; their SIMs only look missing.
+            // Runs after the upload so a moved SIM is uploaded again only after its delete went out.
             if started.elapsed() >= REMOVAL_STARTUP_DELAY {
                 if let Err(error) = remove_missing_numbers(&mm, &client, &account, &mut missing_since).await {
                     log::warn!("[auto upload {}] removing numbers of pulled SIMs failed: {:#}", account.platform.id(), error);
                 }
             }
-            let skip = skip_checks.entry(account.platform).or_insert(0);
-            if *skip > 0 {
-                *skip -= 1;
-                continue;
-            }
-            if let Err(error) = upload_ready_numbers(&mm, &client, &account, &settings).await {
-                log::warn!("[auto upload {}] upload failed, retrying in 5 minutes: {:#}", account.platform.id(), error);
-                *skip = BACKOFF_CHECKS;
-            }
         }
     }
 }
 
-/// A SIM must be gone this long before its number is removed (port restarts take about a minute).
-const REMOVAL_GRACE: Duration = Duration::from_secs(120);
+/// The first upload waits for the ports to come up, so one batch holds them in COM order.
+const UPLOAD_STARTUP_DELAY: Duration = Duration::from_secs(90);
+
+/// A SIM must be gone this long before its number is removed. A SIM only leaves the active list
+/// after the port reports it missing three times, so this only bridges short port restarts.
+const REMOVAL_GRACE: Duration = Duration::from_secs(60);
 const REMOVAL_STARTUP_DELAY: Duration = Duration::from_secs(600);
 
-/// Deletes from the platform the numbers of uploaded SIMs that are no longer active in any port.
+/// Deletes from the platform the numbers of uploaded SIMs that are no longer active in any port,
+/// and of SIMs moved to another port (the next check uploads those again with the new port).
 async fn remove_missing_numbers(
     mm: &ModemManager,
     client: &reqwest::Client,
@@ -232,16 +238,27 @@ async fn remove_missing_numbers(
     let uploads = crate::db::platform_uploads(platform.id()).await?;
     let now = std::time::Instant::now();
     missing_since.retain(|(p, sim_id), _| *p != platform
-        || (!active.contains(sim_id) && uploads.iter().any(|(uploaded, _)| uploaded == sim_id)));
+        || (!active.contains(sim_id) && uploads.iter().any(|(uploaded, _, _)| uploaded == sim_id)));
     let cards = SimCard::query_all().await?;
     let mut gone: Vec<(String, String, String)> = Vec::new();
-    for (sim_id, country_id) in uploads {
+    let mut moved: Vec<String> = Vec::new();
+    for (sim_id, country_id, uploaded_port) in uploads {
         if active.contains(&sim_id) {
-            continue;
-        }
-        let since = *missing_since.entry((platform, sim_id.clone())).or_insert(now);
-        if now.duration_since(since) < REMOVAL_GRACE {
-            continue;
+            let port = mm.get_modem(&sim_id).await.map(|modem| modem.com_port.clone()).unwrap_or_default();
+            match uploaded_port {
+                _ if port.is_empty() => continue,
+                None => {
+                    crate::db::set_sim_platform_port(&sim_id, platform.id(), &port).await?;
+                    continue;
+                }
+                Some(uploaded_port) if uploaded_port == port => continue,
+                Some(uploaded_port) => moved.push(format!("{} {}->{}", sim_id, uploaded_port, port)),
+            }
+        } else {
+            let since = *missing_since.entry((platform, sim_id.clone())).or_insert(now);
+            if now.duration_since(since) < REMOVAL_GRACE {
+                continue;
+            }
         }
         let phone: String = cards.iter().find(|card| card.id == sim_id)
             .and_then(|card| card.phone_number.as_deref())
@@ -260,14 +277,18 @@ async fn remove_missing_numbers(
         if let Some(rejected) = results.iter().find(|r| r.code != "1") {
             anyhow::bail!("the platform refused to delete: {}", rejected.data.as_deref().unwrap_or("?"));
         }
+        // The delete is processed as a batch too: log each number's result.
+        for batch_id in results.iter().filter_map(|r| r.data.clone()).filter(|id| !id.is_empty()) {
+            tokio::spawn(log_batch_result(client.clone(), account.clone(), batch_id));
+        }
     }
     let sim_ids: Vec<String> = gone.iter().map(|(sim_id, _, _)| sim_id.clone()).collect();
     crate::db::clear_sim_platform(platform.id(), Some(&sim_ids), None).await?;
     for sim_id in &sim_ids {
         missing_since.remove(&(platform, sim_id.clone()));
     }
-    log::info!("[auto upload {}] removed {} number(s) whose SIM left its port: {:?}", platform.id(), entries.len(),
-        entries.iter().map(|(_, phone)| *phone).collect::<Vec<_>>());
+    log::info!("[auto upload {}] removed {} number(s) whose SIM left or changed its port: {:?}; moved: {:?}", platform.id(), entries.len(),
+        entries.iter().map(|(_, phone)| *phone).collect::<Vec<_>>(), moved);
     Ok(())
 }
 

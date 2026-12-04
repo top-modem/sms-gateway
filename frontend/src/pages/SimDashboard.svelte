@@ -102,6 +102,15 @@
   }
 
   // ── Merged & sorted rows ──────────────────────────────────────────────────
+  let simPlatforms = $state({});
+  let platformNames = $state({});
+
+  // "沃码 WorldCode" -> "沃码" in Chinese, "WorldCode" in English.
+  function platformLabel(id) {
+    const parts = (platformNames[id] ?? id).split(' ');
+    return String($lang ?? '').startsWith('zh') ? parts[0] : (parts[1] ?? parts[0]);
+  }
+
   let rows = $derived.by(() => {
     const cardMap  = Object.fromEntries(simCards.map(c => [c.id, c]));
     const statsMap = Object.fromEntries(simStats.map(s => [s.sim_id, s]));
@@ -127,6 +136,12 @@
       simsInfo  = Array.isArray(infoRes)  ? infoRes  : (infoRes?.data  ?? []);
       simCards  = Array.isArray(cardsRes) ? cardsRes : (cardsRes?.data ?? []);
       simStats  = Array.isArray(statsRes) ? statsRes : (statsRes?.data ?? []);
+      try {
+        const platformData = await apiClient.getPlatforms();
+        const data = platformData?.data ?? platformData ?? {};
+        simPlatforms = data.sim_platforms ?? {};
+        platformNames = Object.fromEntries((data.platforms ?? []).map(p => [p.id, p.name]));
+      } catch (_) { simPlatforms = {}; }
       try {
         const response = await apiClient.msimPorts();
         msimPorts = response?.data?.data ?? [];
@@ -712,10 +727,14 @@
                 <td class="px-3 py-2.5 whitespace-nowrap">
                   {#if info.available === false}
                     <span class="text-gray-400">—</span>
-                  {:else if card.country_code && ['1', '5'].includes(String(info.network_registration?.status ?? '').trim())}
-                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400">
-                      <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
-                      {$t('platform_connected')}
+                  {:else if (simPlatforms[info.sim_id] ?? []).length && ['1', '5'].includes(String(info.network_registration?.status ?? '').trim())}
+                    <span class="inline-flex flex-wrap gap-1">
+                      {#each simPlatforms[info.sim_id] as platformId}
+                        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400">
+                          <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
+                          {platformLabel(platformId)}
+                        </span>
+                      {/each}
                     </span>
                   {:else}
                     <span class="text-gray-400 dark:text-gray-500 text-xs">{$t('platform_not_connected')}</span>

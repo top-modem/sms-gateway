@@ -468,6 +468,8 @@ pub async fn delete_phone_batch(
             PhoneList: phone_list,
         };
         let resp: ApiResponse = do_post(client, account, &payload).await?;
+        log::info!("[{}] PhoneDeleteBatch {:?} response: code={}, data={:?}", account.platform.id(),
+            chunk.iter().map(|(_, phone)| *phone).collect::<Vec<_>>(), resp.code, resp.data);
         results.push(resp);
     }
     Ok(results)

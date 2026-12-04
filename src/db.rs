@@ -749,7 +749,8 @@ impl Sms {
                     WHERE sim_id = ?
                       AND message = ?
                       AND send = 0
-                      AND (platform_item_id IS NULL OR platform_item_id = ?)
+                      AND (platform_item_id IS NULL OR platform_item_id = ? OR (uploaded_to_platform = 0 AND ?))
+                      AND NOT (uploaded_to_platform = 1 AND NOT ?)
                     ORDER BY timestamp DESC, id DESC
                     LIMIT 1
                 )
@@ -761,6 +762,8 @@ impl Sms {
             .bind(sim_id)
             .bind(message)
             .bind(&platform_item_id)
+            .bind(uploaded_to_platform)
+            .bind(uploaded_to_platform)
             .execute(pool)
             .await?;
         }
@@ -769,6 +772,24 @@ impl Sms {
     }
 
     /// Find SMS records that were recently inserted for a SIM card
+    /// Received SMS of the last `minutes` that never reached a platform (e.g. the number was
+    /// still unknown), oldest first.
+    pub async fn find_recent_unuploaded(sim_id: &str, minutes: i64) -> Result<Vec<ModemSMS>> {
+        let rows: Vec<(String, NaiveDateTime, String)> = sqlx::query_as(
+            "SELECT contact_id, timestamp, message FROM sms
+             WHERE sim_id = ? AND send = 0 AND uploaded_to_platform = 0 AND platform_response IS NULL
+               AND timestamp >= datetime('now', 'localtime', ?)
+             ORDER BY timestamp, id",
+        )
+        .bind(sim_id)
+        .bind(format!("-{} minutes", minutes))
+        .fetch_all(get_pool()?)
+        .await?;
+        Ok(rows.into_iter().map(|(contact, timestamp, message)| ModemSMS {
+            contact, timestamp, message, send: false, sim_id: sim_id.to_string(),
+        }).collect())
+    }
+
     /// Stored welcome SMS for a SIM, newest first, so a missed number sync can be retried.
     pub async fn find_welcome_sms(sim_id: &str) -> Result<Vec<ModemSMS>> {
         let pool = get_pool()?;
@@ -1374,13 +1395,16 @@ impl Sms {
         response: Option<&str>,
     ) -> Result<()> {
         let pool = get_pool()?;
+        // A failure on one platform must not hide that another platform accepted the SMS.
         sqlx::query(
-            "UPDATE sms SET uploaded_to_platform = ?, platform_item_id = ?, platform_uploaded_at = datetime('now'), platform_response = ? WHERE id = ?",
+            "UPDATE sms SET uploaded_to_platform = ?, platform_item_id = ?, platform_uploaded_at = datetime('now'), platform_response = ? \
+             WHERE id = ? AND NOT (uploaded_to_platform = 1 AND NOT ?)",
         )
         .bind(uploaded_to_platform)
         .bind(item_id)
         .bind(response)
         .bind(id)
+        .bind(uploaded_to_platform)
         .execute(pool)
         .await?;
         Ok(())
@@ -1643,10 +1667,60 @@ pub async fn pick_upload_item_for_message(item_ids: &[String], message: &str) ->
     Ok(item_ids.first().cloned())
 }
 
+/// Whether the SMS names one of these items, e.g. "Telegram code: 72850" for 1000.
+pub async fn message_names_any_item(item_ids: &[String], message: &str) -> Result<bool> {
+    for item_id in item_ids {
+        let item_name: Option<String> =
+            sqlx::query_scalar("SELECT item_name FROM firefox_item_names WHERE item_id = ?")
+                .bind(item_id)
+                .fetch_optional(get_pool()?)
+                .await?;
+        if item_name.is_some_and(|name| message_names_item(message, &name)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the SMS clearly belongs to another service than these items, e.g. a Ticketmaster
+/// code while the number waits for Instagram. Such an SMS must not get an item prefix.
+pub async fn message_names_other_item(item_ids: &[String], message: &str) -> Result<bool> {
+    if message_names_any_item(item_ids, message).await? {
+        return Ok(false);
+    }
+    let names: Vec<(String, String)> = sqlx::query_as("SELECT item_id, item_name FROM firefox_item_names")
+        .fetch_all(get_pool()?)
+        .await?;
+    Ok(names.iter()
+        .filter(|(item_id, _)| !item_ids.contains(item_id))
+        .any(|(_, name)| message_names_service(message, name)))
+}
+
+/// Stricter than `message_names_item`: only distinctive words, so "Any other" or "code" never count.
+fn message_names_service(message: &str, item_name: &str) -> bool {
+    const GENERIC: &[&str] = &["other", "code", "your", "voice", "live", "mail", "messenger", "verification", "account"];
+    let words: Vec<String> = message
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    item_name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .filter(|keyword| keyword.len() >= 4 && !keyword.chars().all(|c| c.is_ascii_digit()) && !GENERIC.contains(&keyword.as_str()))
+        .any(|keyword| words.contains(&keyword))
+}
+
+/// Viber flash-call codes go up in the exact form RedLine parses.
+pub const FLASH_CALL_SMS_PREFIX: &str = "来电号码转短信";
+
 /// Build the SMS content to upload to the platform.
 /// If the raw message does not already contain the item name keyword,
 /// prefix it with `[Item_Name] ` so the platform accepts it.
 pub async fn build_upload_sms_content(item_id: &str, raw_content: &str) -> Result<String> {
+    if raw_content.starts_with(FLASH_CALL_SMS_PREFIX) {
+        return Ok(raw_content.to_string());
+    }
     let pool = get_pool()?;
     let item_name: Option<String> =
         sqlx::query_scalar("SELECT item_name FROM firefox_item_names WHERE item_id = ?")
@@ -3254,6 +3328,16 @@ mod hardware_type_tests {
         assert!(message_names_item("<#> 08360 is your Facebook code\nLaz+nxCarLW", "Facebook（脸书）"));
         assert!(!message_names_item("Your code is 12345", "Viber"));
         assert!(message_names_item("Your WhatsApp Voice otp code: 734606", "whatsapp（WS/WA）"));
+        assert!(message_names_item("WhatsApp voice code 734606", "WhatsApp / WS"));
+    }
+
+    #[test]
+    fn only_distinctive_words_name_another_service() {
+        assert!(message_names_service("434846 is your Ticketmaster code.", "Ticketmaster"));
+        assert!(message_names_service("Telegram code: 39237", "Telegram (TG) / (飞机)"));
+        assert!(!message_names_service("Your code is 12345", "Any other"));
+        assert!(!message_names_service("Your verification code is 12345", "GoogleVoice"));
+        assert!(!message_names_service("来电号码转短信[+447700900123]:447700900123", "Viber"));
     }
 
     #[tokio::test]

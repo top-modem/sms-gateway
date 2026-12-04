@@ -561,7 +561,10 @@ pub(super) async fn maybe_start(
 }
 
 fn voice_otp_message(app: Option<&str>, otp: &str) -> String {
-    format!("Your {} Voice otp code: {}", app.unwrap_or("verification"), otp)
+    match app {
+        Some(app) if app.eq_ignore_ascii_case("whatsapp") => format!("WhatsApp voice code {}", otp),
+        _ => format!("Your {} Voice otp code: {}", app.unwrap_or("verification"), otp),
+    }
 }
 
 async fn deliver_as_sms(modem: Arc<Modem>, sim_id: String, call_id: String, app: Option<String>, otp: String, sse: Arc<SseManager>) {
@@ -602,7 +605,7 @@ mod tests {
 
     #[test]
     fn voice_otp_is_uploaded_as_an_sms_naming_the_app() {
-        assert_eq!(voice_otp_message(Some("WhatsApp"), "734606"), "Your WhatsApp Voice otp code: 734606");
+        assert_eq!(voice_otp_message(Some("WhatsApp"), "734606"), "WhatsApp voice code 734606");
         assert_eq!(voice_otp_message(None, "844889"), "Your verification Voice otp code: 844889");
     }
     use std::collections::VecDeque;

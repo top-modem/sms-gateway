@@ -648,8 +648,9 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                             let sim_id = match sim_id {
                                 Some(id) => id,
                                 None => {
-                                    log::warn!("[火狐狸轮询] 未找到号码 {} 对应的 SIM 卡", phone_num);
-                                    processed_tasks.insert(task_key.clone());
+                                    // Right after start or before USSD found the number: look again later.
+                                    log::warn!("[火狐狸轮询] 未找到号码 {} 对应的 SIM 卡，30 秒后重试", phone_num);
+                                    no_sms_backoff_until.insert(task_key.clone(), now + tokio::time::Duration::from_secs(30));
                                     continue;
                                 }
                             };
@@ -669,6 +670,12 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                             // Read SMS from modem, sync to DB, and get the latest incoming message
                             let mut mark_task_processed = true;
                             match modem_manager.read_sms_and_get_latest(&sim_id).await {
+                                Ok(Some(sms)) if db::message_names_other_item(std::slice::from_ref(&item_id), &sms.message).await.unwrap_or(false) => {
+                                    // The latest SMS is for another service (e.g. an earlier Telegram order);
+                                    // uploading it under this item would hand the code to the wrong order.
+                                    mark_task_processed = false;
+                                    log::info!("[火狐狸轮询 {}] 最新短信属于其他项目，不按 Item_ID {} 上传 - 号码: {}, 短信: {}", tag, item_id, phone_num, sms.message);
+                                }
                                 Ok(Some(sms)) => {
                                     let upload_content = db::build_upload_sms_content(&item_id, &sms.message)
                                         .await

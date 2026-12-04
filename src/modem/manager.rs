@@ -3689,6 +3689,7 @@ impl ModemManager {
             card.update_phone_number_locked(Some(phone_number.to_string()), &phone_guard).await?;
             self.update_sim_cache(card).await;
             log::info!("[SIM:{}] phone number saved to local database", sim_id);
+            Self::upload_sms_received_before_number(modem, sim_id);
             return Ok(());
         }
 
@@ -3717,7 +3718,25 @@ impl ModemManager {
             }
         }
 
+        Self::upload_sms_received_before_number(modem, sim_id);
         Ok(())
+    }
+
+    /// SMS that arrived while the number was unknown were skipped; upload them once the
+    /// number is known (after the auto upload had a moment to put the number on the platforms).
+    fn upload_sms_received_before_number(modem: Arc<Modem>, sim_id: &str) {
+        let sim_id = sim_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            match crate::db::Sms::find_recent_unuploaded(&sim_id, 30).await {
+                Ok(sms_list) if !sms_list.is_empty() => {
+                    log::info!("[SIM:{}] number now known: uploading {} SMS received before", sim_id, sms_list.len());
+                    modem.upload_incoming_sms(&sms_list).await;
+                }
+                Ok(_) => {}
+                Err(error) => log::warn!("[SIM:{}] cannot read SMS received before the number was known: {}", sim_id, error),
+            }
+        });
     }
 
     pub async fn send_ussd(&self, sim_id: &str, code: &str) -> anyhow::Result<String> {

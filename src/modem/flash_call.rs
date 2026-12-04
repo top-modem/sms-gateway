@@ -59,8 +59,12 @@ pub(super) fn viber_code(caller: &str) -> Option<String> {
     (digits.len() >= 4).then(|| digits[digits.len() - 4..].iter().collect())
 }
 
-pub(super) fn viber_message(code: &str) -> String {
-    format!("Viber flash call code:{}", code)
+/// RedLine's format for a flash call: the whole caller number, e.g.
+/// `来电号码转短信[+447700900123]:447700900123`.
+pub(super) fn viber_message(caller: &str) -> String {
+    let digits: String = caller.chars().filter(char::is_ascii_digit).collect();
+    let shown = if digits.starts_with('0') { digits.clone() } else { format!("+{}", digits) };
+    format!("{}[{}]:{}", crate::db::FLASH_CALL_SMS_PREFIX, shown, digits)
 }
 
 /// Records the code on the call and stores and uploads it as a received SMS.
@@ -77,7 +81,7 @@ pub(super) async fn deliver_viber_code(
     if let Err(error) = Call::save_voice_otp(&call_id, &progress).await {
         log::warn!("[{}] call={} cannot save the Viber flash-call code on the call: {}", modem.com_port, call_id, error);
     }
-    super::voice_otp::deliver_code_sms(modem, sim_id, call_id, caller, viber_message(&code), sse).await;
+    super::voice_otp::deliver_code_sms(modem, sim_id, call_id, caller.clone(), viber_message(&caller), sse).await;
 }
 
 #[cfg(test)]
@@ -93,7 +97,8 @@ mod tests {
         assert_eq!(viber_code("+18165537405").as_deref(), Some("7405"));
         assert_eq!(viber_code("+1 816-553-7405").as_deref(), Some("7405"));
         assert_eq!(viber_code("123"), None);
-        assert_eq!(viber_message("7405"), "Viber flash call code:7405");
+        assert_eq!(viber_message("+447700900123"), "来电号码转短信[+447700900123]:447700900123");
+        assert_eq!(viber_message("447700900123"), "来电号码转短信[+447700900123]:447700900123");
     }
 
     #[test]

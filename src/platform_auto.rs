@@ -248,7 +248,12 @@ async fn remove_missing_numbers(
     state.missing_since.retain(|key, _| still_missing(key));
     state.no_sim_since.retain(|key, _| still_missing(key));
     let cards = SimCard::query_all().await?;
+    // RedLine replaces the number on a Phone_ComName when another number is uploaded with it.
+    let uploaded_ports: HashMap<String, String> = uploads.iter()
+        .filter_map(|(sim_id, _, port)| port.clone().map(|port| (sim_id.clone(), port)))
+        .collect();
     let mut gone: Vec<(String, String, String)> = Vec::new();
+    let mut replaced: HashSet<String> = HashSet::new();
     let mut reasons: Vec<String> = Vec::new();
     for (sim_id, country_id, uploaded_port) in uploads {
         let key = (platform, sim_id.clone());
@@ -274,7 +279,12 @@ async fn remove_missing_numbers(
             };
             let port = uploaded_port.as_deref().unwrap_or("?");
             if let Some(new_sim) = port_sim.filter(|new_sim| *new_sim != sim_id) {
-                reasons.push(format!("{} swapped for {} on {}", sim_id, new_sim, port));
+                if platform == Platform::RedLine && uploaded_ports.get(&new_sim).map(String::as_str) == Some(port) {
+                    replaced.insert(sim_id.clone());
+                    reasons.push(format!("{} replaced by {} on {}", sim_id, new_sim, port));
+                } else {
+                    reasons.push(format!("{} swapped for {} on {}", sim_id, new_sim, port));
+                }
             } else if uploaded_port.is_some() && mm.port_has_no_sim(port).await {
                 let since = *state.no_sim_since.entry(key.clone()).or_insert(now);
                 if now.duration_since(since) < NO_SIM_CONFIRM {
@@ -298,7 +308,7 @@ async fn remove_missing_numbers(
         return Ok(());
     }
     let entries: Vec<(&str, &str)> = gone.iter()
-        .filter(|(_, _, phone)| !phone.is_empty())
+        .filter(|(sim_id, _, phone)| !phone.is_empty() && !replaced.contains(sim_id))
         .map(|(_, country_id, phone)| (country_id.as_str(), phone.as_str()))
         .collect();
     if !entries.is_empty() {

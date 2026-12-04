@@ -1693,12 +1693,32 @@ impl Modem {
                 if mark.is_none() {
                     log::info!("[{}] {} waits for {} although it is not marked as uploaded there", sim_id, account.platform.name(), phone_num);
                 }
-                waiting.push((account.clone(), country_id));
+                waiting.push((account.clone(), country_id, rows.iter().map(|(item, _)| item.clone()).collect::<Vec<_>>()));
             }
             if let Some(country_id) = mark {
                 marked.push((account, country_id));
             }
         }
+        // Several platforms wait on the number: an SMS naming one platform's item (e.g. a
+        // Ticketmaster code while the other waits for Instagram) goes only there.
+        if waiting.len() > 1 {
+            let mut named = Vec::new();
+            for (account, country_id, items) in &waiting {
+                let mut names = false;
+                for sms in sms_list.iter().filter(|sms| !sms.send) {
+                    names |= crate::db::message_names_any_item(items, &sms.message).await.unwrap_or(false);
+                }
+                if names {
+                    named.push((account.clone(), country_id.clone(), items.clone()));
+                }
+            }
+            if !named.is_empty() && named.len() < waiting.len() {
+                log::info!("[{}] SMS names the item of {:?} only; not uploading to the other platforms",
+                    sim_id, named.iter().map(|(account, _, _)| account.platform.id()).collect::<Vec<_>>());
+                waiting = named;
+            }
+        }
+        let waiting: Vec<_> = waiting.into_iter().map(|(account, country_id, _)| (account, country_id)).collect();
         let from_wait_list = !waiting.is_empty();
         let mut targets = if from_wait_list { waiting } else { marked };
         if targets.is_empty() {
@@ -1784,8 +1804,13 @@ impl Modem {
                                                         sim_id, phone_num, candidates, preferred_item_id);
                                                 }
 
-                                                let upload_content = if let Some(item_id) = preferred_item_id.as_deref() {
-                                                    crate::db::build_upload_sms_content(item_id, &sms.message)
+                                                let upload_content = match preferred_item_id.as_deref() {
+                                                    // A prefix would make the platform book e.g. a Ticketmaster code as Instagram.
+                                                    Some(_) if crate::db::message_names_other_item(candidates, &sms.message).await.unwrap_or(false) => {
+                                                        log::info!("[{}] SMS names another service than items {:?}; uploading it unchanged", sim_id, candidates);
+                                                        sms.message.clone()
+                                                    }
+                                                    Some(item_id) => crate::db::build_upload_sms_content(item_id, &sms.message)
                                                         .await
                                                         .unwrap_or_else(|e| {
                                                             log::warn!(
@@ -1795,9 +1820,8 @@ impl Modem {
                                                                 e
                                                             );
                                                             sms.message.clone()
-                                                        })
-                                                } else {
-                                                    sms.message.clone()
+                                                        }),
+                                                    None => sms.message.clone(),
                                                 };
 
                                                 match crate::firefox_api::upload_sms(

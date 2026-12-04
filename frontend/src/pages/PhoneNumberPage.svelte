@@ -7,7 +7,7 @@
   let { onBack = () => {}, onNavigateEsim = () => {}, onNavigateMsim = () => {} } = $props();
 
   // ── State ──────────────────────────────────────────────────────────────────
-  let activeTab = $state('barcode'); // 'barcode' | 'import' | 'call' | 'sms' | 'ussd'
+  let activeTab = $state('ussd'); // 'barcode' | 'import' | 'call' | 'sms' | 'ussd'
   let sims = $state([]);
   let simCards = $state([]);
   let loading = $state(true);

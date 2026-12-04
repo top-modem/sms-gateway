@@ -102,6 +102,8 @@ pub struct ModemManager {
     /// IMSI), i.e. the SIM was most likely pulled. The dashboard must not keep
     /// showing the previous card's cached row for these ports.
     sim_unreadable_ports: RwLock<HashSet<String>>,
+    /// Ports whose modem answers but `AT+CPIN?` is not READY: no usable SIM in them.
+    no_sim_ports: RwLock<HashSet<String>>,
     transcribe_config: RwLock<Option<Arc<TranscribeConfig>>>,
     restart_statuses: RwLock<HashMap<String, RestartStatus>>,
 }
@@ -561,6 +563,25 @@ impl ModemManager {
         self.sim_unreadable_ports.read().await.clone()
     }
 
+    /// True when the port's modem answered and `AT+CPIN?` was not READY on its last check.
+    pub async fn port_has_no_sim(&self, com_port: &str) -> bool {
+        self.no_sim_ports.read().await.contains(com_port)
+    }
+
+    async fn set_port_has_sim(&self, com_port: &str, has_sim: bool) {
+        if has_sim {
+            self.no_sim_ports.write().await.remove(com_port);
+        } else {
+            self.no_sim_ports.write().await.insert(com_port.to_string());
+        }
+    }
+
+    /// An init `SIM_REMOVED` error proves the SIM is gone only when `AT+CPIN?` answered.
+    fn init_error_shows_no_sim(error: &str) -> bool {
+        let lower = error.to_ascii_lowercase();
+        error.contains("SIM_REMOVED") && !lower.contains("timed out") && !lower.contains("timeout")
+    }
+
     /// `AT+CPIN?` errors that mean the card itself is gone: +CME ERROR 10
     /// (SIM not inserted) or 13 (SIM failure, reported by many modules right
     /// after a hot pull). Demotion still needs `SIM_PROBE_FAILURE_THRESHOLD`
@@ -979,6 +1000,7 @@ impl ModemManager {
                     self.manual_restarting_ports.write().await.remove(&com_port);
                     self.identity_revalidating_ports.write().await.remove(&com_port);
                     self.sim_unreadable_ports.write().await.remove(&com_port);
+                    self.set_port_has_sim(&com_port, true).await;
 
                     if !self.mark_port_active(&com_port, &sim_id, generation).await {
                         log::debug!(
@@ -1064,6 +1086,9 @@ impl ModemManager {
                             .unwrap_or(false)
                     });
                     let e_raw = e.to_string();
+                    if Self::init_error_shows_no_sim(&e_raw) {
+                        self.set_port_has_sim(&com_port, false).await;
+                    }
                     let repeated = e_raw == last_init_error;
                     if repeated {
                         log::debug!("Port {} quick probe passed but full init failed again: {}", com_port, e_raw);
@@ -1284,6 +1309,7 @@ impl ModemManager {
             msim_managed_ports: RwLock::new(HashSet::new()),
             identity_revalidating_ports: RwLock::new(HashSet::new()),
             sim_unreadable_ports: RwLock::new(HashSet::new()),
+            no_sim_ports: RwLock::new(HashSet::new()),
             restart_statuses: RwLock::new(HashMap::new()),
             transcribe_config: RwLock::new(TranscribeConfig::from_settings(&config.settings)),
         }
@@ -1563,6 +1589,7 @@ impl ModemManager {
                     // post-init READY/ICCID samples. Publish this port now so the
                     // dashboard does not wait for the fleet-wide reconciliation.
                     self.reaffirm_port_active(&port, &sim_id).await;
+                    self.set_port_has_sim(&port, true).await;
                     self.set_last_known_sim_port(&port, &sim_id).await;
                     self.note_port_sim(&port, &sim_id, &modem_arc).await;
                     // Key the modem by its physical COM port, not by SIM id.
@@ -1570,6 +1597,9 @@ impl ModemManager {
                 }
                 Err(e) => {
                     error!("Failed to initialize modem on {}: {}", port, e);
+                    if Self::init_error_shows_no_sim(&e.to_string()) {
+                        self.set_port_has_sim(&port, false).await;
+                    }
                     self.mark_port_unavailable(&port, None).await;
                     unavailable_after_init.push((port, self.devices[index].baud_rate, index));
                 }
@@ -2607,6 +2637,7 @@ impl ModemManager {
                     .await
                     .insert(modem.com_port.clone(), Instant::now());
                 mgr.sim_unreadable_ports.write().await.remove(&modem.com_port);
+                mgr.set_port_has_sim(&modem.com_port, true).await;
 
                 match tokio::time::timeout(Duration::from_secs(5), modem.get_sim_iccid()).await {
                     Ok(Ok(Some(current_iccid))) if current_iccid == iccid => {
@@ -2878,6 +2909,7 @@ impl ModemManager {
                             failures, com_port, iccid
                         );
                         self.sim_probe_fail_counts.write().await.remove(&com_port);
+                        self.set_port_has_sim(&com_port, false).await;
                         self
                             .sim_probe_cooldown_until
                             .write()

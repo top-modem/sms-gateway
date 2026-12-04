@@ -453,7 +453,7 @@ const translations = {
 
     platform_sim_hint:        'Only SIM cards with a phone number and a home or roaming network status can be uploaded.',
     platform_auto:            'Auto',
-    platform_auto_hint:       'Auto: numbers are uploaded with the selected country to every platform in use as soon as they are known and the network is registered; a number whose SIM is pulled out is deleted from the platforms after 1 minute; when the software exits, all numbers are deleted from those platforms.',
+    platform_auto_hint:       'Auto: numbers are uploaded with the selected country to every platform in use as soon as they are known and the network is registered; a number is deleted from the platforms about 1 minute after its port reports no SIM (AT+CPIN? not READY) or right after a different SIM is detected in its port, and the number of the new SIM is uploaded; when the software exits, all numbers are deleted from those platforms.',
     net_not_registered:       'Not Registered',
     net_home:                 'Home',
     net_searching:            'Searching',
@@ -1226,7 +1226,7 @@ const translations = {
 
     platform_sim_hint:        '只有已设置电话号码且网络状态为本地或漫游的SIM卡才能上传。',
     platform_auto:            '自动',
-    platform_auto_hint:       '自动：号码就绪且网络已注册时，按所选国家自动上传到所有使用中的平台；SIM 卡拔出 1 分钟后从平台删除该号码；软件退出时从这些平台删除所有号码。',
+    platform_auto_hint:       '自动：号码就绪且网络已注册时，按所选国家自动上传到所有使用中的平台；端口报告无 SIM 卡（AT+CPIN? 不是 READY）约 1 分钟后，或检测到端口换了另一张 SIM 卡时，从平台删除旧号码并上传新卡号码；软件退出时从这些平台删除所有号码。',
     net_not_registered:       '未注册',
     net_home:                 '本地',
     net_searching:            '搜索中',

@@ -185,7 +185,7 @@ pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
     };
     let started = std::time::Instant::now();
     let mut skip_checks: HashMap<Platform, u32> = HashMap::new();
-    let mut missing_since: HashMap<(Platform, String), std::time::Instant> = HashMap::new();
+    let mut removal = RemovalState::default();
     loop {
         tokio::time::sleep(CHECK_INTERVAL).await;
         if !crate::service_control::is_running() {
@@ -193,7 +193,7 @@ pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
         }
         let settings = AutoUploadSettings::load().await;
         if !settings.enabled {
-            missing_since.clear();
+            removal = RemovalState::default();
             continue;
         }
         for account in crate::platform::enabled_accounts().await {
@@ -206,12 +206,9 @@ pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
                     *skip = BACKOFF_CHECKS;
                 }
             }
-            // Right after start most ports are still initialising; their SIMs only look missing.
             // Runs after the upload so a moved SIM is uploaded again only after its delete went out.
-            if started.elapsed() >= REMOVAL_STARTUP_DELAY {
-                if let Err(error) = remove_missing_numbers(&mm, &client, &account, &mut missing_since).await {
-                    log::warn!("[auto upload {}] removing numbers of pulled SIMs failed: {:#}", account.platform.id(), error);
-                }
+            if let Err(error) = remove_missing_numbers(&mm, &client, &account, &mut removal).await {
+                log::warn!("[auto upload {}] removing numbers of pulled SIMs failed: {:#}", account.platform.id(), error);
             }
         }
     }
@@ -220,29 +217,41 @@ pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
 /// The first upload waits for the ports to come up, so one batch holds them in COM order.
 const UPLOAD_STARTUP_DELAY: Duration = Duration::from_secs(90);
 
-/// A SIM must be gone this long before its number is removed. A SIM only leaves the active list
-/// after the port reports it missing three times, so this only bridges short port restarts.
-const REMOVAL_GRACE: Duration = Duration::from_secs(60);
-const REMOVAL_STARTUP_DELAY: Duration = Duration::from_secs(600);
+/// How long a port must keep answering `AT+CPIN?` without READY before its number is removed.
+const NO_SIM_CONFIRM: Duration = Duration::from_secs(30);
+/// Without any word from the port (modem unplugged, still starting), wait this long.
+const NO_EVIDENCE_REMOVAL: Duration = Duration::from_secs(600);
 
-/// Deletes from the platform the numbers of uploaded SIMs that are no longer active in any port,
-/// and of SIMs moved to another port (the next check uploads those again with the new port).
+#[derive(Default)]
+struct RemovalState {
+    /// When the uploaded SIM was first seen not active in any port.
+    missing_since: HashMap<(Platform, String), std::time::Instant>,
+    /// When its upload port was first seen answering without a READY SIM.
+    no_sim_since: HashMap<(Platform, String), std::time::Instant>,
+}
+
+/// Deletes from the platform the numbers of uploaded SIMs that left their port: the port answers
+/// `AT+CPIN?` without READY, holds another SIM (ICCID), or never comes back. SIMs moved to
+/// another port are deleted too; the next check uploads them again with the new port.
 async fn remove_missing_numbers(
     mm: &ModemManager,
     client: &reqwest::Client,
     account: &Account,
-    missing_since: &mut HashMap<(Platform, String), std::time::Instant>,
+    state: &mut RemovalState,
 ) -> anyhow::Result<()> {
     let platform = account.platform;
     let active: HashSet<String> = mm.get_sim_ids().await.into_iter().collect();
     let uploads = crate::db::platform_uploads(platform.id()).await?;
     let now = std::time::Instant::now();
-    missing_since.retain(|(p, sim_id), _| *p != platform
-        || (!active.contains(sim_id) && uploads.iter().any(|(uploaded, _, _)| uploaded == sim_id)));
+    let still_missing = |(p, sim_id): &(Platform, String)| *p != platform
+        || (!active.contains(sim_id) && uploads.iter().any(|(uploaded, _, _)| uploaded == sim_id));
+    state.missing_since.retain(|key, _| still_missing(key));
+    state.no_sim_since.retain(|key, _| still_missing(key));
     let cards = SimCard::query_all().await?;
     let mut gone: Vec<(String, String, String)> = Vec::new();
-    let mut moved: Vec<String> = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
     for (sim_id, country_id, uploaded_port) in uploads {
+        let key = (platform, sim_id.clone());
         if active.contains(&sim_id) {
             let port = mm.get_modem(&sim_id).await.map(|modem| modem.com_port.clone()).unwrap_or_default();
             match uploaded_port {
@@ -252,12 +261,32 @@ async fn remove_missing_numbers(
                     continue;
                 }
                 Some(uploaded_port) if uploaded_port == port => continue,
-                Some(uploaded_port) => moved.push(format!("{} {}->{}", sim_id, uploaded_port, port)),
+                Some(uploaded_port) => reasons.push(format!("{} moved {}->{}", sim_id, uploaded_port, port)),
             }
         } else {
-            let since = *missing_since.entry((platform, sim_id.clone())).or_insert(now);
-            if now.duration_since(since) < REMOVAL_GRACE {
-                continue;
+            let missing_for = now.duration_since(*state.missing_since.entry(key.clone()).or_insert(now));
+            let port_sim = match uploaded_port.as_deref() {
+                Some(port) => match mm.get_modem_by_com_port(port).await {
+                    Some(modem) => modem.sim_id.read().await.clone(),
+                    None => None,
+                },
+                None => None,
+            };
+            let port = uploaded_port.as_deref().unwrap_or("?");
+            if let Some(new_sim) = port_sim.filter(|new_sim| *new_sim != sim_id) {
+                reasons.push(format!("{} swapped for {} on {}", sim_id, new_sim, port));
+            } else if uploaded_port.is_some() && mm.port_has_no_sim(port).await {
+                let since = *state.no_sim_since.entry(key.clone()).or_insert(now);
+                if now.duration_since(since) < NO_SIM_CONFIRM {
+                    continue;
+                }
+                reasons.push(format!("{} pulled from {} (CPIN not READY)", sim_id, port));
+            } else {
+                state.no_sim_since.remove(&key);
+                if missing_for < NO_EVIDENCE_REMOVAL {
+                    continue;
+                }
+                reasons.push(format!("{} gone from {} for {} s", sim_id, port, missing_for.as_secs()));
             }
         }
         let phone: String = cards.iter().find(|card| card.id == sim_id)
@@ -285,10 +314,11 @@ async fn remove_missing_numbers(
     let sim_ids: Vec<String> = gone.iter().map(|(sim_id, _, _)| sim_id.clone()).collect();
     crate::db::clear_sim_platform(platform.id(), Some(&sim_ids), None).await?;
     for sim_id in &sim_ids {
-        missing_since.remove(&(platform, sim_id.clone()));
+        state.missing_since.remove(&(platform, sim_id.clone()));
+        state.no_sim_since.remove(&(platform, sim_id.clone()));
     }
-    log::info!("[auto upload {}] removed {} number(s) whose SIM left or changed its port: {:?}; moved: {:?}", platform.id(), entries.len(),
-        entries.iter().map(|(_, phone)| *phone).collect::<Vec<_>>(), moved);
+    log::info!("[auto upload {}] removed {} number(s) {:?}: {:?}", platform.id(), entries.len(),
+        entries.iter().map(|(_, phone)| *phone).collect::<Vec<_>>(), reasons);
     Ok(())
 }
 

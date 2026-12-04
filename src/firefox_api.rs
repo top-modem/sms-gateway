@@ -467,6 +467,9 @@ pub async fn delete_phone_batch(
             act: "PhoneDeleteBatch",
             PhoneList: phone_list,
         };
+        log::info!("[{}] PhoneDeleteBatch URL={}?key=***&DeviceID={} body={}", account.platform.id(), account.platform.api_base(),
+            account.device_id.as_deref().unwrap_or("(none)"),
+            serde_json::to_string(&with_device_id(&payload, account)?).unwrap_or_default());
         let resp: ApiResponse = do_post(client, account, &payload).await?;
         log::info!("[{}] PhoneDeleteBatch {:?} response: code={}, data={:?}", account.platform.id(),
             chunk.iter().map(|(_, phone)| *phone).collect::<Vec<_>>(), resp.code, resp.data);

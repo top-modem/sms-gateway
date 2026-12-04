@@ -132,6 +132,8 @@ async fn log_batch_result(client: reqwest::Client, account: Account, batch_id: S
         tokio::time::sleep(Duration::from_secs(5)).await;
         match firefox_api::query_batch_status(&client, &account, &batch_id).await {
             Ok(status) if status.code == "1" => {
+                log::info!("[{}] PhoneBatchResult BatchID={} response: {}", tag, batch_id,
+                    serde_json::to_string(&status).unwrap_or_default());
                 for row in status.data.and_then(|d| d.as_array().cloned()).unwrap_or_default() {
                     log::info!("[{}] batch {} number {}: status={} {}", tag, batch_id,
                         row.get("Phone_Num").and_then(|v| v.as_str()).unwrap_or("?"),

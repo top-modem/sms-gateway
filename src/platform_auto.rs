@@ -10,9 +10,9 @@ use crate::modem::manager::ModemManager;
 use crate::platform::{Account, Platform};
 
 const SETTING: &str = "worldcode_auto_upload";
-const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// After a failed or rejected upload, wait this many checks (5 min) before trying again.
-const BACKOFF_CHECKS: u32 = 10;
+const BACKOFF_CHECKS: u32 = 30;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -173,7 +173,7 @@ pub async fn heartbeat_worker() {
     }
 }
 
-/// Every 30 s uploads numbers that are known, on a registered network and not yet on an enabled
+/// Every 10 s uploads numbers that are known, on a registered network and not yet on an enabled
 /// platform, and removes numbers whose SIM is no longer in any port.
 pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
     let client = match reqwest::Client::builder().timeout(Duration::from_secs(30)).build() {

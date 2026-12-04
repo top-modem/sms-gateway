@@ -728,7 +728,7 @@
                   {#if info.available === false}
                     <span class="text-gray-400">—</span>
                   {:else if (simPlatforms[info.sim_id] ?? []).length && ['1', '5'].includes(String(info.network_registration?.status ?? '').trim())}
-                    <span class="inline-flex flex-wrap gap-1">
+                    <span class="inline-flex flex-nowrap gap-1">
                       {#each simPlatforms[info.sim_id] as platformId}
                         <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400">
                           <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>

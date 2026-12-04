@@ -919,8 +919,10 @@ impl ModemManager {
             // (each doing several AT round-trips) saturate a shared serial/USB
             // bus on large fleets, so every one of them times out and retries
             // forever, leaving freshly-inserted SIMs stuck as "SIM REMOVED".
+            // A long wait keeps this port's place in the semaphore's FIFO queue; timing out
+            // after a few seconds sent it to the back and starved ports behind busy ones.
             let (init_permit, fallback_permit) = match tokio::time::timeout(
-                probe_interval,
+                Duration::from_secs(120),
                 Self::acquire_recovery_capacity(
                     &self.init_semaphore,
                     &self.fallback_init_semaphore,
@@ -931,6 +933,10 @@ impl ModemManager {
                 Ok(Err(_)) => break,
                 Err(_) => continue,
             };
+            if self.has_active_modem_on_port(&com_port).await {
+                self.remove_unavailable_port(&com_port).await;
+                break;
+            }
             let port_lock = self.port_open_lock(&com_port).await;
             let _port_open_guard = port_lock.lock().await;
             let result = Self::initialize_single_modem_safe(
@@ -1778,6 +1784,7 @@ impl ModemManager {
         const CPIN_RETRY_DELAY_MS: u64 = 400;
         let mut sim_ready = false;
         let mut last_cpin: Option<String> = None;
+        let mut not_inserted = 0u8;
         for attempt in 1..=CPIN_READ_ATTEMPTS {
             match modem.get_sim_status().await {
                 Ok(Some(status)) => {
@@ -1795,6 +1802,14 @@ impl ModemManager {
                         return Err(anyhow::anyhow!("{} imei={:?}", e, last_imei));
                     }
                     last_cpin = Some(format!("error: {}", e));
+                    // An empty slot answers CME ERROR 10 at once: stop early so it frees the
+                    // shared init slot for ports that have a SIM.
+                    if Self::is_sim_absent_error(&e.to_string()) {
+                        not_inserted += 1;
+                        if not_inserted >= 2 {
+                            break;
+                        }
+                    }
                 }
             }
             if attempt < CPIN_READ_ATTEMPTS {

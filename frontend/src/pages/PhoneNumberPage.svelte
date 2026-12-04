@@ -519,7 +519,7 @@
         {$t('phone_welcome_sms_sync')}
       </label>
       {#each [
-        { id: 'barcode', label: $t('phone_tab_barcode'), icon: 'carbon:scan' },
+        { id: 'ussd', label: $t('phone_tab_ussd'), icon: 'carbon:keyboard' },
         { id: 'import', label: $t('phone_tab_import'), icon: 'carbon:document-import' },
         { id: 'call', label: $t('phone_tab_call'), icon: 'carbon:phone-outgoing' },
         { id: 'sms', label: $t('phone_tab_sms'), icon: 'carbon:send-alt' },
@@ -549,7 +549,7 @@
         {$t('msim_title')}
       </button>
       {#each [
-        { id: 'ussd', label: $t('phone_tab_ussd'), icon: 'carbon:keyboard' },
+        { id: 'barcode', label: $t('phone_tab_barcode'), icon: 'carbon:scan' },
         { id: 'free_sms', label: $t('btn_free_sms_number'), icon: 'carbon:chat' },
         { id: 'export', label: $t('btn_export_numbers'), icon: 'carbon:document-export' },
       ] as tab}

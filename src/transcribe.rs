@@ -273,6 +273,26 @@ pub(crate) fn code_for_lengths(text: &str, lengths: &[usize]) -> Option<String> 
     (candidates.len() == 1).then(|| candidates.into_iter().next().unwrap())
 }
 
+/// Without a known code length: the reading the other reading contains, as recognition tends to
+/// add digits to one of them ("three, one, eight, five, I repeat, three, one, eight, five, seven"
+/// → 3185), or the only 4–8 digit number when the IVR read it once.
+pub(crate) fn agreed_reading(text: &str) -> Option<String> {
+    let runs: Vec<String> = spoken_digit_runs(text).ok()?.into_iter().filter(|digits| (4..=8).contains(&digits.len())).collect();
+    fn contains_in_order(longer: &str, shorter: &str) -> bool {
+        let mut rest = longer.chars();
+        shorter.chars().all(|digit| rest.any(|other| other == digit))
+    }
+    let agreed: std::collections::BTreeSet<_> = runs.iter()
+        .filter(|digits| runs.iter().any(|other| other.len() > digits.len() && contains_in_order(other, digits)))
+        .cloned()
+        .collect();
+    match (agreed.len(), runs.len()) {
+        (1, _) => agreed.into_iter().next(),
+        (0, 1) => runs.into_iter().next(),
+        _ => None,
+    }
+}
+
 /// A code the IVR reads twice the same way ("five, eight, two, one, I repeat, five, eight, two,
 /// one"), whatever its length: two matching readings beat a length guess.
 pub(crate) fn repeated_voice_otp(text: &str) -> Option<String> {
@@ -469,6 +489,13 @@ mod voice_otp_tests {
             assert_eq!(code_for_lengths(text, &lengths).as_deref(), Some(code), "{}", text);
         }
         assert_eq!(code_for_lengths("code one two three four, I repeat one two three four five", &[4, 5]), None);
+        for (text, code) in [
+            ("Please send to your interactivity code, one, two, nine, nine. I repeat, one, two, three, nine, nine, valid the next two minute.", "1299"),
+            ("Please enter your inactivation code, three, one, eight, five, I repeat, three, one, eight, five, seven, the next two minutes.", "3185"),
+            ("Please send me your interactivity code five, four, nine, four are pet.", "5494"),
+        ] {
+            assert_eq!(agreed_reading(text).as_deref(), Some(code), "{}", text);
+        }
     }
 
     #[test]

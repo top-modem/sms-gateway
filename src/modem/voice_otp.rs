@@ -344,7 +344,12 @@ async fn run(
     // the reading with the code length of an awaited item is the code.
     let instruction = match instruction {
         Err(error) if !asks_for_key(progress.prompt_transcript.as_deref()) => {
-            match crate::transcribe::code_for_lengths(progress.prompt_transcript.as_deref().unwrap_or(""), &progress.code_lengths) {
+            let prompt = progress.prompt_transcript.as_deref().unwrap_or("");
+            // Once the IVR hung up, both readings are in the prompt; without a known length the
+            // reading the other contains is the code (UK: 60 s waits ended in "No clear press instruction").
+            let code = crate::transcribe::code_for_lengths(prompt, &progress.code_lengths)
+                .or_else(|| remote_ended.then(|| crate::transcribe::agreed_reading(prompt)).flatten());
+            match code {
                 Some(code) => Ok(VoicePrompt::DirectOtp(code)),
                 None => Err(error),
             }

@@ -346,7 +346,10 @@ async fn run(
             // Some IVRs (e.g. Viber) read the code instead of naming a key: record the repeat and read it.
             // A prompt-only fallback must have the full length: recognition drops digits (UK Viber:
             // "six six zero, seven five" for a 6-digit code).
-            let prompt_digits = crate::transcribe::extract_voice_otp(progress.prompt_transcript.as_deref().unwrap_or(""), settings.otp_length);
+            let prompt_digits = {
+                let prompt = progress.prompt_transcript.as_deref().unwrap_or("");
+                crate::transcribe::repeated_voice_otp(prompt).ok_or(()).or_else(|_| crate::transcribe::extract_voice_otp(prompt, settings.otp_length).map_err(|_| ()))
+            };
             let code_text = async {
                 state(io, progress, "recording_code").await?;
                 io.record(code_file).await?;
@@ -378,7 +381,8 @@ async fn run(
             };
             progress.code_transcript = Some(code_text.clone()).filter(|text| !text.is_empty());
             let both = format!("{} {}", progress.prompt_transcript.as_deref().unwrap_or(""), code_text);
-            let otp = crate::transcribe::extract_voice_otp(&code_text, settings.otp_length)
+            let otp = crate::transcribe::repeated_voice_otp(&both).map(Ok)
+                .unwrap_or_else(|| crate::transcribe::extract_voice_otp(&code_text, settings.otp_length))
                 .or_else(|_| crate::transcribe::extract_voice_otp(&both, settings.otp_length))
                 .or_else(|error| if code_text.is_empty() { Err(error) } else { spoken_code(&code_text, settings.otp_length) })
                 .with_context(|| format!("No press instruction ({}) and no spoken code", error))?;

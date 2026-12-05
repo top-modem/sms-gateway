@@ -1130,14 +1130,17 @@ impl ModemManager {
                         last_repeat_report = Instant::now();
                     }
                     let e_text = e_raw.to_ascii_lowercase();
-                    if !(permission_denied || e_text.contains("access is denied") || e_text.contains("permission denied") || e_raw.contains("拒绝访问")) {
+                    let denied = permission_denied || e_text.contains("access is denied") || e_text.contains("permission denied") || e_raw.contains("拒绝访问");
+                    if !denied {
                         denied_streak = 0;
                     }
                     let stuck = (e_raw.contains("SIM_REMOVED") && e_raw.contains("CME ERROR: 10")
                             && self.get_last_known_sim_card_for_port(&com_port).await.is_some())
                         || e_raw.contains("Modem initialization timed out")
                         || e_raw.contains("Modem AT init failed");
-                    if !stuck {
+                    if denied {
+                        // Alternates with the timeout on a hung module (UK COM8: 127 failures, never reset).
+                    } else if !stuck {
                         stuck_since = None;
                         auto_resets = 0;
                     } else if stuck_since.get_or_insert_with(Instant::now).elapsed() >= AUTO_RESET_AFTER

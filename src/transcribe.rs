@@ -208,6 +208,9 @@ pub(crate) fn parse_voice_prompt(text: &str, otp_length: usize) -> Result<VoiceP
     if !readings.is_empty() || text.to_lowercase().contains("press") || text.contains('按') {
         bail!("Prompt must identify one unambiguous single-digit press instruction");
     }
+    if let Some(code) = repeated_voice_otp(text) {
+        return Ok(VoicePrompt::DirectOtp(code));
+    }
     Ok(VoicePrompt::DirectOtp(extract_voice_otp(text, otp_length)?))
 }
 
@@ -239,26 +242,8 @@ pub(crate) fn extract_voice_otp(text: &str, expected_length: usize) -> Result<St
     if !(4..=8).contains(&expected_length) {
         bail!("OTP length must be between 4 and 8 digits");
     }
-    static RUN: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
-        fancy_regex::Regex::new(r"(?i)(?<![A-Za-z0-9])(?:[0-9]+|zero\b|oh\b|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|[零〇一二两三四五六七八九]+)(?:[\s,，-]+(?:[0-9]+|zero\b|oh\b|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|[零〇一二两三四五六七八九]+))*(?![A-Za-z0-9])")
-            .expect("valid voice OTP pattern")
-    });
-    let lower = text.to_lowercase();
     let mut candidates = std::collections::BTreeSet::new();
-    for matched in RUN.find_iter(&lower) {
-        let matched = matched?;
-        let mut digits = String::new();
-        for token in matched.as_str().split(|character: char| character.is_whitespace() || matches!(character, ',' | '，' | '-')) {
-            if token.chars().all(|character| character.is_ascii_digit()) {
-                digits.push_str(token);
-            } else if let Some(digit) = spoken_digit(token) {
-                digits.push(digit);
-            } else {
-                for character in token.chars() {
-                    digits.push(spoken_digit(&character.to_string()).context("invalid spoken digit")?);
-                }
-            }
-        }
+    for digits in spoken_digit_runs(text)? {
         if digits.len() == expected_length {
             candidates.insert(digits);
         } else if digits.len() > expected_length {
@@ -273,6 +258,43 @@ pub(crate) fn extract_voice_otp(text: &str, expected_length: usize) -> Result<St
         bail!("Transcript does not contain one unambiguous {}-digit code", expected_length);
     }
     Ok(candidates.into_iter().next().unwrap())
+}
+
+/// A code the IVR reads twice the same way ("five, eight, two, one, I repeat, five, eight, two,
+/// one"), whatever its length: two matching readings beat a length guess.
+pub(crate) fn repeated_voice_otp(text: &str) -> Option<String> {
+    let runs = spoken_digit_runs(text).ok()?;
+    let repeated: std::collections::BTreeSet<_> = runs.iter()
+        .filter(|digits| (4..=8).contains(&digits.len()) && runs.iter().filter(|other| other == digits).count() >= 2)
+        .cloned()
+        .collect();
+    (repeated.len() == 1).then(|| repeated.into_iter().next().unwrap())
+}
+
+fn spoken_digit_runs(text: &str) -> Result<Vec<String>> {
+    static RUN: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"(?i)(?<![A-Za-z0-9])(?:[0-9]+|zero\b|oh\b|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|[零〇一二两三四五六七八九]+)(?:[\s,，-]+(?:[0-9]+|zero\b|oh\b|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|[零〇一二两三四五六七八九]+))*(?![A-Za-z0-9])")
+            .expect("valid voice OTP pattern")
+    });
+    let lower = text.to_lowercase();
+    let mut runs = Vec::new();
+    for matched in RUN.find_iter(&lower) {
+        let matched = matched?;
+        let mut digits = String::new();
+        for token in matched.as_str().split(|character: char| character.is_whitespace() || matches!(character, ',' | '，' | '-')) {
+            if token.chars().all(|character| character.is_ascii_digit()) {
+                digits.push_str(token);
+            } else if let Some(digit) = spoken_digit(token) {
+                digits.push(digit);
+            } else {
+                for character in token.chars() {
+                    digits.push(spoken_digit(&character.to_string()).context("invalid spoken digit")?);
+                }
+            }
+        }
+        runs.push(digits);
+    }
+    Ok(runs)
 }
 
 /// Convert an AMR recording to mono 16-bit WAV at `sample_rate` for cloud recognition.
@@ -427,6 +449,9 @@ mod voice_otp_tests {
     fn viber_reads_the_code_and_its_repeat() {
         let prompt = "Please enter your interactivity code six six zero, seven five two. I repeat, six six zero, seven five two.";
         assert_eq!(parse_voice_prompt(prompt, 6).unwrap(), VoicePrompt::DirectOtp("660752".into()));
+        // UK 19:06: a 4-digit code read twice; a 6-digit guess must not glue the readings together.
+        let prompt = "Please enter your index tivy code five, eight, two, one by repeat, five, eight, two, one, valid the next two minutes.";
+        assert_eq!(parse_voice_prompt(prompt, 6).unwrap(), VoicePrompt::DirectOtp("5821".into()));
     }
 
     #[test]

@@ -3275,7 +3275,12 @@ impl Modem {
             }
             attempt += 1;
             if attempt >= 6 {
-                return Err(io::Error::other("A new call prevents finalizing the ended call recording"));
+                // UK: after NO CARRIER the module kept listing the ended call (or answered without
+                // OK) for over 3 s on nearly every IVR call, and the whole recording was lost.
+                // No new call is known here (checked above), so stop this call's recording anyway.
+                log::warn!("[{}] call={} still listed after it ended: {}; stopping its recording anyway",
+                    self.com_port, call_id, Self::format_log(&calls));
+                break;
             }
             drop(guard);
             tokio::time::sleep(Duration::from_millis(500)).await;

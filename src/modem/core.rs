@@ -1731,7 +1731,7 @@ impl Modem {
             for (account, country_id, items) in &waiting {
                 let mut names = false;
                 for sms in sms_list.iter().filter(|sms| !sms.send) {
-                    names |= crate::db::message_names_any_item(items, &sms.message).await.unwrap_or(false);
+                    names |= crate::db::message_names_any_item(account.platform.id(), items, &sms.message).await.unwrap_or(false);
                 }
                 if names {
                     named.push((account.clone(), country_id.clone(), items.clone()));
@@ -1781,7 +1781,8 @@ impl Modem {
                                             let wait_list_item_ids: Vec<String> = wait_list_items_for_phone(client, api_key, phone_num).await
                                                 .unwrap_or_default().into_iter().map(|(item_id, _)| item_id).collect();
 
-                                            let recent_item_ids = match crate::db::FirefoxPlatformItem::recent_items_for_phone(&phone_num, 5).await {
+                                            let platform = api_key.platform.id();
+                                            let recent_item_ids = match crate::db::FirefoxPlatformItem::recent_items_for_phone(platform, &phone_num, 5).await {
                                                 Ok(v) => v,
                                                 Err(e) => {
                                                     log::warn!(
@@ -1817,7 +1818,7 @@ impl Modem {
                                                 }
 
                                                 let candidates = if use_wait_list { &wait_list_item_ids } else { &recent_item_ids };
-                                                let preferred_item_id = match crate::db::pick_upload_item_for_message(candidates, &sms.message).await {
+                                                let preferred_item_id = match crate::db::pick_upload_item_for_message(platform, candidates, &sms.message).await {
                                                     Ok(item_id) => item_id,
                                                     Err(e) => {
                                                         log::warn!("[{}] Failed to match SMS to a platform item: {}", sim_id, e);
@@ -1831,11 +1832,11 @@ impl Modem {
 
                                                 let upload_content = match preferred_item_id.as_deref() {
                                                     // A prefix would make the platform book e.g. a Ticketmaster code as Instagram.
-                                                    Some(_) if crate::db::message_names_other_item(candidates, &sms.message).await.unwrap_or(false) => {
+                                                    Some(_) if crate::db::message_names_other_item(platform, candidates, &sms.message).await.unwrap_or(false) => {
                                                         log::info!("[{}] SMS names another service than items {:?}; uploading it unchanged", sim_id, candidates);
                                                         sms.message.clone()
                                                     }
-                                                    Some(item_id) => crate::db::build_upload_sms_content(item_id, &sms.message)
+                                                    Some(item_id) => crate::db::build_upload_sms_content(platform, item_id, &sms.message)
                                                         .await
                                                         .unwrap_or_else(|e| {
                                                             log::warn!(

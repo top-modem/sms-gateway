@@ -596,7 +596,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                             }
 
                             if let Some(item_name) = item.get("Item_Name").and_then(|v| v.as_str()).map(str::trim).filter(|name| !name.is_empty()) {
-                                if let Err(e) = db::remember_item_name(&item_id, item_name).await {
+                                if let Err(e) = db::remember_item_name(tag, &item_id, item_name).await {
                                     log::warn!("[火狐狸轮询] 保存项目名称失败 - Item_ID: {}, 错误: {}", item_id, e);
                                 }
                             }
@@ -656,7 +656,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                 }
                             };
 
-                            if let Err(e) = db::Sms::normalize_failed_item_mapping_for_phone(&sim_id, phone_num, &item_id).await {
+                            if let Err(e) = db::Sms::normalize_failed_item_mapping_for_phone(tag, &sim_id, phone_num, &item_id).await {
                                 log::error!(
                                     "[火狐狸轮询] 修正失败短信平台映射失败 - 号码: {}, SIM: {}, Item_ID: {}, 错误: {}",
                                     phone_num,
@@ -671,7 +671,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                             // Read SMS from modem, sync to DB, and get the latest incoming message
                             let mut mark_task_processed = true;
                             match modem_manager.read_sms_and_get_latest(&sim_id).await {
-                                Ok(Some(sms)) if db::message_names_other_item(std::slice::from_ref(&item_id), &sms.message).await.unwrap_or(false) => {
+                                Ok(Some(sms)) if db::message_names_other_item(tag, std::slice::from_ref(&item_id), &sms.message).await.unwrap_or(false) => {
                                     // The latest SMS is for another service (e.g. an earlier Telegram order);
                                     // uploading it under this item would hand the code to the wrong order.
                                     mark_task_processed = false;
@@ -692,7 +692,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                     }
                                 }
                                 Ok(Some(sms)) => {
-                                    let upload_content = db::build_upload_sms_content(&item_id, &sms.message)
+                                    let upload_content = db::build_upload_sms_content(tag, &item_id, &sms.message)
                                         .await
                                         .unwrap_or_else(|e| {
                                             log::error!(
@@ -820,7 +820,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                                 for result_item in arr {
                                                     if let Some(content) = result_item.get("Phone_SmsContent").and_then(|v| v.as_str()) {
                                                         if !content.is_empty() {
-                                                            let upload_content = db::build_upload_sms_content(&item_id, content)
+                                                            let upload_content = db::build_upload_sms_content(tag, &item_id, content)
                                                                 .await
                                                                 .unwrap_or_else(|e| {
                                                                     log::error!(

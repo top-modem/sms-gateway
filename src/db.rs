@@ -849,6 +849,7 @@ impl Sms {
     ///
     /// This is used to repair historical rows that were previously recorded with stale item IDs.
     pub async fn normalize_failed_item_mapping_for_phone(
+        platform: &str,
         sim_id: &str,
         phone_num: &str,
         active_item_id: &str,
@@ -857,11 +858,7 @@ impl Sms {
 
         // Look up the item name for the active item. Only remap SMS whose content
         // contains the item name, to avoid assigning a Yahoo message to Instagram, etc.
-        let item_name: Option<String> =
-            sqlx::query_scalar("SELECT item_name FROM firefox_item_names WHERE item_id = ?")
-                .bind(active_item_id)
-                .fetch_optional(pool)
-                .await?;
+        let item_name = item_name(platform, active_item_id).await?;
 
         let Some(item_name) = item_name else {
             return Ok(0);
@@ -1518,10 +1515,9 @@ impl FirefoxPlatformItem {
         sqlx::query(
             "INSERT INTO firefox_platform_items (item_id, country_id, phone_num, iccid, sim_id, platform) \
              VALUES (?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(item_id, country_id, phone_num) DO UPDATE SET \
+             ON CONFLICT(platform, item_id, country_id, phone_num) DO UPDATE SET \
              iccid = excluded.iccid, \
              sim_id = excluded.sim_id, \
-             platform = excluded.platform, \
              updated_at = datetime('now')",
         )
         .bind(item_id)
@@ -1589,30 +1585,32 @@ impl FirefoxPlatformItem {
         Ok(result.map(|r| r.0))
     }
 
-    /// Distinct items recently ordered on this phone, newest first.
-    pub async fn recent_items_for_phone(phone_num: &str, limit: i64) -> Result<Vec<String>> {
+    /// Distinct items recently ordered on this phone on `platform`, newest first.
+    pub async fn recent_items_for_phone(platform: &str, phone_num: &str, limit: i64) -> Result<Vec<String>> {
         let pool = get_pool()?;
         let rows: Vec<(String,)> = sqlx::query_as(
             "SELECT item_id FROM firefox_platform_items \
-             WHERE phone_num = ? \
+             WHERE phone_num = ? AND platform = ? \
              GROUP BY item_id ORDER BY MAX(updated_at) DESC LIMIT ?",
         )
         .bind(phone_num)
+        .bind(platform)
         .bind(limit)
         .fetch_all(pool)
         .await?;
         Ok(rows.into_iter().map(|row| row.0).collect())
     }
 
-    /// (item_id, item_name) the platform is waiting on for this number now; the poll worker
-    /// refreshes `updated_at` of every waiting row every few seconds.
-    pub async fn waiting_items_for_phone(phone_num: &str) -> Result<Vec<(String, Option<String>)>> {
+    /// (platform, item_id, item_name) the platforms are waiting on for this number now; the poll
+    /// worker refreshes `updated_at` of every waiting row every few seconds.
+    pub async fn waiting_items_for_phone(phone_num: &str) -> Result<Vec<(String, String, Option<String>)>> {
         let wanted = crate::phone_number::normalize_msisdn(phone_num);
         if wanted.is_empty() {
             return Ok(Vec::new());
         }
-        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT p.item_id, p.phone_num, n.item_name FROM firefox_platform_items p \
+        let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT p.platform, p.item_id, p.phone_num, COALESCE(pn.item_name, n.item_name) FROM firefox_platform_items p \
+             LEFT JOIN platform_item_names pn ON pn.platform = p.platform AND pn.item_id = p.item_id \
              LEFT JOIN firefox_item_names n ON p.item_id = n.item_id \
              WHERE p.updated_at >= datetime('now', '-60 seconds')",
         )
@@ -1620,8 +1618,8 @@ impl FirefoxPlatformItem {
         .await?;
         Ok(rows
             .into_iter()
-            .filter(|(_, phone, _)| crate::phone_number::normalize_msisdn(phone) == wanted)
-            .map(|(item_id, _, name)| (item_id, name))
+            .filter(|(_, _, phone, _)| crate::phone_number::normalize_msisdn(phone) == wanted)
+            .map(|(platform, item_id, _, name)| (platform, item_id, name))
             .collect())
     }
 
@@ -1667,34 +1665,40 @@ fn message_names_item(message: &str, item_name: &str) -> bool {
         .any(|keyword| words.iter().any(|word| word.eq_ignore_ascii_case(keyword)))
 }
 
+/// Name of an item on one platform. Item ids are per platform (WhatsApp: WorldCode 1008,
+/// RedLine 1000); the shared table only holds the WorldCode catalog and is the fallback.
+pub async fn item_name(platform: &str, item_id: &str) -> Result<Option<String>> {
+    let own: Option<String> = sqlx::query_scalar("SELECT item_name FROM platform_item_names WHERE platform = ? AND item_id = ?")
+        .bind(platform)
+        .bind(item_id)
+        .fetch_optional(get_pool()?)
+        .await?;
+    if own.is_some() {
+        return Ok(own);
+    }
+    Ok(sqlx::query_scalar("SELECT item_name FROM firefox_item_names WHERE item_id = ?")
+        .bind(item_id)
+        .fetch_optional(get_pool()?)
+        .await?)
+}
+
 /// A phone can wait for several items at once; upload under the one the SMS names, else the first.
-pub async fn pick_upload_item_for_message(item_ids: &[String], message: &str) -> Result<Option<String>> {
+pub async fn pick_upload_item_for_message(platform: &str, item_ids: &[String], message: &str) -> Result<Option<String>> {
     if item_ids.len() <= 1 {
         return Ok(item_ids.first().cloned());
     }
-    let pool = get_pool()?;
     for item_id in item_ids {
-        let item_name: Option<String> =
-            sqlx::query_scalar("SELECT item_name FROM firefox_item_names WHERE item_id = ?")
-                .bind(item_id)
-                .fetch_optional(pool)
-                .await?;
-        if item_name.is_some_and(|name| message_names_item(message, &name)) {
+        if item_name(platform, item_id).await?.is_some_and(|name| message_names_item(message, &name)) {
             return Ok(Some(item_id.clone()));
         }
     }
     Ok(item_ids.first().cloned())
 }
 
-/// Whether the SMS names one of these items, e.g. "Telegram code: 72850" for 1000.
-pub async fn message_names_any_item(item_ids: &[String], message: &str) -> Result<bool> {
+/// Whether the SMS names one of these items of `platform`, e.g. "Telegram code: 72850".
+pub async fn message_names_any_item(platform: &str, item_ids: &[String], message: &str) -> Result<bool> {
     for item_id in item_ids {
-        let item_name: Option<String> =
-            sqlx::query_scalar("SELECT item_name FROM firefox_item_names WHERE item_id = ?")
-                .bind(item_id)
-                .fetch_optional(get_pool()?)
-                .await?;
-        if item_name.is_some_and(|name| message_names_item(message, &name)) {
+        if item_name(platform, item_id).await?.is_some_and(|name| message_names_item(message, &name)) {
             return Ok(true);
         }
     }
@@ -1703,16 +1707,24 @@ pub async fn message_names_any_item(item_ids: &[String], message: &str) -> Resul
 
 /// Whether the SMS clearly belongs to another service than these items, e.g. a Ticketmaster
 /// code while the number waits for Instagram. Such an SMS must not get an item prefix.
-pub async fn message_names_other_item(item_ids: &[String], message: &str) -> Result<bool> {
-    if message_names_any_item(item_ids, message).await? {
+pub async fn message_names_other_item(platform: &str, item_ids: &[String], message: &str) -> Result<bool> {
+    if message_names_any_item(platform, item_ids, message).await? {
         return Ok(false);
     }
-    let names: Vec<(String, String)> = sqlx::query_as("SELECT item_id, item_name FROM firefox_item_names")
-        .fetch_all(get_pool()?)
-        .await?;
+    let mut own = Vec::new();
+    for item_id in item_ids {
+        if let Some(name) = item_name(platform, item_id).await? {
+            own.push(name);
+        }
+    }
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT item_name FROM firefox_item_names UNION SELECT item_name FROM platform_item_names",
+    )
+    .fetch_all(get_pool()?)
+    .await?;
     Ok(names.iter()
-        .filter(|(item_id, _)| !item_ids.contains(item_id))
-        .any(|(_, name)| message_names_service(message, name)))
+        .filter(|name| !own.contains(name))
+        .any(|name| message_names_service(message, name)))
 }
 
 /// Stricter than `message_names_item`: only distinctive words, so "Any other" or "code" never count.
@@ -1730,22 +1742,49 @@ fn message_names_service(message: &str, item_name: &str) -> bool {
         .any(|keyword| words.contains(&keyword))
 }
 
+/// Usual code length of an item, from the SMS a platform accepted for it (Vinted 4,
+/// Telegram 5, Ticketmaster 6, ...). None when there is no history yet.
+pub async fn item_code_length(platform: &str, item_id: &str) -> Result<Option<usize>> {
+    static CODE: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"(?<![\d])\d(?:[ -]?\d){3,7}(?![\d])").expect("valid code pattern")
+    });
+    let messages: Vec<String> = sqlx::query_scalar(
+        "SELECT message FROM sms WHERE platform_item_id = ? AND uploaded_to_platform = 1 AND send = 0
+         ORDER BY id DESC LIMIT 100",
+    )
+    .bind(item_id)
+    .fetch_all(get_pool()?)
+    .await?;
+    let name = item_name(platform, item_id).await?;
+    let mut counts: HashMap<usize, usize> = HashMap::new();
+    // Only SMS naming the item: others were filed under it by a guess (UK: Telegram codes under Instagram).
+    for message in messages.iter().filter(|message| name.as_deref().is_some_and(|name| message_names_item(message, name))) {
+        if let Some(Ok(found)) = CODE.find_iter(message).next() {
+            *counts.entry(found.as_str().chars().filter(char::is_ascii_digit).count()).or_default() += 1;
+        }
+    }
+    Ok(counts.into_iter().max_by_key(|(_, count)| *count).map(|(length, _)| length))
+}
+
+/// "Telegram (TG) / (飞机)" -> "Telegram": the word a voice code SMS is labelled with.
+pub fn item_label(item_name: &str) -> String {
+    item_name.split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|word| word.len() >= 2)
+        .unwrap_or(item_name)
+        .to_string()
+}
+
 /// Viber flash-call codes go up in the exact form RedLine parses.
 pub const FLASH_CALL_SMS_PREFIX: &str = "来电号码转短信";
 
 /// Build the SMS content to upload to the platform.
 /// If the raw message does not already contain the item name keyword,
 /// prefix it with `[Item_Name] ` so the platform accepts it.
-pub async fn build_upload_sms_content(item_id: &str, raw_content: &str) -> Result<String> {
+pub async fn build_upload_sms_content(platform: &str, item_id: &str, raw_content: &str) -> Result<String> {
     if raw_content.starts_with(FLASH_CALL_SMS_PREFIX) {
         return Ok(raw_content.to_string());
     }
-    let pool = get_pool()?;
-    let item_name: Option<String> =
-        sqlx::query_scalar("SELECT item_name FROM firefox_item_names WHERE item_id = ?")
-            .bind(item_id)
-            .fetch_optional(pool)
-            .await?;
+    let item_name = item_name(platform, item_id).await?;
 
     let Some(item_name) = item_name else {
         return Ok(raw_content.to_string());
@@ -2174,17 +2213,25 @@ pub struct FirefoxItemPriceUpsert {
     pub country_title: Option<String>,
 }
 
-/// Item name reported by the platform's waiting list (RedLine `Details=1`).
-pub async fn remember_item_name(item_id: &str, item_name: &str) -> Result<()> {
+/// Item name reported by a platform's waiting list. Kept per platform: RedLine's names used to
+/// overwrite the WorldCode catalog (UK: WorldCode 1008 WhatsApp became "TikTok").
+pub async fn remember_item_name(platform: &str, item_id: &str, item_name: &str) -> Result<()> {
     sqlx::query(
-        "INSERT INTO firefox_item_names (item_id, item_name) VALUES (?, ?) \
-         ON CONFLICT(item_id) DO UPDATE SET item_name = excluded.item_name \
-         WHERE firefox_item_names.item_name IS NOT excluded.item_name",
+        "INSERT INTO platform_item_names (platform, item_id, item_name) VALUES (?, ?, ?) \
+         ON CONFLICT(platform, item_id) DO UPDATE SET item_name = excluded.item_name \
+         WHERE platform_item_names.item_name IS NOT excluded.item_name",
     )
+    .bind(platform)
     .bind(item_id)
     .bind(item_name)
     .execute(get_pool()?)
     .await?;
+    // The shared table still gets a name for items it does not know (money page), never a rename.
+    sqlx::query("INSERT INTO firefox_item_names (item_id, item_name) VALUES (?, ?) ON CONFLICT(item_id) DO NOTHING")
+        .bind(item_id)
+        .bind(item_name)
+        .execute(get_pool()?)
+        .await?;
     Ok(())
 }
 

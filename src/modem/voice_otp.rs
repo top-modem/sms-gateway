@@ -340,6 +340,17 @@ async fn run(
         state(io, progress, "checking_prompt").await?;
         crate::transcribe::parse_voice_prompt(&prompt_text, settings.otp_length)
     };
+    // A code-reading IVR: recognition often adds or drops a digit in one of the two readings;
+    // the reading with the code length of an awaited item is the code.
+    let instruction = match instruction {
+        Err(error) if !asks_for_key(progress.prompt_transcript.as_deref()) => {
+            match crate::transcribe::code_for_lengths(progress.prompt_transcript.as_deref().unwrap_or(""), &progress.code_lengths) {
+                Some(code) => Ok(VoicePrompt::DirectOtp(code)),
+                None => Err(error),
+            }
+        }
+        other => other,
+    };
     let instruction = match instruction {
         Ok(instruction) => instruction,
         Err(error) if !remote_ended && !asks_for_key(progress.prompt_transcript.as_deref()) && io.active().await.is_ok() => {
@@ -381,7 +392,8 @@ async fn run(
             };
             progress.code_transcript = Some(code_text.clone()).filter(|text| !text.is_empty());
             let both = format!("{} {}", progress.prompt_transcript.as_deref().unwrap_or(""), code_text);
-            let otp = crate::transcribe::repeated_voice_otp(&both).map(Ok)
+            let otp = crate::transcribe::repeated_voice_otp(&both)
+                .or_else(|| crate::transcribe::code_for_lengths(&both, &progress.code_lengths)).map(Ok)
                 .unwrap_or_else(|| crate::transcribe::extract_voice_otp(&code_text, settings.otp_length))
                 .or_else(|_| crate::transcribe::extract_voice_otp(&both, settings.otp_length))
                 .or_else(|error| if code_text.is_empty() { Err(error) } else { spoken_code(&code_text, settings.otp_length) })
@@ -542,15 +554,22 @@ pub(super) async fn maybe_start(
     let code_file = format!("vc{}.amr", token);
     tokio::spawn(async move {
         let _permit = permit;
+        let awaited = awaited_items(&io.sim_id).await;
         let mut progress = VoiceOtpProgress { provider: "aliyun".into(), ..Default::default() };
+        progress.code_lengths = awaited.iter().filter_map(|(_, length)| *length).collect();
         let outcome = match mode {
             CallMode::VoiceOtp => run(&io, &settings, &mut progress, &mut cancellation, &prompt_file, &code_file).await,
             CallMode::TranscribeOnly => listen(&io, &settings, &mut progress, &mut cancellation, &prompt_file,
                 LISTEN_ONLY, false).await,
         };
         if let (Ok(()), Some(otp)) = (&outcome, progress.otp.clone()) {
+            let label = code_label(progress.app.as_deref(), &otp, &awaited);
+            log::info!("[Voice {}] call={} code {} heard as app {:?}; awaited {:?}; labelled {:?}",
+                modem.com_port, call_id, otp, progress.app, awaited, label);
+            // A WhatsApp call to a number awaited only for Ticketmaster is not that order's code.
+            let upload = label.is_some() || progress.app.is_none();
             tokio::spawn(deliver_as_sms(modem.clone(), io.sim_id.clone(), call_id.clone(),
-                progress.app.clone(), otp, io.sse.clone()));
+                label.or(progress.app.clone()), otp, io.sse.clone(), upload));
         }
         if let Err(error) = outcome {
             progress.state = if error.is::<VoiceCancelled>() || error.is::<RemoteCallEnded>()
@@ -587,18 +606,64 @@ pub(super) async fn maybe_start(
     Ok(true)
 }
 
-fn voice_otp_message(app: Option<&str>, otp: &str) -> String {
-    match app {
-        Some(app) if app.eq_ignore_ascii_case("whatsapp") => format!("WhatsApp voice code {}", otp),
-        _ => format!("Your {} Voice otp code: {}", app.unwrap_or("verification"), otp),
+/// Items the platform waits for on the SIM's number now: (label, usual code length).
+async fn awaited_items(sim_id: &str) -> Vec<(String, Option<usize>)> {
+    let phone = crate::db::SimCard::find_by_conditions(Some(sim_id), None, None, None).await.ok()
+        .and_then(|cards| cards.into_iter().next())
+        .and_then(|card| card.phone_number)
+        .filter(|phone| !phone.trim().is_empty());
+    let Some(phone) = phone else { return Vec::new() };
+    let mut items = Vec::new();
+    for (platform, item_id, name) in crate::db::FirefoxPlatformItem::waiting_items_for_phone(&phone).await.unwrap_or_default() {
+        let label = crate::db::item_label(name.as_deref().unwrap_or(&item_id));
+        let length = crate::db::item_code_length(&platform, &item_id).await.ok().flatten();
+        if !items.iter().any(|(existing, _)| *existing == label) {
+            items.push((label, length));
+        }
+    }
+    items
+}
+
+/// The awaited item a voice code belongs to: the app the call named if it is awaited, else the
+/// only awaited item with this code length, else the only awaited item. Never a guessed app:
+/// "[Viber] WhatsApp voice code" told the platform two different things.
+fn code_label(app: Option<&str>, otp: &str, awaited: &[(String, Option<usize>)]) -> Option<String> {
+    if let Some(app) = app {
+        let app = app.to_lowercase();
+        if let Some((label, _)) = awaited.iter().find(|(label, _)| label.to_lowercase().contains(&app) || app.contains(&label.to_lowercase())) {
+            return Some(label.clone());
+        }
+    }
+    let same_length: Vec<_> = awaited.iter().filter(|(_, length)| *length == Some(otp.len())).collect();
+    match (same_length.as_slice(), awaited) {
+        ([(label, _)], _) => Some(label.clone()),
+        (_, [(label, _)]) => Some(label.clone()),
+        _ => None,
     }
 }
 
-async fn deliver_as_sms(modem: Arc<Modem>, sim_id: String, call_id: String, app: Option<String>, otp: String, sse: Arc<SseManager>) {
+fn voice_otp_message(label: Option<&str>, otp: &str) -> String {
+    match label {
+        Some(label) => format!("{} voice code {}", label, otp),
+        None => format!("Voice code {}", otp),
+    }
+}
+
+async fn deliver_as_sms(modem: Arc<Modem>, sim_id: String, call_id: String, app: Option<String>, otp: String, sse: Arc<SseManager>, upload: bool) {
     let caller = Call::phone_of(&call_id).await.ok().flatten()
         .filter(|phone| !phone.trim().is_empty())
         .unwrap_or_else(|| "Voice OTP".to_string());
-    deliver_code_sms(modem, sim_id, call_id, caller, voice_otp_message(app.as_deref(), &otp), sse).await;
+    let message = voice_otp_message(app.as_deref(), &otp);
+    if !upload {
+        log::info!("[Voice {}] call={} {:?}: no awaited item is that app; kept locally, not uploaded", modem.com_port, call_id, message);
+        if let Err(error) = crate::db::ModemSMS::bulk_insert(&[crate::db::ModemSMS {
+            contact: caller, timestamp: chrono::Local::now().naive_local(), message, send: false, sim_id,
+        }]).await {
+            log::error!("[Voice {}] call={} cannot store the code as SMS: {}", modem.com_port, call_id, error);
+        }
+        return;
+    }
+    deliver_code_sms(modem, sim_id, call_id, caller, message, sse).await;
 }
 
 /// Stores a code received by call as an incoming SMS so it is shown, counted and uploaded
@@ -631,9 +696,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn voice_otp_is_uploaded_as_an_sms_naming_the_app() {
+    fn voice_otp_is_uploaded_as_an_sms_naming_the_awaited_item() {
         assert_eq!(voice_otp_message(Some("WhatsApp"), "734606"), "WhatsApp voice code 734606");
-        assert_eq!(voice_otp_message(None, "844889"), "Your verification Voice otp code: 844889");
+        assert_eq!(voice_otp_message(None, "844889"), "Voice code 844889");
+        let awaited = vec![("Instagram".to_string(), Some(6)), ("Ticketmaster".to_string(), Some(6)), ("Vinted".to_string(), Some(4))];
+        assert_eq!(code_label(None, "1299", &awaited).as_deref(), Some("Vinted"));
+        // WhatsApp IVR on a number awaited for Instagram/Ticketmaster: no item can be named.
+        assert_eq!(code_label(Some("WhatsApp"), "871456", &awaited), None);
+        let awaited = vec![("WhatsApp".to_string(), Some(6)), ("Ticketmaster".to_string(), Some(6))];
+        assert_eq!(code_label(Some("WhatsApp"), "871456", &awaited).as_deref(), Some("WhatsApp"));
     }
     use std::collections::VecDeque;
     use std::sync::Mutex;

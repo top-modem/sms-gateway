@@ -110,6 +110,9 @@ pub(crate) struct VoiceOtpProgress {
     #[serde(default)]
     pub app: Option<String>,
     pub error: Option<String>,
+    /// Code lengths of the items the platform waits for on this number (from their past SMS).
+    #[serde(skip)]
+    pub code_lengths: Vec<usize>,
 }
 
 pub(crate) fn resolve_local_file(configured: Option<&str>, bundled: &[&str]) -> Option<String> {
@@ -258,6 +261,16 @@ pub(crate) fn extract_voice_otp(text: &str, expected_length: usize) -> Result<St
         bail!("Transcript does not contain one unambiguous {}-digit code", expected_length);
     }
     Ok(candidates.into_iter().next().unwrap())
+}
+
+/// The one spoken number whose length is a code length of an awaited item. UK Vinted calls:
+/// "one, two, nine, nine. I repeat, one, two, three, nine, nine" → 1299 (Vinted codes have 4).
+pub(crate) fn code_for_lengths(text: &str, lengths: &[usize]) -> Option<String> {
+    let candidates: std::collections::BTreeSet<_> = spoken_digit_runs(text).ok()?
+        .into_iter()
+        .filter(|digits| lengths.contains(&digits.len()))
+        .collect();
+    (candidates.len() == 1).then(|| candidates.into_iter().next().unwrap())
 }
 
 /// A code the IVR reads twice the same way ("five, eight, two, one, I repeat, five, eight, two,
@@ -443,6 +456,19 @@ mod voice_otp_tests {
         assert_eq!(parse_voice_prompt("请按9。要接听WhatsApp验证码请按", 6).unwrap(), VoicePrompt::PressDigit('9'));
         assert!(parse_voice_prompt("噪声，没有完整按键指令", 6).is_err());
         assert_eq!(parse_voice_prompt("Your code is 005861.", 6).unwrap(), VoicePrompt::DirectOtp("005861".into()));
+    }
+
+    #[test]
+    fn awaited_item_code_length_picks_the_reading() {
+        let lengths = [6, 4];
+        for (text, code) in [
+            ("Please send to your interactivity code, one, two, nine, nine. I repeat, one, two, three, nine, nine, valid the next two minute.", "1299"),
+            ("Please enter your inactivation code, three, one, eight, five, I repeat, three, one, eight, five, seven, the next two minutes.", "3185"),
+            ("Please enter your inactivation code nine, two, six, five. I repeat, nine, two, four, six, five, seven, six, two.", "9265"),
+        ] {
+            assert_eq!(code_for_lengths(text, &lengths).as_deref(), Some(code), "{}", text);
+        }
+        assert_eq!(code_for_lengths("code one two three four, I repeat one two three four five", &[4, 5]), None);
     }
 
     #[test]

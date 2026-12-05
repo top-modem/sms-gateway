@@ -4,9 +4,10 @@ use super::core::Modem;
 use crate::api::SseManager;
 use crate::db::{Call, FirefoxPlatformItem, SimCard};
 
-/// WorldCode items for Viber and WhatsApp (see firefox_item_names); used when the item name is unknown.
-const VIBER_ITEM_ID: &str = "1049";
-const WHATSAPP_ITEM_ID: &str = "1000";
+/// Item ids per platform, used only when the platform reported no item name.
+/// WhatsApp is 1008 on WorldCode but 1000 on RedLine, where 1000 on WorldCode is Telegram.
+const VIBER_ITEM_IDS: &[(&str, &str)] = &[("worldcode", "1049"), ("redline", "1064")];
+const WHATSAPP_ITEM_IDS: &[(&str, &str)] = &[("worldcode", "1008"), ("redline", "1000")];
 
 /// What the platform is waiting on for the SIM's number when a call rings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,16 +21,20 @@ pub(super) enum WaitingFor {
     Nothing,
 }
 
-fn names(items: &[(String, Option<String>)], item_id: &str, word: &str) -> bool {
-    items.iter().any(|(id, name)| id == item_id || name.as_deref().is_some_and(|name| name.to_lowercase().contains(word)))
+/// (platform, item_id, item_name) of the waiting items; a known name decides, the id only without one.
+fn names(items: &[(String, String, Option<String>)], ids: &[(&str, &str)], word: &str) -> bool {
+    items.iter().any(|(platform, id, name)| match name {
+        Some(name) => name.to_lowercase().contains(word),
+        None => ids.iter().any(|(p, i)| p == platform && i == id),
+    })
 }
 
-pub(super) fn classify(items: &[(String, Option<String>)]) -> WaitingFor {
+pub(super) fn classify(items: &[(String, String, Option<String>)]) -> WaitingFor {
     if items.is_empty() {
         WaitingFor::Nothing
-    } else if names(items, VIBER_ITEM_ID, "viber") {
+    } else if names(items, VIBER_ITEM_IDS, "viber") {
         WaitingFor::Viber
-    } else if names(items, WHATSAPP_ITEM_ID, "whats") {
+    } else if names(items, WHATSAPP_ITEM_IDS, "whats") {
         WaitingFor::WhatsApp
     } else {
         WaitingFor::OtherApp
@@ -88,8 +93,8 @@ pub(super) async fn deliver_viber_code(
 mod tests {
     use super::*;
 
-    fn item(id: &str, name: Option<&str>) -> (String, Option<String>) {
-        (id.to_string(), name.map(str::to_string))
+    fn item(platform: &str, id: &str, name: Option<&str>) -> (String, String, Option<String>) {
+        (platform.to_string(), id.to_string(), name.map(str::to_string))
     }
 
     #[test]
@@ -104,11 +109,17 @@ mod tests {
     #[test]
     fn calls_are_routed_by_what_the_platform_waits_for() {
         assert_eq!(classify(&[]), WaitingFor::Nothing);
-        assert_eq!(classify(&[item("1049", Some("Viber"))]), WaitingFor::Viber);
-        assert_eq!(classify(&[item("1049", None)]), WaitingFor::Viber);
-        assert_eq!(classify(&[item("2000", Some("Viber（VB）"))]), WaitingFor::Viber);
-        assert_eq!(classify(&[item("1000", Some("whatsapp（WS/WA）"))]), WaitingFor::WhatsApp);
-        assert_eq!(classify(&[item("1000", None)]), WaitingFor::WhatsApp);
-        assert_eq!(classify(&[item("1006", Some("Telegram/TG（飞机）"))]), WaitingFor::OtherApp);
+        assert_eq!(classify(&[item("worldcode", "1049", Some("Viber"))]), WaitingFor::Viber);
+        assert_eq!(classify(&[item("worldcode", "1049", None)]), WaitingFor::Viber);
+        assert_eq!(classify(&[item("redline", "1064", None)]), WaitingFor::Viber);
+        assert_eq!(classify(&[item("redline", "2000", Some("Viber（VB）"))]), WaitingFor::Viber);
+        assert_eq!(classify(&[item("worldcode", "1008", Some("whatsapp（WS/WA）"))]), WaitingFor::WhatsApp);
+        // The same id is a different app on the other platform.
+        assert_eq!(classify(&[item("worldcode", "1008", None)]), WaitingFor::WhatsApp);
+        assert_eq!(classify(&[item("redline", "1000", None)]), WaitingFor::WhatsApp);
+        assert_eq!(classify(&[item("worldcode", "1000", None)]), WaitingFor::OtherApp);
+        assert_eq!(classify(&[item("redline", "1008", None)]), WaitingFor::OtherApp);
+        assert_eq!(classify(&[item("worldcode", "1000", Some("Telegram (TG) / (飞机)"))]), WaitingFor::OtherApp);
+        assert_eq!(classify(&[item("redline", "1006", Some("Telegram/TG（飞机）"))]), WaitingFor::OtherApp);
     }
 }

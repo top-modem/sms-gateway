@@ -468,7 +468,11 @@ pub async fn ussd_batch(mm: Arc<ModemManager>, task: TaskHandle, code: String, c
 /// wait a cooldown and go after ports not tried yet.
 async fn ussd_auto(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_ports: &[String]) {
     use std::collections::{HashMap, HashSet};
-    const RETRY_COOLDOWN: Duration = Duration::from_secs(120);
+    // A SIM that never answers (e.g. not activated) waits 2, 4, 8 ... up to 30 minutes so it
+    // does not take slots from SIMs that do answer.
+    fn retry_cooldown(failures: u32) -> Duration {
+        Duration::from_secs((120u64 << failures.saturating_sub(1).min(4)).min(1800))
+    }
     const SCAN_INTERVAL: Duration = Duration::from_secs(3);
     // A port without 2G coverage must not hold a slot for long; it gets another turn later.
     const MAX_2G_WAIT: Duration = Duration::from_secs(180);
@@ -497,7 +501,7 @@ async fn ussd_auto(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_port
                     && !in_flight.contains(&s.sim_id))
                 .collect();
             waiting = candidates.len();
-            candidates.retain(|s| failures.get(&s.sim_id).is_none_or(|(_, at)| now.duration_since(*at) >= RETRY_COOLDOWN));
+            candidates.retain(|s| failures.get(&s.sim_id).is_none_or(|(count, at)| now.duration_since(*at) >= retry_cooldown(*count)));
             candidates.sort_by_key(|s| (failures.get(&s.sim_id).map_or(0, |(count, _)| *count), extract_com_index(&s.com_port)));
             for info in candidates.into_iter().take(USSD_CONCURRENCY - running.len()) {
                 in_flight.insert(info.sim_id.clone());

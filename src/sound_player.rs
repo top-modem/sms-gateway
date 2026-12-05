@@ -11,7 +11,8 @@ pub fn play_sms_upload_success_sound() {
 
         let wav_path = Path::new("sound").join("sms.wav");
         if !wav_path.exists() {
-            log::warn!("[Sound] SMS success sound file not found: {}", wav_path.display());
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| log::warn!("[Sound] SMS success sound file not found: {}", wav_path.display()));
             return;
         }
 

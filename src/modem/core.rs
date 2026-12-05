@@ -614,6 +614,7 @@ impl Modem {
         const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
         const READ_TIMEOUT: Duration = Duration::from_millis(300);
         const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+        const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
         let open_result = tokio::time::timeout(
             OPEN_TIMEOUT,
@@ -645,10 +646,12 @@ impl Modem {
             }
         }
 
-        if stream.write_all(command).await.is_err() {
-            return None;
-        }
-        if stream.flush().await.is_err() {
+        // A write to a module that is re-enumerating on USB can block forever; that froze the
+        // port's recovery worker (and its probe slot) for good.
+        if !matches!(tokio::time::timeout(WRITE_TIMEOUT, async {
+            stream.write_all(command).await?;
+            stream.flush().await
+        }).await, Ok(Ok(()))) {
             return None;
         }
 
@@ -1363,7 +1366,10 @@ impl Modem {
         let Ok(Ok(Ok(mut stream))) = open_result else {
             return false;
         };
-        if stream.write_all(b"AT+CFUN=1,1\r\n").await.is_err() || stream.flush().await.is_err() {
+        if !matches!(tokio::time::timeout(Duration::from_secs(2), async {
+            stream.write_all(b"AT+CFUN=1,1\r\n").await?;
+            stream.flush().await
+        }).await, Ok(Ok(()))) {
             return false;
         }
         let mut buf = [0u8; 256];
@@ -3000,11 +3006,12 @@ impl Modem {
         // An open USSD dialogue can keep the module on 2G; close it before switching back.
         let _ = self.send_command("AT+CUSD=2\r\n").await;
         let mode_restored = self.restore_nwscanmode(restore).await;
-        // Prefer 4G; SIMs without a 4G plan only come back on CREG.
+        // Prefer 4G; SIMs without a 4G plan only come back on CREG. The module keeps registering
+        // after this, so the wait is short: it only holds the port's USSD slot.
         let restored = if mode_restored {
-            match self.wait_registered(&[true], Duration::from_secs(45)).await {
+            match self.wait_registered(&[true], Duration::from_secs(20)).await {
                 Some(eps) => Some(eps),
-                None => self.wait_registered(&[false], Duration::from_secs(15)).await,
+                None => self.wait_registered(&[false], Duration::from_secs(5)).await,
             }
         } else {
             None
@@ -4640,7 +4647,7 @@ mod tests {
 /// Decode a UCS2 hex string (e.g. "00410042" → "AB").
 /// Parse `+CUSD: <m>[,"<str>"[,<dcs>]]`; the text may contain commas.
 /// Network USSD replies arrive within 10 s when they come at all.
-const USSD_REPLY_SECS: u64 = 30;
+const USSD_REPLY_SECS: u64 = 15;
 /// Pause after GSM registration so the location update completes before the request.
 const USSD_SETTLE_SECS: u64 = 5;
 const USSD_ATTEMPTS_ON_2G: u32 = 2;

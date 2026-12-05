@@ -845,6 +845,8 @@ impl ModemManager {
         let mut last_auto_reset: Option<Instant> = None;
         let mut auto_resets: u8 = 0;
         let mut last_init_error = String::new();
+        let mut repeat_count: u32 = 0;
+        let mut last_repeat_report = Instant::now();
 
         loop {
             // If the port is no longer in the unavailable list, this worker is done.
@@ -867,7 +869,9 @@ impl ModemManager {
                 let port_lock = self.port_open_lock(&com_port).await;
                 let _port_open_guard = port_lock.lock().await;
                 let _permit = self.probe_semaphore.acquire().await;
-                Modem::quick_probe_port(&com_port, baud_rate).await
+                tokio::time::timeout(Duration::from_secs(10), Modem::quick_probe_port(&com_port, baud_rate))
+                    .await
+                    .unwrap_or(false)
             };
             if !present {
                 probe_miss_streak = probe_miss_streak.saturating_add(1);
@@ -1097,10 +1101,20 @@ impl ModemManager {
                     }
                     let repeated = e_raw == last_init_error;
                     if repeated {
-                        log::debug!("Port {} quick probe passed but full init failed again: {}", com_port, e_raw);
+                        repeat_count += 1;
+                        // Empty slots repeat SIM_REMOVED for ever; other repeats mean a stuck module.
+                        if !e_raw.contains("SIM_REMOVED") && last_repeat_report.elapsed() >= Duration::from_secs(600) {
+                            log::warn!("Port {} still failing full init ({} times since the first failure, auto resets {}/{}): {}",
+                                com_port, repeat_count, auto_resets, AUTO_RESET_MAX, e_raw);
+                            last_repeat_report = Instant::now();
+                        } else {
+                            log::debug!("Port {} quick probe passed but full init failed again: {}", com_port, e_raw);
+                        }
                     } else {
                         log::warn!("Port {} quick probe passed but full init failed: {}", com_port, e_raw);
                         last_init_error = e_raw.clone();
+                        repeat_count = 1;
+                        last_repeat_report = Instant::now();
                     }
                     let e_text = e_raw.to_ascii_lowercase();
                     let stuck = (e_raw.contains("SIM_REMOVED") && e_raw.contains("CME ERROR: 10")
@@ -1121,7 +1135,9 @@ impl ModemManager {
                         let sent = {
                             let port_lock = self.port_open_lock(&com_port).await;
                             let _port_open_guard = port_lock.lock().await;
-                            Modem::send_reset_on_port(&com_port, baud_rate).await
+                            tokio::time::timeout(Duration::from_secs(10), Modem::send_reset_on_port(&com_port, baud_rate))
+                                .await
+                                .unwrap_or(false)
                         };
                         last_auto_reset = Some(Instant::now());
                         stuck_since = None;

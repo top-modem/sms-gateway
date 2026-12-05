@@ -675,6 +675,20 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                     // uploading it under this item would hand the code to the wrong order.
                                     mark_task_processed = false;
                                     log::info!("[火狐狸轮询 {}] 最新短信属于其他项目，不按 Item_ID {} 上传 - 号码: {}, 短信: {}", tag, item_id, phone_num, sms.message);
+                                    // This poll read the SMS off the module, so the normal incoming upload never
+                                    // saw it: route it like a received SMS (to the platform waiting for its item).
+                                    if !sms.uploaded_to_platform && sms.platform_response.is_none() {
+                                        if let Some(modem) = modem_manager.get_modem(&sim_id).await {
+                                            let received = db::ModemSMS {
+                                                contact: sms.contact_id.clone(),
+                                                timestamp: sms.timestamp,
+                                                message: sms.message.clone(),
+                                                send: false,
+                                                sim_id: sim_id.clone(),
+                                            };
+                                            modem.upload_incoming_sms(std::slice::from_ref(&received)).await;
+                                        }
+                                    }
                                 }
                                 Ok(Some(sms)) => {
                                     let upload_content = db::build_upload_sms_content(&item_id, &sms.message)

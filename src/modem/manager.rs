@@ -106,6 +106,8 @@ pub struct ModemManager {
     no_sim_ports: RwLock<HashSet<String>>,
     transcribe_config: RwLock<Option<Arc<TranscribeConfig>>>,
     sse_manager: RwLock<Option<Arc<SseManager>>>,
+    /// Ports whose command queue is full while the module sends nothing, since when.
+    wedged_since: RwLock<HashMap<String, Instant>>,
     restart_statuses: RwLock<HashMap<String, RestartStatus>>,
 }
 
@@ -149,6 +151,9 @@ pub struct PortRuntimeSnapshot {
 }
 
 const SIM_PROBE_FAILURE_THRESHOLD: u8 = 3;
+/// A module that sent nothing for this long while its queue is full counts as wedged.
+const WEDGED_SILENCE: Duration = Duration::from_secs(60);
+const WEDGED_RESTART_AFTER: Duration = Duration::from_secs(120);
 const SIM_DEMOTION_COOLDOWN_SECS: u64 = 20;
 
 #[cfg(test)]
@@ -1105,7 +1110,10 @@ impl ModemManager {
                         self.set_port_has_sim(&com_port, false).await;
                     }
                     let repeated = e_raw == last_init_error;
-                    if repeated {
+                    if e_raw.contains("拒绝访问") || e_raw.to_ascii_lowercase().contains("access is denied") {
+                        // Alternates with the real error on slow-release ports; not worth a warning each time.
+                        log::debug!("Port {} full init could not open the port yet: {}", com_port, e_raw);
+                    } else if repeated {
                         repeat_count += 1;
                         // Empty slots repeat SIM_REMOVED for ever; other repeats mean a stuck module.
                         if !e_raw.contains("SIM_REMOVED") && last_repeat_report.elapsed() >= Duration::from_secs(600) {
@@ -1347,6 +1355,7 @@ impl ModemManager {
             restart_statuses: RwLock::new(HashMap::new()),
             transcribe_config: RwLock::new(TranscribeConfig::from_settings(&config.settings)),
             sse_manager: RwLock::new(None),
+            wedged_since: RwLock::new(HashMap::new()),
         }
     }
 
@@ -2476,6 +2485,24 @@ impl ModemManager {
                             "SIM probe on {} stayed active: command queue is busy (was {}, status={:?}, status_err={:?})",
                             modem.com_port, iccid, status, status_error
                         );
+                        // Busy is fine while the module answers; a queue that stays full while the
+                        // module sends nothing at all never recovers on its own (local: 5 ports for 7+ min).
+                        let silent = modem.silent_for();
+                        let wedged_for = {
+                            let mut wedged = mgr.wedged_since.write().await;
+                            if silent >= WEDGED_SILENCE {
+                                wedged.entry(modem.com_port.clone()).or_insert_with(Instant::now).elapsed()
+                            } else {
+                                wedged.remove(&modem.com_port);
+                                Duration::ZERO
+                            }
+                        };
+                        if wedged_for >= WEDGED_RESTART_AFTER {
+                            mgr.wedged_since.write().await.remove(&modem.com_port);
+                            log::warn!("[auto-recover {}] command queue full and module silent for {} s; restarting the module",
+                                modem.com_port, silent.as_secs());
+                            mgr.clone().restart_port_in_background(&modem.com_port).await;
+                        }
                         return ProbeOutcome::TransientIssue {
                             iccid,
                             com_port: modem.com_port.clone(),

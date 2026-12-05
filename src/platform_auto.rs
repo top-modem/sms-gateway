@@ -346,7 +346,7 @@ async fn upload_ready_numbers(
         .filter(|(_, platform)| platform == account.platform.id())
         .map(|(sim_id, _)| sim_id)
         .collect();
-    let mut by_country: HashMap<String, Vec<SimCard>> = HashMap::new();
+    let mut candidates: Vec<(String, SimCard)> = Vec::new();
     for sim_id in mm.get_sim_ids().await {
         if uploaded.contains(&sim_id) {
             continue;
@@ -365,12 +365,21 @@ async fn upload_ready_numbers(
         } else {
             settings.country_id.trim().to_string()
         };
-        let registered = matches!(
-            mm.check_network_registration(&sim_id).await,
-            Ok(Some(status)) if matches!(status.status_code().trim(), "1" | "5")
-        );
+        candidates.push((country, card.clone()));
+    }
+    // All at once with a short limit: one sequential check per SIM let a few wedged ports
+    // hold back the whole upload for minutes (local test: 100 s per platform).
+    let checks = candidates.iter().map(|(_, card)| async move {
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), mm.check_network_registration(&card.id)).await,
+            Ok(Ok(Some(status))) if matches!(status.status_code().trim(), "1" | "5")
+        )
+    });
+    let registered = futures::future::join_all(checks).await;
+    let mut by_country: HashMap<String, Vec<SimCard>> = HashMap::new();
+    for ((country, card), registered) in candidates.into_iter().zip(registered) {
         if registered {
-            by_country.entry(country).or_default().push(card.clone());
+            by_country.entry(country).or_default().push(card);
         }
     }
     for (country, cards) in by_country {

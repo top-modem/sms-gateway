@@ -1395,6 +1395,11 @@ impl Modem {
         !(upper.contains("ERROR") && !upper.contains("OK"))
     }
 
+    /// How long the module has sent no byte at all.
+    pub fn silent_for(&self) -> Duration {
+        self.last_rx.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).elapsed()
+    }
+
     /// True while this modem still has AT commands queued or executing.
     /// A busy queue is a live port, not a USB unplug.
     pub fn commands_pending(&self) -> bool {

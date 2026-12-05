@@ -31,7 +31,8 @@
   async function fetchMessages(tab) {
     loading = true;
     try {
-      const res = await apiClient.getSmsByDirection(tab);
+      // Server-side: the newest 100 SMS of all SIMs often hold none of the selected SIM's.
+      const res = await apiClient.getSmsByDirection(tab, 1, 100, filterSimId);
       messages = res.data?.data ?? [];
     } catch (e) {
       console.error("Failed to load messages:", e);

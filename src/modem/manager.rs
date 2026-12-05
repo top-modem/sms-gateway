@@ -4391,8 +4391,7 @@ impl ModemManager {
                             let voice_port = crate::transcribe::VoiceOtpSettings::load().await
                                 .is_ok_and(|settings| settings.handles(&modem.com_port));
                             let call_mode = match waiting {
-                                super::flash_call::WaitingFor::WhatsApp => super::voice_otp::CallMode::VoiceOtp,
-                                super::flash_call::WaitingFor::OtherApp => super::voice_otp::CallMode::SpokenCode,
+                                super::flash_call::WaitingFor::WhatsApp | super::flash_call::WaitingFor::OtherApp => super::voice_otp::CallMode::VoiceOtp,
                                 _ => super::voice_otp::CallMode::TranscribeOnly,
                             };
                             if voice_port {

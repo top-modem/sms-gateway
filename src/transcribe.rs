@@ -424,6 +424,17 @@ mod voice_otp_tests {
     }
 
     #[test]
+    fn uk_whatsapp_prompts_name_the_key() {
+        for (prompt, key) in [
+            ("Whats验证码，请按七荣耀接收。Whats up验证码请按7。", '7'),
+            ("Whats app验码，请按4主要接收。Whats app请按4。", '4'),
+            ("Whats up, 验证码请按零主要接收。Whats up验证码请按0。", '0'),
+        ] {
+            assert_eq!(parse_voice_prompt(prompt, 6).unwrap(), VoicePrompt::PressDigit(key), "{}", prompt);
+        }
+    }
+
+    #[test]
     fn voice_otp_recognises_the_instructions_heard_in_the_user_prompt_clip() {
         // Aliyun results for the first 4-5 s of a real WhatsApp prompt.
         for text in ["接收wifi验证码按一。", "接收whaup验证码，按一主客。", "接收whaup验证码，按一点要支收。"] {

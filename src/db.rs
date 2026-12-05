@@ -512,9 +512,11 @@ impl Sms {
         Ok(sms_list)
     }
 
-    /// Paginated inbox (send=false) or sent (send=true) view, with contact name resolved.
+    /// Paginated inbox (send=false) or sent (send=true) view, with contact name resolved;
+    /// `sim_id` limits it to one SIM.
     pub async fn paginate_by_direction(
         send: bool,
+        sim_id: Option<&str>,
         page: u32,
         per_page: u32,
     ) -> Result<(Vec<SmsRow>, i64)> {
@@ -531,19 +533,23 @@ impl Sms {
                    s.timestamp, s.message, s.sim_id, s.send, s.status
             FROM sms s
             LEFT JOIN contacts c ON s.contact_id = c.id
-            WHERE s.send = ?
+            WHERE s.send = ? AND (? IS NULL OR s.sim_id = ?)
             ORDER BY s.timestamp DESC, s.id DESC
             LIMIT ? OFFSET ?
             "#,
         )
         .bind(send)
+        .bind(sim_id)
+        .bind(sim_id)
         .bind(per_page as i64)
         .bind(offset as i64)
         .fetch_all(pool)
         .await?;
 
-        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sms WHERE send = ?")
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sms WHERE send = ? AND (? IS NULL OR sim_id = ?)")
             .bind(send)
+            .bind(sim_id)
+            .bind(sim_id)
             .fetch_one(pool)
             .await?;
 

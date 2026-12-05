@@ -224,16 +224,17 @@ async fn process_retry_queue() -> anyhow::Result<()> {
                 .flatten()
         };
 
-        let upload_content = if let Some(ref id) = item_id {
-            db::build_upload_sms_content(id, &item.message).await.unwrap_or_else(|e| {
+        let upload_content = match item_id {
+            // UK: "[Instagram] Yahoo: …" was retried under an Instagram order.
+            Some(ref id) if db::message_names_other_item(std::slice::from_ref(id), &item.message).await.unwrap_or(false) => item.message.clone(),
+            Some(ref id) => db::build_upload_sms_content(id, &item.message).await.unwrap_or_else(|e| {
                 error!(
                     "[Firefox Upload Retry] Failed to build upload content for SMS {}: {}, using original",
                     item.sms_id, e
                 );
                 item.message.clone()
-            })
-        } else {
-            item.message.clone()
+            }),
+            None => item.message.clone(),
         };
 
         match firefox_api::upload_sms(

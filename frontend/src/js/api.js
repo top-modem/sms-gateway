@@ -71,8 +71,10 @@ class ApiClient {
      * @param {number} page
      * @param {number} perPage
      */
-    async getSmsByDirection(direction, page = 1, perPage = 100) {
-        return FetchApi.get('/api/sms', { direction, page, per_page: perPage });
+    async getSmsByDirection(direction, page = 1, perPage = 100, simId = null) {
+        const query = { direction, page, per_page: perPage };
+        if (simId) query.sim_id = simId;
+        return FetchApi.get('/api/sms', query);
     }
 
     /** Delete one SMS; optional scope prevents deleting a row from another SIM/phone. */

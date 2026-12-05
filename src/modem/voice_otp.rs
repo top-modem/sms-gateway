@@ -418,10 +418,9 @@ async fn run(
 /// How an answered call on a voice OTP port is handled, from what the platform waits for.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum CallMode {
-    /// WhatsApp: press the key the IVR names, then read the code.
+    /// The platform waits for the number: press the key the IVR names (WhatsApp) or read the
+    /// code it speaks. WhatsApp also calls numbers awaited for other items (UK: Instagram).
     VoiceOtp,
-    /// Another app the platform waits for: read the spoken code and upload it, no key press.
-    SpokenCode,
     /// Not on the waiting list: transcribe only.
     TranscribeOnly,
 }
@@ -516,8 +515,6 @@ pub(super) async fn maybe_start(
         let mut progress = VoiceOtpProgress { provider: "aliyun".into(), ..Default::default() };
         let outcome = match mode {
             CallMode::VoiceOtp => run(&io, &settings, &mut progress, &mut cancellation, &prompt_file, &code_file).await,
-            CallMode::SpokenCode => listen(&io, &settings, &mut progress, &mut cancellation, &code_file,
-                Duration::from_secs(settings.code_seconds), true).await,
             CallMode::TranscribeOnly => listen(&io, &settings, &mut progress, &mut cancellation, &prompt_file,
                 LISTEN_ONLY, false).await,
         };

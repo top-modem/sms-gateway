@@ -381,7 +381,7 @@ pub async fn sms_exchange(mm: Arc<ModemManager>, task: TaskHandle) {
 /// Ports switch radio mode independently, so several can run at once.
 const NUMBER_LOOKUP_CONCURRENCY: usize = 8;
 /// Fewer USSD requests at a time: replies stopped coming when 8 ports asked at once for minutes.
-const USSD_CONCURRENCY: usize = 4;
+const USSD_CONCURRENCY: usize = 5;
 
 /// Run `lookup` for every SIM without a phone number (only `com_ports` when given), saving any number it returns.
 /// With `finish` false the task stays running for a caller that runs further rounds.
@@ -487,6 +487,7 @@ async fn ussd_auto(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_port
         t.results.clear();
     }
     let mut failures: HashMap<String, (u32, std::time::Instant)> = HashMap::new();
+    let mut rebooted: HashSet<String> = HashSet::new();
     let mut in_flight: HashSet<String> = HashSet::new();
     let mut running: tokio::task::JoinSet<(SimInfo, Result<String, String>)> = tokio::task::JoinSet::new();
     let mut waiting = 0;
@@ -537,7 +538,7 @@ async fn ussd_auto(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_port
         let Some((info, outcome)) = finished else { continue };
         in_flight.remove(&info.sim_id);
         task.write().await.busy_ports.remove(&info.com_port.to_ascii_uppercase());
-        let (phone_number, status, message) = match outcome {
+        let (phone_number, status, mut message) = match outcome {
             Ok(phone) => match write_phone_number(&mm, &info.sim_id, &phone).await {
                 Ok(()) => (Some(phone), PhoneResultStatus::Success, "已获取并保存号码".to_string()),
                 Err(e) => (Some(phone), PhoneResultStatus::Failed, format!("获取到号码但保存失败: {}", e)),
@@ -549,6 +550,13 @@ async fn ussd_auto(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_port
         } else {
             let entry = failures.entry(info.sim_id.clone()).or_insert((0, std::time::Instant::now()));
             *entry = (entry.0 + 1, std::time::Instant::now());
+            // A SIM inserted while the module was running gets no USSD reply until the module
+            // reboots (UK log: 9 such SIMs answered right after a port restart).
+            if message.contains("No USSD reply") && rebooted.insert(info.sim_id.clone())
+                && mm.clone().restart_port_in_background(&info.com_port).await
+            {
+                message.push_str("；已自动重启模块，稍后重试");
+            }
         }
         log::info!("[ussd] {} {:?}: number={:?} {}", info.com_port, status, phone_number, message);
         let mut t = task.write().await;

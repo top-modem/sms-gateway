@@ -1791,8 +1791,47 @@ async fn phone_numbers_ussd(
     if !claim_phone_number_task(&task, "ussd").await {
         return (StatusCode::CONFLICT, Json(json!({"error": "Another phone-number task is running"}))).into_response();
     }
+    if payload.auto && payload.com_ports.is_empty() {
+        save_ussd_auto(true, &code).await;
+    }
     tokio::spawn(ussd_batch(mm, task, code, payload.com_ports, payload.auto));
     (StatusCode::ACCEPTED, Json(json!({"status": "started"}))).into_response()
+}
+
+/// Auto USSD over all ports survives restarts until the operator stops it.
+const USSD_AUTO_SETTING: &str = "ussd_auto";
+static USSD_AUTO_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+async fn save_ussd_auto(enabled: bool, code: &str) {
+    USSD_AUTO_ACTIVE.store(enabled, std::sync::atomic::Ordering::SeqCst);
+    let value = json!({ "enabled": enabled, "code": code }).to_string();
+    if let Err(error) = crate::db::AppSetting::set(USSD_AUTO_SETTING, Some(&value)).await {
+        log::warn!("[ussd] cannot save the auto USSD setting: {}", error);
+    }
+}
+
+/// Starts auto USSD (default `*#100#`) once the ports are up, unless the operator stopped it
+/// last time, so new SIMs get their number without opening the USSD page.
+pub async fn start_ussd_auto_on_launch(mm: ModemManagerRef) {
+    let saved: serde_json::Value = crate::db::AppSetting::get(USSD_AUTO_SETTING).await.ok().flatten()
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_else(|| json!({ "enabled": true, "code": "*#100#" }));
+    if !saved["enabled"].as_bool().unwrap_or(true) {
+        log::info!("[ussd] auto USSD was stopped by the operator; not starting it");
+        return;
+    }
+    let code = saved["code"].as_str().unwrap_or("*#100#").to_string();
+    while !mm.is_initialization_complete().await {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    let task = get_phone_number_task().clone();
+    if !claim_phone_number_task(&task, "ussd").await {
+        log::info!("[ussd] another phone-number task is running; auto USSD not started");
+        return;
+    }
+    USSD_AUTO_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+    log::info!("[ussd] auto USSD {} started at launch", code);
+    ussd_batch(mm, task, code, Vec::new(), true).await;
 }
 
 async fn phone_numbers_cancel() -> Response {
@@ -1801,6 +1840,10 @@ async fn phone_numbers_cancel() -> Response {
         task.cancel_requested = true;
         task.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         task.current = "正在停止：等待进行中的端口完成并恢复网络".to_string();
+        if task.task_type == "ussd" && USSD_AUTO_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+            drop(task);
+            save_ussd_auto(false, "*#100#").await;
+        }
     }
     (StatusCode::OK, Json(json!({"status": "stopping"}))).into_response()
 }

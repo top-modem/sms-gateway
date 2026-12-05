@@ -105,6 +105,7 @@ pub struct ModemManager {
     /// Ports whose modem answers but `AT+CPIN?` is not READY: no usable SIM in them.
     no_sim_ports: RwLock<HashSet<String>>,
     transcribe_config: RwLock<Option<Arc<TranscribeConfig>>>,
+    sse_manager: RwLock<Option<Arc<SseManager>>>,
     restart_statuses: RwLock<HashMap<String, RestartStatus>>,
 }
 
@@ -847,6 +848,8 @@ impl ModemManager {
         let mut last_init_error = String::new();
         let mut repeat_count: u32 = 0;
         let mut last_repeat_report = Instant::now();
+        let mut skip_next_probe = false;
+        let mut denied_streak: u32 = 0;
 
         loop {
             // If the port is no longer in the unavailable list, this worker is done.
@@ -865,7 +868,9 @@ impl ModemManager {
 
             // Quick probe: empty ports fail fast. Acquire the shared probe semaphore
             // so a large number of unavailable ports cannot overwhelm the USB hub.
-            let present = {
+            let present = if std::mem::take(&mut skip_next_probe) {
+                true
+            } else {
                 let port_lock = self.port_open_lock(&com_port).await;
                 let _port_open_guard = port_lock.lock().await;
                 let _permit = self.probe_semaphore.acquire().await;
@@ -1117,6 +1122,9 @@ impl ModemManager {
                         last_repeat_report = Instant::now();
                     }
                     let e_text = e_raw.to_ascii_lowercase();
+                    if !(permission_denied || e_text.contains("access is denied") || e_text.contains("permission denied") || e_raw.contains("拒绝访问")) {
+                        denied_streak = 0;
+                    }
                     let stuck = (e_raw.contains("SIM_REMOVED") && e_raw.contains("CME ERROR: 10")
                             && self.get_last_known_sim_card_for_port(&com_port).await.is_some())
                         || e_raw.contains("Modem initialization timed out")
@@ -1202,7 +1210,11 @@ impl ModemManager {
                     {
                         self.set_port_module_connected(&com_port, true).await;
                         consecutive_init_failures = 0;
-                        tokio::time::sleep(WINDOWS_PORT_REOPEN_SETTLE).await;
+                        // Some modules release a closed handle slowly: the quick probe's own handle
+                        // kept the full init out (UK: 9 ports looped on access denied for minutes).
+                        denied_streak = denied_streak.saturating_add(1);
+                        skip_next_probe = true;
+                        tokio::time::sleep(Duration::from_secs((2u64 << denied_streak.min(3)).min(10))).await;
                         continue;
                     }
                     self.manual_restarting_ports.write().await.remove(&com_port);
@@ -1334,6 +1346,7 @@ impl ModemManager {
             no_sim_ports: RwLock::new(HashSet::new()),
             restart_statuses: RwLock::new(HashMap::new()),
             transcribe_config: RwLock::new(TranscribeConfig::from_settings(&config.settings)),
+            sse_manager: RwLock::new(None),
         }
     }
 
@@ -3389,6 +3402,18 @@ impl ModemManager {
         }
     }
 
+    /// Same as the operator restart, for internal callers (e.g. USSD on a hot-inserted SIM).
+    pub async fn restart_port_in_background(self: Arc<Self>, com_port: &str) -> bool {
+        let Some(sse) = self.sse_manager.read().await.clone() else { return false };
+        if self.restart_block_reason(com_port).await.is_some() {
+            return false;
+        }
+        let transcribe_cfg = self.transcribe_config.read().await.clone();
+        self.manual_restarting_ports_insert(com_port).await;
+        tokio::spawn(self.clone().manual_restart_port(com_port.to_string(), sse, transcribe_cfg));
+        true
+    }
+
     /// Operator restart: reset the module (AT+CFUN=1,1), wait until it has
     /// actually rebooted, then re-initialise the port and report the outcome.
     pub async fn manual_restart_port(
@@ -4187,6 +4212,7 @@ impl ModemManager {
         transcribe_cfg: Option<Arc<TranscribeConfig>>,
     ) {
         *self.transcribe_config.write().await = transcribe_cfg.clone();
+        *self.sse_manager.write().await = Some(sse_manager.clone());
         let entries: Vec<(String, String, Arc<Modem>)> = {
             let modems = self.modems.read().await;
             let mut v = Vec::with_capacity(modems.len());

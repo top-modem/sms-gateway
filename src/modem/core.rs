@@ -1682,6 +1682,20 @@ impl Modem {
             log::warn!("[{}] Skipping SMS upload: SIM card has no phone number", sim_id);
             return;
         };
+        // The module can hand back an SMS that was already read (failed delete); uploading it
+        // again only earns 重复验证码 and a retry loop (UK: one code re-sent for 20 min).
+        let mut fresh = Vec::new();
+        for sms in sms_list {
+            if !sms.send && crate::db::Sms::was_uploaded(&sim_id, &sms.message).await.unwrap_or(false) {
+                log::info!("[{}] SMS already accepted by a platform; not uploading it again: {:?}", sim_id, sms.message);
+            } else {
+                fresh.push(sms.clone());
+            }
+        }
+        if fresh.iter().all(|sms| sms.send) {
+            return;
+        }
+        let sms_list = &fresh[..];
         let uploads = crate::db::sim_platforms(&sim_id).await.unwrap_or_else(|e| {
             log::warn!("[{}] Failed to read platform uploads: {}", sim_id, e);
             Vec::new()
@@ -3251,10 +3265,21 @@ impl Modem {
         {
             return Err(io::Error::other("Cannot finalize audio for a changed call or SIM"));
         }
-        let guard = self.command_lock.lock().await;
-        let calls = self.send_command_exclusive("AT+CLCC\r\n", &guard).await?;
-        if !calls.contains("OK\r\n") || calls.lines().any(|line| line.trim().starts_with("+CLCC:")) {
-            return Err(io::Error::other("A new call prevents finalizing the ended call recording"));
+        let mut guard = self.command_lock.lock().await;
+        // Right after the far end hangs up, AT+CLCC can still list the call for a moment.
+        let mut attempt = 0;
+        loop {
+            let calls = self.send_command_exclusive("AT+CLCC\r\n", &guard).await?;
+            if calls.contains("OK\r\n") && !calls.lines().any(|line| line.trim().starts_with("+CLCC:")) {
+                break;
+            }
+            attempt += 1;
+            if attempt >= 6 {
+                return Err(io::Error::other("A new call prevents finalizing the ended call recording"));
+            }
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            guard = self.command_lock.lock().await;
         }
         self.restore_voice_microphone_locked(call_id, &guard).await;
         let response = self.send_command_exclusive("AT+QAUDRD=0\r\n", &guard).await?;

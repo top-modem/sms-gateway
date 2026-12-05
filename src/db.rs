@@ -778,6 +778,19 @@ impl Sms {
     }
 
     /// Find SMS records that were recently inserted for a SIM card
+    /// Whether this SIM's same incoming text was accepted by a platform in the last hour.
+    pub async fn was_uploaded(sim_id: &str, message: &str) -> Result<bool> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM sms WHERE sim_id = ? AND message = ? AND send = 0 AND uploaded_to_platform = 1
+               AND platform_uploaded_at >= datetime('now', '-60 minutes') LIMIT 1",
+        )
+        .bind(sim_id)
+        .bind(message)
+        .fetch_optional(get_pool()?)
+        .await?;
+        Ok(found.is_some())
+    }
+
     /// Received SMS of the last `minutes` that never reached a platform (e.g. the number was
     /// still unknown), oldest first.
     pub async fn find_recent_unuploaded(sim_id: &str, minutes: i64) -> Result<Vec<ModemSMS>> {

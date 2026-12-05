@@ -340,6 +340,9 @@ pub fn is_unretryable_platform_rejection(resp: &ApiResponse) -> bool {
         || reason.contains("丢弃纯数字")
         // The order already got its code or was released: a retry can never succeed.
         || reason.contains("已回码或释放")
+        // The platform already has this code.
+        || reason.contains("重复验证码")
+        || reason.contains("验证码重复")
         || reason.to_ascii_lowercase().contains("keyword")
 }
 

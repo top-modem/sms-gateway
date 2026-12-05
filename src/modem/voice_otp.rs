@@ -336,23 +336,37 @@ async fn run(
         Ok(instruction) => instruction,
         Err(error) if !remote_ended && !asks_for_key(progress.prompt_transcript.as_deref()) && io.active().await.is_ok() => {
             // Some IVRs (e.g. Viber) read the code instead of naming a key: record the repeat and read it.
-            state(io, progress, "recording_code").await?;
-            io.record(code_file).await?;
-            match cancellable(async { tokio::time::sleep(Duration::from_secs(settings.code_seconds)).await; Ok(()) }, cancel, deadline).await {
-                Ok(()) => {
-                    io.stop().await?;
-                    state(io, progress, "hanging_up").await?;
-                    io.hangup().await?;
+            let prompt_digits = spoken_code(progress.prompt_transcript.as_deref().unwrap_or(""), settings.otp_length);
+            let code_text = async {
+                state(io, progress, "recording_code").await?;
+                io.record(code_file).await?;
+                match cancellable(async { tokio::time::sleep(Duration::from_secs(settings.code_seconds)).await; Ok(()) }, cancel, deadline).await {
+                    Ok(()) => {
+                        io.stop().await?;
+                        state(io, progress, "hanging_up").await?;
+                        io.hangup().await?;
+                    }
+                    Err(error) if error.is::<RemoteCallEnded>() => io.finish_remote_recording().await?,
+                    Err(error) => return Err(error),
                 }
-                Err(error) if error.is::<RemoteCallEnded>() => io.finish_remote_recording().await?,
-                Err(error) => return Err(error),
-            }
-            state(io, progress, "downloading_code").await?;
-            let code_audio = io.download(code_file).await?;
-            io.save_audio(&code_audio, false).await?;
-            state(io, progress, "transcribing_code").await?;
-            let code_text = survives_hangup(io.transcribe(&code_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
-            progress.code_transcript = Some(code_text.clone());
+                state(io, progress, "downloading_code").await?;
+                let code_audio = io.download(code_file).await?;
+                io.save_audio(&code_audio, false).await?;
+                state(io, progress, "transcribing_code").await?;
+                survives_hangup(io.transcribe(&code_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await
+            }.await;
+            let code_text = match (code_text, prompt_digits) {
+                (Ok(text), _) => text,
+                (Err(error), _) if error.is::<VoiceCancelled>() => return Err(error),
+                // UK Viber: the caller hung up during the repeat and the recording could not be
+                // finalised, while the prompt already held the code ("six six zero, seven five").
+                (Err(error), Ok(_)) => {
+                    log::warn!("Voice code repeat unavailable ({:#}); using the code read in the prompt", error);
+                    String::new()
+                }
+                (Err(error), Err(_)) => return Err(error),
+            };
+            progress.code_transcript = Some(code_text.clone()).filter(|text| !text.is_empty());
             let both = format!("{} {}", progress.prompt_transcript.as_deref().unwrap_or(""), code_text);
             let otp = spoken_code(&code_text, settings.otp_length).or_else(|_| spoken_code(&both, settings.otp_length))
                 .with_context(|| format!("No press instruction ({}) and no spoken code", error))?;

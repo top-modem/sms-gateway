@@ -424,6 +424,12 @@ mod voice_otp_tests {
     }
 
     #[test]
+    fn viber_reads_the_code_and_its_repeat() {
+        let prompt = "Please enter your interactivity code six six zero, seven five two. I repeat, six six zero, seven five two.";
+        assert_eq!(parse_voice_prompt(prompt, 6).unwrap(), VoicePrompt::DirectOtp("660752".into()));
+    }
+
+    #[test]
     fn uk_whatsapp_prompts_name_the_key() {
         for (prompt, key) in [
             ("Whats验证码，请按七荣耀接收。Whats up验证码请按7。", '7'),

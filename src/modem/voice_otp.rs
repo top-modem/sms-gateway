@@ -212,6 +212,8 @@ async fn survives_hangup<Output>(
 /// instruction lasts about 4 s, so it is recognised on its own before later slices.
 const FIRST_PROMPT_SEGMENT: Duration = Duration::from_millis(4500);
 const PROMPT_SEGMENT: Duration = Duration::from_secs(3);
+/// Longest wait for an IVR that reads its code and its repeat (Viber hung up after 18 s).
+const SPOKEN_CODE_LISTEN: Duration = Duration::from_secs(25);
 
 fn prompt_segment_file(prompt_file: &str, index: usize) -> String {
     if index == 0 { return prompt_file.to_string(); }
@@ -256,7 +258,8 @@ async fn run(
     io.active().await?;
     io.prepare_audio().await?;
     state(io, progress, "recording_prompt").await?;
-    let listen_until = Instant::now() + Duration::from_secs(settings.prompt_seconds);
+    let answered = Instant::now();
+    let mut listen_until = answered + Duration::from_secs(settings.prompt_seconds);
     let mut segment_index = 0;
     let mut segment = prompt_segment_file(prompt_file, 0);
     let mut segment_started = Instant::now();
@@ -309,6 +312,11 @@ async fn run(
                     record_prompt_readings(progress, &text);
                     early_digit = Some(digit);
                     break;
+                }
+                // An IVR that reads the code (Viber: 8 s in it was still at the 5th digit) is
+                // recorded in one piece until it hangs up; key prompts are found in the first slices.
+                if !asks_for_key(Some(&text)) {
+                    listen_until = listen_until.max(answered + SPOKEN_CODE_LISTEN);
                 }
             }
             Err(error) if error.is::<VoiceCancelled>() => return Err(error),

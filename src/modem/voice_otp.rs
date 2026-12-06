@@ -208,10 +208,14 @@ async fn survives_hangup<Output>(
     }
 }
 
-/// The IVR hangs up about 15 s after answering when no key is pressed. Its first
-/// instruction lasts about 4 s, so it is recognised on its own before later slices.
-const FIRST_PROMPT_SEGMENT: Duration = Duration::from_millis(4500);
+/// The IVR hangs up about 15 s after answering when no key is pressed (UK mobile-number callers:
+/// about 10 s). Its first instruction lasts 4–5 s ("要接收WhatsApp验证码，请按一"; 4.5 s cut it
+/// before the digit), so it is recognised on its own before later slices.
+const FIRST_PROMPT_SEGMENT: Duration = Duration::from_millis(5000);
 const PROMPT_SEGMENT: Duration = Duration::from_secs(3);
+/// Next slice when the last one ended on "请按" before the digit: some IVRs hang up about 10 s
+/// after answering (UK 08:57: key 1 sent at 10.1 s, hang-up 0.5 s later).
+const CUT_KEY_SEGMENT: Duration = Duration::from_millis(1500);
 /// Longest wait for an IVR that reads its code and its repeat (Viber hung up after 18 s).
 const SPOKEN_CODE_LISTEN: Duration = Duration::from_secs(25);
 
@@ -267,8 +271,9 @@ async fn run(
     let mut prompt_audio = Vec::new();
     let mut remote_ended = false;
     let mut early_digit = None;
+    let mut next_slice = PROMPT_SEGMENT;
     loop {
-        let slice = if segment_index == 0 { FIRST_PROMPT_SEGMENT } else { PROMPT_SEGMENT };
+        let slice = if segment_index == 0 { FIRST_PROMPT_SEGMENT } else { next_slice };
         let wait = (segment_started + slice).min(listen_until).saturating_duration_since(Instant::now());
         match cancellable(async { tokio::time::sleep(wait).await; Ok(()) }, cancel, deadline).await {
             Ok(()) => io.stop().await?,
@@ -318,6 +323,7 @@ async fn run(
                 if !asks_for_key(Some(&text)) {
                     listen_until = listen_until.max(answered + SPOKEN_CODE_LISTEN);
                 }
+                next_slice = if key_digit_cut_off(&text) { CUT_KEY_SEGMENT } else { PROMPT_SEGMENT };
             }
             Err(error) if error.is::<VoiceCancelled>() => return Err(error),
             Err(error) => log::warn!("Partial voice prompt recognition failed: {:#}", error),
@@ -489,6 +495,12 @@ const LISTEN_ONLY: Duration = Duration::from_secs(10);
 fn asks_for_key(prompt: Option<&str>) -> bool {
     let prompt = prompt.unwrap_or("").to_lowercase();
     prompt.trim().is_empty() || prompt.contains("press") || prompt.contains('按')
+}
+
+/// "说起验证码，请按。": the slice ended between the instruction and its digit.
+fn key_digit_cut_off(text: &str) -> bool {
+    let tail = text.trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation() || "。，？！、".contains(c)).to_lowercase();
+    tail.ends_with('按') || tail.ends_with('岸') || tail.ends_with("press")
 }
 
 /// Spoken codes differ in length between apps; the configured length is preferred.
@@ -734,6 +746,9 @@ mod tests {
 
     #[test]
     fn voice_otp_is_uploaded_as_an_sms_naming_the_awaited_item() {
+        assert!(key_digit_cut_off("说起验证码，请按。"));
+        assert!(key_digit_cut_off("To receive your code, press"));
+        assert!(!key_digit_cut_off("WhatsApp验证码，请按1。"));
         assert_eq!(voice_otp_message(Some("WhatsApp"), "734606"), "WhatsApp voice code 734606");
         assert_eq!(voice_otp_message(None, "844889"), "Voice code 844889");
         let awaited = vec![("Instagram".to_string(), Some(6)), ("Ticketmaster".to_string(), Some(6)), ("Vinted".to_string(), Some(4))];

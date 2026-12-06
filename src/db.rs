@@ -2560,7 +2560,16 @@ impl ModemSMS {
 
         let contact_names = contact_names.iter().cloned().collect::<Vec<String>>();
 
-        // 查询已存在的联系人
+        // Write first: a transaction that reads before writing gets "database is locked" at once
+        // instead of waiting when another writer commits in between (UK: 1353 insert retries in 2.5 h).
+        for contact_name in contact_names.iter() {
+            sqlx::query("INSERT OR IGNORE INTO contacts (id, name) VALUES (?, ?)")
+                .bind(Uuid::new_v4().to_string())
+                .bind(contact_name)
+                .execute(&mut *transaction)
+                .await?;
+        }
+
         let mut query_builder = QueryBuilder::new("SELECT id, name FROM contacts WHERE name IN (");
 
         let mut separated = query_builder.separated(", ");
@@ -2571,7 +2580,7 @@ impl ModemSMS {
 
         let rows = query_builder.build().fetch_all(&mut *transaction).await?;
 
-        let mut contact_map: HashMap<String, String> = rows
+        let contact_map: HashMap<String, String> = rows
             .into_iter()
             .map(|row| {
                 let id: String = row.try_get(0).unwrap();
@@ -2580,25 +2589,6 @@ impl ModemSMS {
                 (name, id)
             })
             .collect();
-
-        // 插入新联系人
-        for contact_name in contact_names.iter() {
-            if !contact_map.contains_key(contact_name) {
-                let uuid = Uuid::new_v4().to_string();
-
-                sqlx::query(
-                    r#"
-                    INSERT INTO contacts (id, name) VALUES (?, ?)
-                    "#,
-                )
-                .bind(&uuid)
-                .bind(contact_name)
-                .execute(&mut *transaction)
-                .await?;
-
-                contact_map.insert(contact_name.clone(), uuid);
-            }
-        }
 
         for chunk in records.chunks(MAX_BATCH_SIZE) {
             let mut query_builder = QueryBuilder::new(

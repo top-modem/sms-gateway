@@ -18,6 +18,9 @@ pub(super) enum WaitingFor {
     WhatsApp,
     /// Another app that reads its code out in the call.
     OtherApp,
+    /// Viber and a voice-code app at once: answer, and use the caller number as the Viber code
+    /// only when the call carried no code (UK: a WhatsApp call was uploaded as a Viber flash call).
+    ViberOrVoice,
     Nothing,
 }
 
@@ -33,7 +36,8 @@ pub(super) fn classify(items: &[(String, String, Option<String>)]) -> WaitingFor
     if items.is_empty() {
         WaitingFor::Nothing
     } else if names(items, VIBER_ITEM_IDS, "viber") {
-        WaitingFor::Viber
+        let only_viber = items.iter().all(|item| names(std::slice::from_ref(item), VIBER_ITEM_IDS, "viber"));
+        if only_viber { WaitingFor::Viber } else { WaitingFor::ViberOrVoice }
     } else if names(items, WHATSAPP_ITEM_IDS, "whats") {
         WaitingFor::WhatsApp
     } else {
@@ -50,13 +54,33 @@ pub(super) async fn waiting_for(sim_id: &str) -> WaitingFor {
         }
     };
     let Some(phone) = phone else { return WaitingFor::Nothing };
-    match FirefoxPlatformItem::waiting_items_for_phone(&phone).await {
-        Ok(items) => classify(&items),
-        Err(error) => {
-            log::warn!("[{}] cannot read the platform waiting list for {}: {}", sim_id, phone, error);
-            WaitingFor::Nothing
+    classify(&waiting_items(&phone).await)
+}
+
+/// (platform, item_id, item_name) the platforms wait for on this number right now. The live
+/// waiting list decides: the local rows stay "fresh" for 60 s after an order ended (UK: a Vinted
+/// IVR call was taken for a Viber flash call of an order closed seconds before). The local rows
+/// are used only for a platform whose list cannot be read.
+pub(super) async fn waiting_items(phone: &str) -> Vec<(String, String, Option<String>)> {
+    let local = FirefoxPlatformItem::waiting_items_for_phone(phone).await.unwrap_or_else(|error| {
+        log::warn!("cannot read the platform waiting list for {}: {}", phone, error);
+        Vec::new()
+    });
+    let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(4)).build() else { return local };
+    let mut items = Vec::new();
+    for account in crate::platform::enabled_accounts().await {
+        let platform = account.platform.id();
+        match super::core::wait_list_items_for_phone(&client, &account, phone).await {
+            Some(rows) => {
+                for (item_id, _) in rows {
+                    let name = crate::db::item_name(platform, &item_id).await.ok().flatten();
+                    items.push((platform.to_string(), item_id, name));
+                }
+            }
+            None => items.extend(local.iter().filter(|(p, _, _)| p == platform).cloned()),
         }
     }
+    items
 }
 
 pub(super) fn viber_code(caller: &str) -> Option<String> {
@@ -113,6 +137,8 @@ mod tests {
         assert_eq!(classify(&[item("worldcode", "1049", None)]), WaitingFor::Viber);
         assert_eq!(classify(&[item("redline", "1064", None)]), WaitingFor::Viber);
         assert_eq!(classify(&[item("redline", "2000", Some("Viber（VB）"))]), WaitingFor::Viber);
+        assert_eq!(classify(&[item("redline", "1064", Some("Viber")), item("redline", "1006", Some("Facebook")),
+            item("worldcode", "1000", Some("whatsapp（WS/WA）"))]), WaitingFor::ViberOrVoice);
         assert_eq!(classify(&[item("worldcode", "1008", Some("whatsapp（WS/WA）"))]), WaitingFor::WhatsApp);
         // The same id is a different app on the other platform.
         assert_eq!(classify(&[item("worldcode", "1008", None)]), WaitingFor::WhatsApp);

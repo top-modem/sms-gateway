@@ -343,7 +343,21 @@ pub fn is_unretryable_platform_rejection(resp: &ApiResponse) -> bool {
         // The platform already has this code.
         || reason.contains("重复验证码")
         || reason.contains("验证码重复")
-        || reason.to_ascii_lowercase().contains("keyword")
+        // UK RedLine: the order's customer takes no voice codes ("Code kind not accepted",
+        // shown as 用户不接受此类验证码) or another length; 650 retries in one night.
+        || reason.contains("不接受此类验证码")
+        || reason.contains("验证码长度")
+        // The number is gone from the platform (手机号不存在或已释放, 号码已释放、被卡商下线或已关闭).
+        || reason.contains("已释放")
+        || reason.contains("未找到验证码")
+        || reason.contains("未检索到SmsCode")
+        || {
+            let reason = reason.to_ascii_lowercase();
+            reason.contains("keyword")
+                || reason.contains("code kind not accepted")
+                || reason.contains("voice code length")
+                || reason.contains("ambiguous project match")
+        }
 }
 
 fn is_pure_digit_rejection(resp: &ApiResponse) -> bool {

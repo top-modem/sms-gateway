@@ -4394,7 +4394,8 @@ impl ModemManager {
                             let voice_port = crate::transcribe::VoiceOtpSettings::load().await
                                 .is_ok_and(|settings| settings.handles(&modem.com_port));
                             let call_mode = match waiting {
-                                super::flash_call::WaitingFor::WhatsApp | super::flash_call::WaitingFor::OtherApp => super::voice_otp::CallMode::VoiceOtp,
+                                super::flash_call::WaitingFor::WhatsApp | super::flash_call::WaitingFor::OtherApp
+                                    | super::flash_call::WaitingFor::ViberOrVoice => super::voice_otp::CallMode::VoiceOtp,
                                 _ => super::voice_otp::CallMode::TranscribeOnly,
                             };
                             if voice_port {
@@ -4445,7 +4446,17 @@ impl ModemManager {
                                 // EC20 voice calls respond to ATA with OK only — no CONNECT URC.
                                 // So we handle the answered state here rather than in the CONNECT branch.
                                 match modem.answer_call().await {
-                                Err(e) => error!("[URC {}] auto-answer failed: {}", sim_id, e),
+                                Err(e) => {
+                                    error!("[URC {}] auto-answer failed: {}", sim_id, e);
+                                    // A Viber flash call hangs up before it can be answered.
+                                    if waiting == super::flash_call::WaitingFor::ViberOrVoice {
+                                        if let Some(code) = current_phone.as_deref().and_then(super::flash_call::viber_code) {
+                                            info!("[URC {}] call {} from {:?} ended unanswered while Viber is awaited: code {}", sim_id, id, current_phone, code);
+                                            tokio::spawn(super::flash_call::deliver_viber_code(modem.clone(), sim_id.clone(),
+                                                id.clone(), current_phone.clone().unwrap_or_default(), code, sse.clone()));
+                                        }
+                                    }
+                                }
                                 Ok(()) => {
                                     info!("[URC {}] auto-answered incoming call", sim_id);
                                     call_answered = true;

@@ -4689,7 +4689,7 @@ const USSD_SETTLE_SECS: u64 = 5;
 const USSD_ATTEMPTS_ON_2G: u32 = 2;
 
 /// (item id, country id) the platform waits for on this phone; None when the waiting list cannot be read.
-async fn wait_list_items_for_phone(client: &reqwest::Client, account: &crate::platform::Account, phone: &str) -> Option<Vec<(String, String)>> {
+pub(super) async fn wait_list_items_for_phone(client: &reqwest::Client, account: &crate::platform::Account, phone: &str) -> Option<Vec<(String, String)>> {
     fn normalize(phone: &str) -> String {
         phone.chars().filter(|c| c.is_ascii_digit()).collect::<String>().trim_start_matches('0').to_string()
     }

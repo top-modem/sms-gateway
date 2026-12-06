@@ -178,7 +178,7 @@ pub(crate) fn voice_prompt_readings(text: &str) -> Result<Vec<char>> {
         fancy_regex::Regex::new(r#"(?i)(?:\bpress(?:\s+(?:the|number|digit|key))*\s+["'“‘「『]?(zero|one|two|three|four|five|six|seven|eight|nine|[0-9])\b["'”’」』]?|(?:请)?按(?:下|键)?\s*["'“‘「『]?([0-9零〇一二两三四五六七八九])["'”’」』]?(?![0-9零〇一二两三四五六七八九]))"#)
             .expect("valid voice prompt pattern")
     });
-    let lower = text.to_lowercase();
+    let lower = text.to_lowercase().replace('岸', "按");
     let matches = PRESS.captures_iter(&lower).collect::<std::result::Result<Vec<_>, _>>()?;
     let mut readings = Vec::new();
     for matched in &matches {
@@ -208,6 +208,11 @@ pub(crate) fn parse_voice_prompt(text: &str, otp_length: usize) -> Result<VoiceP
     if digits.len() == 1 {
         return Ok(VoicePrompt::PressDigit(digits.into_iter().next().unwrap()));
     }
+    if readings.is_empty() {
+        if let Some(digit) = misheard_whatsapp_key(text) {
+            return Ok(VoicePrompt::PressDigit(digit));
+        }
+    }
     if !readings.is_empty() || text.to_lowercase().contains("press") || text.contains('按') {
         bail!("Prompt must identify one unambiguous single-digit press instruction");
     }
@@ -215,6 +220,23 @@ pub(crate) fn parse_voice_prompt(text: &str, otp_length: usize) -> Result<VoiceP
         return Ok(VoicePrompt::DirectOtp(code));
     }
     Ok(VoicePrompt::DirectOtp(extract_voice_otp(text, otp_length)?))
+}
+
+/// The UK WhatsApp prompt "要接收WhatsApp验证码，请按七" often comes back with 按 heard as
+/// "2": "Whats inc 27", "验证码是27", "Whats internet 24". In a WhatsApp prompt without any
+/// 按/press, a lone two-digit number starting with 2 names the key in its second digit; all such
+/// numbers must agree.
+fn misheard_whatsapp_key(text: &str) -> Option<char> {
+    static KEY: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"(?<![0-9])2([0-9])(?![0-9])").expect("valid misheard key pattern")
+    });
+    if detect_voice_app(text).as_deref() != Some("WhatsApp") {
+        return None;
+    }
+    let keys: std::collections::BTreeSet<char> = KEY.captures_iter(text)
+        .filter_map(|captures| captures.ok()?.get(1)?.as_str().chars().next())
+        .collect();
+    (keys.len() == 1).then(|| keys.into_iter().next().unwrap())
 }
 
 /// Aliyun hears "WhatsApp" in phone audio as "west up", "whats的", "wifi app" and the like;
@@ -238,7 +260,42 @@ pub(crate) fn detect_voice_app(text: &str) -> Option<String> {
     if lower.contains("whats") || lower.contains("what's") {
         return Some("WhatsApp".to_string());
     }
+    if is_vinted_ivr(text) {
+        return Some("Vinted".to_string());
+    }
     APPS.iter().find(|(needle, _)| lower.contains(needle)).map(|(_, name)| name.to_string())
+}
+
+/// The UK Vinted IVR: "Please enter your Vinted activation code 4 4 6 5. I repeat, 4 4 6 5, valid
+/// for the next two minutes." Recognition mangles "Vinted activation" ("interactivity",
+/// "inactivation", "interaction tivo", "organ activation") but keeps "...tivity/ation code".
+pub(crate) fn is_vinted_ivr(text: &str) -> bool {
+    static VINTED: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"(?i)\bvinted\b|(?:ation|tivity|tivo|tivy|tively|ival|val)\s+(?:code|tode|told|card)\b")
+            .expect("valid Vinted pattern")
+    });
+    VINTED.is_match(text).unwrap_or(false)
+}
+
+/// Vinted reads its 4-digit code, then "I repeat" it followed by "valid for": recognition turns
+/// "valid"/"for" into extra digits in the repeat far more often than in the first reading
+/// (UK night: 15 calls failed on two different readings; where a later call or SMS told the
+/// code, the first reading was right every time). So the first reading of exactly four digits is
+/// the code; a 3-digit first reading takes the repeat that extends it.
+pub(crate) fn vinted_code(text: &str) -> Option<String> {
+    static FOR_FOUR: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"(?i)\bfor(?=[\s,]+(?:zero|oh|one|two|three|four|five|six|seven|eight|nine|[0-9])\b)")
+            .expect("valid for-four pattern")
+    });
+    let text = FOR_FOUR.replace_all(text, "four");
+    let runs: Vec<String> = spoken_digit_runs(&text).ok()?.into_iter().filter(|digits| digits.len() >= 3).collect();
+    let first = runs.first()?;
+    match first.len() {
+        4 => Some(first.clone()),
+        3 => runs.get(1).filter(|repeat| repeat.len() == 4 && repeat.starts_with(first.as_str())).cloned(),
+        // "one, one, seven, six, five, I repeat, one, one, seven, six, five": both readings agree on the first four.
+        _ => runs.get(1).filter(|repeat| repeat.len() >= 4 && repeat[..4] == first[..4]).map(|_| first[..4].to_string()),
+    }
 }
 
 pub(crate) fn extract_voice_otp(text: &str, expected_length: usize) -> Result<String> {
@@ -505,6 +562,42 @@ mod voice_otp_tests {
         // UK 19:06: a 4-digit code read twice; a 6-digit guess must not glue the readings together.
         let prompt = "Please enter your index tivy code five, eight, two, one by repeat, five, eight, two, one, valid the next two minutes.";
         assert_eq!(parse_voice_prompt(prompt, 6).unwrap(), VoicePrompt::DirectOtp("5821".into()));
+    }
+
+    #[test]
+    fn uk_whatsapp_prompts_with_misheard_press() {
+        for (prompt, key) in [
+            ("Whats internet 27娱乐之声。Whats inc 27。", '7'),
+            ("WhatsApp验证码是27，荣耀今生whats app c27。", '7'),
+            ("Whats internet 24，除了接收whats app mp。", '4'),
+            ("What's apin ma水岸四主要接收wifi up in ma水岸4。", '4'),
+        ] {
+            assert_eq!(parse_voice_prompt(prompt, 6).unwrap(), VoicePrompt::PressDigit(key), "{}", prompt);
+        }
+        assert!(misheard_whatsapp_key("Whats 27, whats 24").is_none());
+        assert!(misheard_whatsapp_key("Your code 27").is_none());
+    }
+
+    #[test]
+    fn uk_vinted_ivr_first_reading_wins() {
+        for (text, code) in [
+            ("Please enter organ activation code four, four, six, five, I repeat, four, six, five, one of the next two minutes.", Some("4465")),
+            ("Please send your interactivity code six, nine, four, nine. I repeat, six, nine, nine, one of the next two minutes.", Some("6949")),
+            ("Please send me your indecent vs code, one six one six ap at one six six value next two.", Some("1616")),
+            ("Please enter the accent val code, one, six, one six, I repeat, one, six, six, five, the next.", Some("1616")),
+            ("Clear entire interactivity code for one, one one, I repeat for one, one, one valued the next two minutes.", Some("4111")),
+            ("Please enter your inactivation code zero nine four six, I repeat, zero, nine, four, six, seven, nine, minutes.", Some("0946")),
+            ("Please send me your interactivity code six, two, five. I repeat, six, two, five, one, the next two.", Some("6251")),
+            ("Please enter your inactivation code for one, five eight. I repeat, four, one, five, eight, five, the next.", Some("4158")),
+            ("Please enter your inactivation code, eight, four, seven, eight, I repeat.", Some("8478")),
+            ("Please send me your inactivation code seven, eight, five. I repeat, seven, eight, five, valid the next two.", None),
+        ] {
+            assert_eq!(vinted_code(text).as_deref(), code, "{}", text);
+        }
+        assert!(is_vinted_ivr("Please send your interactivity code six, nine, four, nine."));
+        assert!(is_vinted_ivr("Please enter the accent val code, one, six"));
+        assert_eq!(detect_voice_app("Please enter your inactivation code, eight, four, seven, eight").as_deref(), Some("Vinted"));
+        assert!(!is_vinted_ivr("要接收WhatsApp验证码，请按一"));
     }
 
     #[test]

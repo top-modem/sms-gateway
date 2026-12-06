@@ -342,6 +342,14 @@ async fn run(
     };
     // A code-reading IVR: recognition often adds or drops a digit in one of the two readings;
     // the reading with the code length of an awaited item is the code.
+    let vinted = progress.prompt_transcript.as_deref()
+        .filter(|prompt| crate::transcribe::is_vinted_ivr(prompt))
+        .and_then(crate::transcribe::vinted_code);
+    let instruction = match (instruction, vinted) {
+        (Ok(VoicePrompt::PressDigit(digit)), _) => Ok(VoicePrompt::PressDigit(digit)),
+        (_, Some(code)) => Ok(VoicePrompt::DirectOtp(code)),
+        (other, None) => other,
+    };
     let instruction = match instruction {
         Err(error) if !asks_for_key(progress.prompt_transcript.as_deref()) => {
             let prompt = progress.prompt_transcript.as_deref().unwrap_or("");
@@ -397,7 +405,8 @@ async fn run(
             };
             progress.code_transcript = Some(code_text.clone()).filter(|text| !text.is_empty());
             let both = format!("{} {}", progress.prompt_transcript.as_deref().unwrap_or(""), code_text);
-            let otp = crate::transcribe::repeated_voice_otp(&both)
+            let otp = crate::transcribe::is_vinted_ivr(&both).then(|| crate::transcribe::vinted_code(&both)).flatten()
+                .or_else(|| crate::transcribe::repeated_voice_otp(&both))
                 .or_else(|| crate::transcribe::code_for_lengths(&both, &progress.code_lengths)).map(Ok)
                 .unwrap_or_else(|| crate::transcribe::extract_voice_otp(&code_text, settings.otp_length))
                 .or_else(|_| crate::transcribe::extract_voice_otp(&both, settings.otp_length))
@@ -575,6 +584,17 @@ pub(super) async fn maybe_start(
             let upload = label.is_some() || progress.app.is_none();
             tokio::spawn(deliver_as_sms(modem.clone(), io.sim_id.clone(), call_id.clone(),
                 label.or(progress.app.clone()), otp, io.sse.clone(), upload));
+        } else if progress.app.is_none() && awaited.iter().any(|(label, _)| is_viber(label))
+            && io.started.elapsed() < VIBER_FLASH_MAX
+            && progress.prompt_transcript.as_deref().unwrap_or("").chars().filter(|c| c.is_alphanumeric()).count() < 4
+        {
+            // Nothing was said and the caller hung up at once: a Viber flash call, whose code is the caller number.
+            let caller = Call::phone_of(&call_id).await.ok().flatten().filter(|phone| !phone.trim().is_empty());
+            if let Some((caller, code)) = caller.and_then(|caller| super::flash_call::viber_code(&caller).map(|code| (caller, code))) {
+                log::info!("[Voice {}] call={} carried no code while Viber is awaited: flash call from {}", modem.com_port, call_id, caller);
+                tokio::spawn(super::flash_call::deliver_viber_code(modem.clone(), io.sim_id.clone(), call_id.clone(),
+                    caller, code, io.sse.clone()));
+            }
         }
         if let Err(error) = outcome {
             progress.state = if error.is::<VoiceCancelled>() || error.is::<RemoteCallEnded>()
@@ -619,7 +639,7 @@ async fn awaited_items(sim_id: &str) -> Vec<(String, Option<usize>)> {
         .filter(|phone| !phone.trim().is_empty());
     let Some(phone) = phone else { return Vec::new() };
     let mut items = Vec::new();
-    for (platform, item_id, name) in crate::db::FirefoxPlatformItem::waiting_items_for_phone(&phone).await.unwrap_or_default() {
+    for (platform, item_id, name) in super::flash_call::waiting_items(&phone).await {
         let label = crate::db::item_label(name.as_deref().unwrap_or(&item_id));
         let length = crate::db::item_code_length(&platform, &item_id).await.ok().flatten();
         if !items.iter().any(|(existing, _)| *existing == label) {
@@ -629,15 +649,27 @@ async fn awaited_items(sim_id: &str) -> Vec<(String, Option<usize>)> {
     items
 }
 
+/// A Viber flash call ends within seconds of being answered; IVRs talk for 15 s or more.
+const VIBER_FLASH_MAX: Duration = Duration::from_secs(10);
+
+fn is_viber(label: &str) -> bool {
+    label.to_lowercase().contains("viber")
+}
+
 /// The awaited item a voice code belongs to: the app the call named if it is awaited, else the
 /// only awaited item with this code length, else the only awaited item. Never a guessed app:
-/// "[Viber] WhatsApp voice code" told the platform two different things.
+/// "[Viber] WhatsApp voice code" told the platform two different things. Never Viber: its code
+/// is the caller number (来电号码转短信), not a spoken one.
 fn code_label(app: Option<&str>, otp: &str, awaited: &[(String, Option<usize>)]) -> Option<String> {
+    let awaited: Vec<_> = awaited.iter().filter(|(label, _)| !is_viber(label)).cloned().collect();
+    let awaited = awaited.as_slice();
     if let Some(app) = app {
         let app = app.to_lowercase();
         if let Some((label, _)) = awaited.iter().find(|(label, _)| label.to_lowercase().contains(&app) || app.contains(&label.to_lowercase())) {
             return Some(label.clone());
         }
+        // The call named its app and that app is not awaited: not this number's order.
+        return None;
     }
     let same_length: Vec<_> = awaited.iter().filter(|(_, length)| *length == Some(otp.len())).collect();
     match (same_length.as_slice(), awaited) {
@@ -710,6 +742,14 @@ mod tests {
         assert_eq!(code_label(Some("WhatsApp"), "871456", &awaited), None);
         let awaited = vec![("WhatsApp".to_string(), Some(6)), ("Ticketmaster".to_string(), Some(6))];
         assert_eq!(code_label(Some("WhatsApp"), "871456", &awaited).as_deref(), Some("WhatsApp"));
+        // UK 09:00: a Vinted call after the Vinted order got its SMS was labelled Ticketmaster.
+        let awaited = vec![("Ticketmaster".to_string(), Some(6))];
+        assert_eq!(code_label(Some("Vinted"), "4465", &awaited), None);
+        // Viber codes are the caller number, never a spoken "Viber voice code".
+        let awaited = vec![("Viber".to_string(), None)];
+        assert_eq!(code_label(None, "4465", &awaited), None);
+        let awaited = vec![("Viber".to_string(), None), ("Vinted".to_string(), Some(4))];
+        assert_eq!(code_label(None, "4465", &awaited).as_deref(), Some("Vinted"));
     }
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -806,7 +846,8 @@ mod tests {
         assert_eq!(progress.state, "completed");
         let events = io.events.lock().unwrap();
         assert!(events.iter().all(|event| !event.starts_with("dtmf:")));
-        assert!(events.iter().any(|event| event == "record:code.amr"));
+        // "for three zero two" is Vinted's "four three zero two": no repeat is needed.
+        assert!(!events.iter().any(|event| event == "record:code.amr"));
     }
 
     #[tokio::test]

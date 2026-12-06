@@ -283,18 +283,32 @@ pub(crate) fn is_vinted_ivr(text: &str) -> bool {
 /// code, the first reading was right every time). So the first reading of exactly four digits is
 /// the code; a 3-digit first reading takes the repeat that extends it.
 pub(crate) fn vinted_code(text: &str) -> Option<String> {
-    static FOR_FOUR: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
-        fancy_regex::Regex::new(r"(?i)\bfor(?=[\s,]+(?:zero|oh|one|two|three|four|five|six|seven|eight|nine|[0-9])\b)")
-            .expect("valid for-four pattern")
+    // The first digit is often heard as a word: "or/for six one seven", "x seven eight five", "the eight five one".
+    static MISHEARD: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"(?i)\b(for|or|x|the)(?=[\s,]+(?:zero|oh|one|two|three|four|five|six|seven|eight|nine|[0-9])\b)")
+            .expect("valid misheard digit pattern")
     });
-    let text = FOR_FOUR.replace_all(text, "four");
+    let text = MISHEARD.replace_all(text, |captures: &fancy_regex::Captures| {
+        match captures[1].to_lowercase().as_str() {
+            "x" => "six",
+            "the" => "three",
+            _ => "four",
+        }.to_string()
+    });
     let runs: Vec<String> = spoken_digit_runs(&text).ok()?.into_iter().filter(|digits| digits.len() >= 3).collect();
     let first = runs.first()?;
+    let repeat = runs.get(1);
     match first.len() {
         4 => Some(first.clone()),
-        3 => runs.get(1).filter(|repeat| repeat.len() == 4 && repeat.starts_with(first.as_str())).cloned(),
+        3 => repeat.and_then(|repeat| match repeat.len() {
+            4 if repeat.starts_with(first.as_str()) || repeat.ends_with(first.as_str()) => Some(repeat.clone()),
+            // Each reading lost a different end: "eight five one", "three eight five" → 3851.
+            3 if repeat[1..] == first[..2] => Some(format!("{}{}", repeat, &first[2..])),
+            3 if first[1..] == repeat[..2] => Some(format!("{}{}", first, &repeat[2..])),
+            _ => None,
+        }),
         // "one, one, seven, six, five, I repeat, one, one, seven, six, five": both readings agree on the first four.
-        _ => runs.get(1).filter(|repeat| repeat.len() >= 4 && repeat[..4] == first[..4]).map(|_| first[..4].to_string()),
+        _ => repeat.filter(|repeat| repeat.len() >= 4 && repeat[..4] == first[..4]).map(|_| first[..4].to_string()),
     }
 }
 
@@ -591,6 +605,12 @@ mod voice_otp_tests {
             ("Please enter your inactivation code for one, five eight. I repeat, four, one, five, eight, five, the next.", Some("4158")),
             ("Please enter your inactivation code, eight, four, seven, eight, I repeat.", Some("8478")),
             ("Please send me your inactivation code seven, eight, five. I repeat, seven, eight, five, valid the next two.", None),
+            // UK afternoon: the first digit heard as a word or lost in one reading.
+            ("Please send the organ the activation code x seven, eight, five, and repeat x seven, eight, five events the next two minutes.", Some("6785")),
+            ("Please send you a interactivity code or six one seven, I repeat, for six one, seven, valid next two minutes.", Some("4617")),
+            ("Please enter inactivation code, the eight, five, one, I repeat, eight, five and valid the next two minutes.", Some("3851")),
+            ("Please enter interactive tivo code eight, five one, I repeat three, eight, five and valid. The max s. Two minutes.", Some("3851")),
+            ("Please send your interactivity code and five, three, two. I repeat, five, three, valid the next two minutes.", None),
         ] {
             assert_eq!(vinted_code(text).as_deref(), code, "{}", text);
         }

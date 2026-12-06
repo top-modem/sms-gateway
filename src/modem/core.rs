@@ -1847,7 +1847,7 @@ impl Modem {
                                                             );
                                                             sms.message.clone()
                                                         }),
-                                                    None => sms.message.clone(),
+                                                    None => crate::db::flash_call_content_for(platform, &sms.message),
                                                 };
 
                                                 match crate::firefox_api::upload_sms(

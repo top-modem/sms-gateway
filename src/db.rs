@@ -1777,12 +1777,26 @@ pub fn item_label(item_name: &str) -> String {
 /// Viber flash-call codes go up in the exact form RedLine parses.
 pub const FLASH_CALL_SMS_PREFIX: &str = "来电号码转短信";
 
+/// The stored flash-call SMS is in RedLine's form `来电号码转短信[+447700900123]:447700900123`;
+/// WorldCode wants the digits in Chinese numerals: `来电号码转短信[三九四…]:394…`.
+pub fn flash_call_content_for(platform: &str, stored: &str) -> String {
+    if platform != "worldcode" || !stored.starts_with(FLASH_CALL_SMS_PREFIX) {
+        return stored.to_string();
+    }
+    let Some(digits) = stored.rsplit(':').next().map(str::trim).filter(|tail| !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit())) else {
+        return stored.to_string();
+    };
+    const NUMERALS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    let spoken: String = digits.chars().map(|c| NUMERALS[c.to_digit(10).unwrap() as usize]).collect();
+    format!("{}[{}]:{}", FLASH_CALL_SMS_PREFIX, spoken, digits)
+}
+
 /// Build the SMS content to upload to the platform.
 /// If the raw message does not already contain the item name keyword,
 /// prefix it with `[Item_Name] ` so the platform accepts it.
 pub async fn build_upload_sms_content(platform: &str, item_id: &str, raw_content: &str) -> Result<String> {
     if raw_content.starts_with(FLASH_CALL_SMS_PREFIX) {
-        return Ok(raw_content.to_string());
+        return Ok(flash_call_content_for(platform, raw_content));
     }
     let item_name = item_name(platform, item_id).await?;
 
@@ -3376,6 +3390,16 @@ async fn upsert_port_machine_type_in_pool(
 #[cfg(test)]
 mod hardware_type_tests {
     use super::*;
+
+    #[test]
+    fn flash_call_code_is_written_per_platform() {
+        let stored = "来电号码转短信[+394608809134]:394608809134";
+        assert_eq!(flash_call_content_for("worldcode", stored), "来电号码转短信[三九四六零八八零九一三四]:394608809134");
+        assert_eq!(flash_call_content_for("redline", stored), stored);
+        assert_eq!(flash_call_content_for("worldcode", "来电号码转短信[02081033139]:02081033139"),
+            "来电号码转短信[零二零八一零三三一三九]:02081033139");
+        assert_eq!(flash_call_content_for("worldcode", "Your code:123456"), "Your code:123456");
+    }
 
     #[test]
     fn sms_is_matched_to_the_item_it_names() {

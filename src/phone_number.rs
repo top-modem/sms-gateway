@@ -381,7 +381,8 @@ pub async fn sms_exchange(mm: Arc<ModemManager>, task: TaskHandle) {
 /// Ports switch radio mode independently, so several can run at once.
 const NUMBER_LOOKUP_CONCURRENCY: usize = 8;
 /// Fewer USSD requests at a time: replies stopped coming when 8 ports asked at once for minutes.
-const USSD_CONCURRENCY: usize = 6;
+/// UK 6 ports: 256/315 replied (81%, 63% at 5); failures were per-SIM, not load.
+const USSD_CONCURRENCY: usize = 8;
 
 /// Run `lookup` for every SIM without a phone number (only `com_ports` when given), saving any number it returns.
 /// With `finish` false the task stays running for a caller that runs further rounds.

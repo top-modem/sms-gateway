@@ -3718,6 +3718,26 @@ mod hardware_type_tests {
     }
 }
 
+/// Number last confirmed in the SIM's own-number phonebook.
+pub async fn sim_number_written(iccid: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT phone_number FROM sim_number_written WHERE iccid = ?")
+        .bind(iccid)
+        .fetch_optional(get_pool()?)
+        .await?)
+}
+
+pub async fn set_sim_number_written(iccid: &str, phone_number: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO sim_number_written (iccid, phone_number, written_at) VALUES (?, ?, datetime('now'))
+         ON CONFLICT(iccid) DO UPDATE SET phone_number = excluded.phone_number, written_at = excluded.written_at",
+    )
+    .bind(iccid)
+    .bind(phone_number)
+    .execute(get_pool()?)
+    .await?;
+    Ok(())
+}
+
 pub async fn set_port_msim_slot(com_port: &str, slot: i64) -> Result<()> {
     if !(1..=4).contains(&slot) {
         return Err(anyhow::anyhow!("Multi-SIM slot must be between 1 and 4"));

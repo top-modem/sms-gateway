@@ -3489,6 +3489,99 @@ impl ModemManager {
         }
     }
 
+    /// Writes each SIM's number into its own-number phonebook once, so a SIM moved to another
+    /// machine still carries it. The SIMs sit in a remote SIM bank: one SIM at a time across
+    /// the pool, only on idle ports, never during a SIM bank outage, and only well after the
+    /// number was found (writes right after USSD hung 10 of 2085 UK modules).
+    pub async fn run_sim_number_writer(self: Arc<Self>) {
+        const SETTLE: Duration = Duration::from_secs(120);
+        const GAP: Duration = Duration::from_secs(30);
+        const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+        const MAX_ATTEMPTS: u32 = 3;
+        const PAUSE_AFTER_HANG: Duration = Duration::from_secs(15 * 60);
+        fn same_number(a: &str, b: &str) -> bool {
+            let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+            let (a, b) = (digits(a), digits(b));
+            a.len() >= 9 && b.len() >= 9 && (a.ends_with(&b) || b.ends_with(&a))
+        }
+        let mut pending_since: HashMap<String, Instant> = HashMap::new();
+        let mut failures: HashMap<String, (Instant, u32)> = HashMap::new();
+        loop {
+            tokio::time::sleep(GAP).await;
+            if super::core::sim_pacing().outage_active() {
+                continue;
+            }
+            let mut modems: Vec<(String, Arc<Modem>)> = self.modems.read().await
+                .iter().map(|(port, modem)| (port.clone(), modem.clone())).collect();
+            modems.sort_by_key(|(port, _)| port.trim_start_matches("COM").parse::<u32>().unwrap_or(u32::MAX));
+            let mut target = None;
+            for (port, modem) in modems {
+                if *modem.machine_type.read().await != Some(MachineType::Normal) {
+                    continue;
+                }
+                let Some(sim_id) = modem.sim_id.read().await.clone() else { continue };
+                let phone = self.sim_cards_cache.read().await.get(&sim_id)
+                    .and_then(|card| card.phone_number.clone())
+                    .filter(|phone| !phone.trim().is_empty());
+                let Some(phone) = phone else {
+                    pending_since.remove(&sim_id);
+                    continue;
+                };
+                let written = crate::db::sim_number_written(&sim_id).await.ok().flatten();
+                if written.as_deref().is_some_and(|written| same_number(written, &phone)) {
+                    pending_since.remove(&sim_id);
+                    continue;
+                }
+                if failures.get(&sim_id).is_some_and(|(at, count)| *count >= MAX_ATTEMPTS || at.elapsed() < RETRY_AFTER) {
+                    continue;
+                }
+                let since = *pending_since.entry(sim_id.clone()).or_insert_with(Instant::now);
+                if since.elapsed() >= SETTLE && modem.is_idle().await {
+                    target = Some((port, modem, sim_id, phone));
+                    break;
+                }
+            }
+            let Some((port, modem, sim_id, phone)) = target else { continue };
+
+            // SIMs written by an older build or another machine only need the record.
+            let on_sim = tokio::time::timeout(Duration::from_secs(25), modem.get_phone_number()).await
+                .ok().and_then(Result::ok).flatten();
+            if on_sim.as_deref().is_some_and(|on_sim| same_number(on_sim, &phone)) {
+                if let Err(error) = crate::db::set_sim_number_written(&sim_id, &phone).await {
+                    log::warn!("[SIM:{}] cannot record the number already on the SIM: {}", sim_id, error);
+                }
+                pending_since.remove(&sim_id);
+                continue;
+            }
+            if super::core::sim_pacing().outage_active() || !modem.is_idle().await {
+                continue;
+            }
+            log::info!("[SIM:{}] {} writing number {} to the SIM own-number phonebook (SIM had {:?})", sim_id, port, phone, on_sim);
+            match tokio::time::timeout(Duration::from_secs(45), modem.write_own_number(&phone)).await {
+                Ok(Ok(())) => {
+                    log::info!("[SIM:{}] {} number {} written to the SIM", sim_id, port, phone);
+                    if let Err(error) = crate::db::set_sim_number_written(&sim_id, &phone).await {
+                        log::warn!("[SIM:{}] number written to the SIM but not recorded: {}", sim_id, error);
+                    }
+                    pending_since.remove(&sim_id);
+                    failures.remove(&sim_id);
+                }
+                outcome => {
+                    let error = match outcome { Ok(Err(error)) => error.to_string(), _ => "timed out".to_string() };
+                    let count = failures.get(&sim_id).map_or(0, |(_, count)| *count) + 1;
+                    log::warn!("[SIM:{}] {} SIM number write failed ({}/{}): {}; the number stays in the database",
+                        sim_id, port, count, MAX_ATTEMPTS, error);
+                    failures.insert(sim_id.clone(), (Instant::now(), count));
+                }
+            }
+            if !modem.answers_at().await {
+                log::warn!("[SIM:{}] {} module stopped answering after the SIM number write; pausing SIM writes for {} min",
+                    sim_id, port, PAUSE_AFTER_HANG.as_secs() / 60);
+                tokio::time::sleep(PAUSE_AFTER_HANG).await;
+            }
+        }
+    }
+
     /// Same as the operator restart, for internal callers (e.g. USSD on a hot-inserted SIM).
     pub async fn restart_port_in_background(self: Arc<Self>, com_port: &str) -> bool {
         let Some(sse) = self.sse_manager.read().await.clone() else { return false };

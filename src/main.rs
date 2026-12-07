@@ -214,6 +214,7 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
     tokio::spawn(platform_auto::auto_upload_worker(modem_manager.clone()));
     tokio::spawn(platform_auto::heartbeat_worker());
     tokio::spawn(api::start_ussd_auto_on_launch(modem_manager.clone()));
+    tokio::spawn(modem_manager.clone().run_sim_number_writer());
     tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
             platform_auto::remove_numbers_on_exit().await;

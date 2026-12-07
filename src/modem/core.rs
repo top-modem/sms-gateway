@@ -83,6 +83,12 @@ impl SimPacing {
         state.outage_until.is_some_and(|until| now < until)
     }
 
+    /// True while SIM failures look like a SIM bank / network link outage.
+    pub(crate) fn outage_active(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.outage_until.is_some_and(|until| Instant::now() < until)
+    }
+
     /// A slot for one module reboot: none during an outage, at most a few per minute.
     pub(crate) fn take_reboot_slot(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2489,6 +2495,27 @@ impl Modem {
         let _ = self.send_command_with_ok("AT$QCPBMPREF=1\r\n").await;
         self.get_modem_info("AT+CNUM\r\n", Self::parse_phone_number)
             .await
+    }
+
+    /// No call, USSD or queued command: a slow SIM phonebook access cannot hold anything up.
+    pub async fn is_idle(&self) -> bool {
+        !self.commands_pending()
+            && self.inbound_call_id.lock().await.is_none()
+            && self.outbound_call_id.lock().await.is_none()
+            && self.voice_otp_call_id.lock().await.is_none()
+            && self.ussd_reply_tx.lock().await.is_none()
+    }
+
+    /// One AT+CPBS/AT+CPBW pair, never repeated: the SIM is in a remote SIM bank and a retried
+    /// write right after USSD left 10 of 2085 UK modules answering nothing.
+    pub async fn write_own_number(&self, phone_number: &str) -> io::Result<()> {
+        self.send_command_with_ok("AT+CPBS=\"ON\"\r\n").await?;
+        self.send_command_with_ok(&format!("AT+CPBW=1,\"{}\",145\r\n", phone_number)).await?;
+        Ok(())
+    }
+
+    pub async fn answers_at(&self) -> bool {
+        matches!(self.send_command_outer_timeout("AT\r\n", 5).await, Ok(response) if response.contains("OK"))
     }
 
     fn parse_phone_number(response: &str) -> Option<String> {

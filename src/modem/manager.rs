@@ -4554,9 +4554,16 @@ impl ModemManager {
                                 };
                                 match caller.as_deref().and_then(super::flash_call::viber_code) {
                                     Some(code) => {
-                                        info!("[URC {}] Viber flash call {} from {:?}: code {}, not answering", sim_id, id, caller, code);
+                                        info!("[URC {}] Viber flash call {} from {:?}: code {}, declining", sim_id, id, caller, code);
                                         tokio::spawn(super::flash_call::deliver_viber_code(modem.clone(), sim_id.clone(),
                                             id.clone(), caller.unwrap_or_default(), code, sse.clone()));
+                                        // The caller number is the code; letting it ring on only blocked the port.
+                                        if let Err(error) = modem.hangup_call().await {
+                                            log::warn!("[URC {}] cannot decline Viber call {}: {}", sim_id, id, error);
+                                        }
+                                        if deferred_line.is_none() {
+                                            deferred_line = Some("NO CARRIER".to_string());
+                                        }
                                     }
                                     None => log::warn!("[URC {}] number waits for Viber but call {} has no caller number ({:?}); not answering", sim_id, id, caller),
                                 }

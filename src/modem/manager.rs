@@ -154,6 +154,7 @@ const SIM_PROBE_FAILURE_THRESHOLD: u8 = 3;
 /// A module that sent nothing for this long while its queue is full counts as wedged.
 const WEDGED_SILENCE: Duration = Duration::from_secs(60);
 const WEDGED_RESTART_AFTER: Duration = Duration::from_secs(120);
+const DEAD_MODULE_SILENCE: Duration = Duration::from_secs(180);
 const SIM_DEMOTION_COOLDOWN_SECS: u64 = 20;
 
 #[cfg(test)]
@@ -855,6 +856,8 @@ impl ModemManager {
         let mut last_repeat_report = Instant::now();
         let mut skip_next_probe = false;
         let mut denied_streak: u32 = 0;
+        let mut unanswered_since: Option<Instant> = None;
+        let mut last_unanswered_report: Option<Instant> = None;
 
         loop {
             // If the port is no longer in the unavailable list, this worker is done.
@@ -885,6 +888,18 @@ impl ModemManager {
             };
             if !present {
                 probe_miss_streak = probe_miss_streak.saturating_add(1);
+                let had_module = self.port_runtime.read().await.get(&com_port)
+                    .is_some_and(|state| state.last_imei.is_some());
+                if had_module {
+                    let since = *unanswered_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_secs(300)
+                        && last_unanswered_report.is_none_or(|at| at.elapsed() >= Duration::from_secs(600))
+                    {
+                        log::warn!("Port {} module has not answered AT for {} min; if it stays silent it needs a power cycle",
+                            com_port, since.elapsed().as_secs() / 60);
+                        last_unanswered_report = Some(Instant::now());
+                    }
+                }
                 if probe_miss_streak < 3 {
                     tokio::time::sleep(probe_interval).await;
                     continue;
@@ -909,6 +924,7 @@ impl ModemManager {
             } else {
                 self.set_port_module_connected(&com_port, true).await;
                 probe_miss_streak = 0;
+                unanswered_since = None;
                 // quick_probe_port owns a temporary Windows serial handle. Its
                 // async I/O cancellation can complete shortly after Drop, so an
                 // immediate full-init reopen intermittently fails with access
@@ -2419,6 +2435,22 @@ impl ModemManager {
                     .as_deref()
                     .map(|s| s.trim().eq_ignore_ascii_case("READY"))
                     .unwrap_or(false);
+                // Probes run every cycle, so a live module answers something; total silence with
+                // failing commands is a hung module (UK: AT never answered until a power cycle).
+                let silent = modem.silent_for();
+                if !status_ready && status.is_none() && silent >= DEAD_MODULE_SILENCE {
+                    log::warn!(
+                        "[auto-recover {}] module sent nothing for {} s while AT commands failed ({:?}); restarting it",
+                        modem.com_port, silent.as_secs(), status_error
+                    );
+                    mgr.clone().restart_port_in_background(&modem.com_port).await;
+                    return ProbeOutcome::TransientIssue {
+                        iccid,
+                        com_port: modem.com_port.clone(),
+                        hide_identity: false,
+                        sim_unreadable: false,
+                    };
+                }
                 if status_error.as_deref().is_some_and(Modem::is_sim_recovery_reboot) {
                     log::warn!(
                         "SIM {} on {} hit a SIM failure; AT+CFUN=1,1 sent, re-initialising after the reboot.",
@@ -3685,7 +3717,12 @@ impl ModemManager {
             .get_modem_by_com_port(com_port)
             .await
             .ok_or_else(|| anyhow::anyhow!("Modem not found on port: {}", com_port))?;
-        let response = modem.send_command(command).await?;
+        let response = tokio::time::timeout(Duration::from_secs(30), modem.send_command(command))
+            .await
+            .map_err(|_| anyhow::anyhow!(
+                "{} did not answer within 30 s (module silent for {} s); it may need a restart",
+                com_port, modem.silent_for().as_secs()
+            ))??;
         if let Some(slot) = Self::confirmed_msim_slot(command, &response) {
             if modem.detect_machine_type().await == MachineType::Msim {
                 crate::db::set_port_msim_slot(&modem.com_port, slot)

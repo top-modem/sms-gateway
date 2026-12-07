@@ -28,6 +28,22 @@ fn now_gmt8() -> chrono::NaiveDateTime {
     (Utc::now() + chrono::Duration::hours(8)).naive_utc()
 }
 
+/// A hung module stops draining USB; an unbounded write or flush then holds the command
+/// lock for ever and every later AT (also the operator's) waits until the port is power-cycled.
+async fn write_serial(write: &mut WriteHalf<SerialStream>, bytes: &[u8], name: &str) -> io::Result<()> {
+    let limit = Duration::from_secs(5) + Duration::from_millis(bytes.len() as u64 / 5);
+    match tokio::time::timeout(limit, async {
+        write.write_all(bytes).await?;
+        write.flush().await
+    }).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!("[{}] serial write of {} bytes did not complete in {} s: the module is not reading", name, bytes.len(), limit.as_secs());
+            Err(io::Error::new(io::ErrorKind::TimedOut, format!("Serial write timed out for device {}", name)))
+        }
+    }
+}
+
 const TERMINATORS: &[&[u8]] = &[
     b"\r\nOK\r\n",
     b"\r\nERROR\r\n",
@@ -1002,8 +1018,10 @@ impl Modem {
             })?;
             reader_state.lock().await.response_tx = Some(tx);
             debug!("TX [{}]: {}", name, Self::format_log(command));
-            write.write_all(command.as_bytes()).await?;
-            write.flush().await?;
+            if let Err(error) = write_serial(write, command.as_bytes(), name).await {
+                reader_state.lock().await.response_tx = None;
+                return Err(error);
+            }
         } // write_guard drops here, releasing the write lock before waiting for response
         match tokio::time::timeout(timeout_dur, rx).await {
             Ok(Ok(result)) => result,
@@ -1502,8 +1520,7 @@ impl Modem {
         let (tx1, rx1) = tokio::sync::oneshot::channel::<io::Result<String>>();
         self.reader_state.lock().await.response_tx = Some(tx1);
         debug!("TX [{}]: {}", self.name, Self::format_log(&setup_cmd));
-        write.write_all(setup_cmd.as_bytes()).await?;
-        write.flush().await?;
+        write_serial(write, setup_cmd.as_bytes(), &self.name).await?;
         let prompt = match tokio::time::timeout(Duration::from_secs(8), rx1).await {
             Ok(Ok(Ok(r))) => r,
             Ok(Ok(Err(e))) => return Err(e.into()),
@@ -1526,8 +1543,7 @@ impl Modem {
             self.name,
             pdu_hex.len() / 2
         );
-        write.write_all(full_pdu.as_bytes()).await?;
-        write.flush().await?;
+        write_serial(write, full_pdu.as_bytes(), &self.name).await?;
         let final_response = match tokio::time::timeout(Duration::from_secs(30), rx2).await {
             Ok(Ok(Ok(r))) => r,
             Ok(Ok(Err(e))) => return Err(e.into()),
@@ -3327,8 +3343,10 @@ impl Modem {
             })?;
             self.reader_state.lock().await.raw_response_tx = Some(raw_tx);
             debug!("TX [{}]: {}", self.name, Self::format_log(&command));
-            write.write_all(command.as_bytes()).await?;
-            write.flush().await?;
+            if let Err(error) = write_serial(write, command.as_bytes(), &self.name).await {
+                self.reader_state.lock().await.raw_response_tx = None;
+                return Err(error);
+            }
             // write_guard drops here, releasing the write lock
         }
 
@@ -3395,8 +3413,7 @@ impl Modem {
         let (tx1, rx1) = tokio::sync::oneshot::channel::<io::Result<String>>();
         self.reader_state.lock().await.response_tx = Some(tx1);
         debug!("TX [{}]: {}", self.name, Self::format_log(&setup_cmd));
-        write.write_all(setup_cmd.as_bytes()).await?;
-        write.flush().await?;
+        write_serial(write, setup_cmd.as_bytes(), &self.name).await?;
         let prompt = match tokio::time::timeout(Duration::from_secs(10), rx1).await {
             Ok(Ok(Ok(r))) => r,
             Ok(Ok(Err(e))) => return Err(e.into()),
@@ -3417,8 +3434,7 @@ impl Modem {
         let (tx2, rx2) = tokio::sync::oneshot::channel::<io::Result<String>>();
         self.reader_state.lock().await.response_tx = Some(tx2);
         debug!("TX [{}]: <QFUPL {} bytes>", self.name, data.len());
-        write.write_all(data).await?;
-        write.flush().await?;
+        write_serial(write, data, &self.name).await?;
         let final_response = match tokio::time::timeout(Duration::from_secs(60), rx2).await {
             Ok(Ok(Ok(r))) => r,
             Ok(Ok(Err(e))) => return Err(e.into()),
@@ -4087,8 +4103,7 @@ impl Modem {
         let (tx1, rx1) = tokio::sync::oneshot::channel::<io::Result<String>>();
         self.reader_state.lock().await.response_tx = Some(tx1);
         debug!("TX [{}]: {}", self.name, Self::format_log(&setup_cmd));
-        write.write_all(setup_cmd.as_bytes()).await?;
-        write.flush().await?;
+        write_serial(write, setup_cmd.as_bytes(), &self.name).await?;
         let prompt = match tokio::time::timeout(Duration::from_secs(10), rx1).await {
             Ok(Ok(Ok(r))) => r,
             Ok(Ok(Err(e))) => return Err(e.into()),
@@ -4110,8 +4125,7 @@ impl Modem {
         let (tx2, rx2) = tokio::sync::oneshot::channel::<io::Result<String>>();
         self.reader_state.lock().await.response_tx = Some(tx2);
         debug!("TX [{}]: <QHTTPURL {} bytes>", self.name, url.len());
-        write.write_all(url.as_bytes()).await?;
-        write.flush().await?;
+        write_serial(write, url.as_bytes(), &self.name).await?;
         let final_response =
             match tokio::time::timeout(Duration::from_secs(timeout_secs.max(10)), rx2).await {
                 Ok(Ok(Ok(r))) => r,
@@ -4244,8 +4258,7 @@ impl Modem {
         let (tx1, rx1) = tokio::sync::oneshot::channel::<io::Result<String>>();
         self.reader_state.lock().await.response_tx = Some(tx1);
         debug!("TX [{}]: {}", self.name, Self::format_log(&setup_cmd));
-        write.write_all(setup_cmd.as_bytes()).await?;
-        write.flush().await?;
+        write_serial(write, setup_cmd.as_bytes(), &self.name).await?;
 
         let prompt = match tokio::time::timeout(Duration::from_secs(10), rx1).await {
             Ok(Ok(Ok(r))) => r,
@@ -4272,8 +4285,7 @@ impl Modem {
             self.name,
             request_headers.len()
         );
-        write.write_all(request_headers.as_bytes()).await?;
-        write.flush().await?;
+        write_serial(write, request_headers.as_bytes(), &self.name).await?;
         // Release the write lock now -- everything after this point (awaiting the
         // completion URC, then AT+QHTTPREADFILE/AT+QFDEL via send_command_with_ok)
         // needs to acquire this same lock through the command processor task. Holding

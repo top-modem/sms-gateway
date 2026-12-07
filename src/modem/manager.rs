@@ -3494,7 +3494,9 @@ impl ModemManager {
     /// the pool, only on idle ports, never during a SIM bank outage, and only well after the
     /// number was found (writes right after USSD hung 10 of 2085 UK modules).
     pub async fn run_sim_number_writer(self: Arc<Self>) {
-        const SETTLE: Duration = Duration::from_secs(120);
+        const SETTLE: Duration = Duration::from_secs(600);
+        // UK COM52: a write 47 s after "SIM busy" (SIM slot power-cycled in the bank) hung the module.
+        const SIM_QUIET: Duration = Duration::from_secs(600);
         const GAP: Duration = Duration::from_secs(30);
         const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
         const MAX_ATTEMPTS: u32 = 3;
@@ -3536,7 +3538,8 @@ impl ModemManager {
                     continue;
                 }
                 let since = *pending_since.entry(sim_id.clone()).or_insert_with(Instant::now);
-                if since.elapsed() >= SETTLE && modem.is_idle().await {
+                let sim_quiet = super::core::sim_quiet_for(&port).is_none_or(|quiet| quiet >= SIM_QUIET);
+                if since.elapsed() >= SETTLE && sim_quiet && modem.is_idle().await {
                     target = Some((port, modem, sim_id, phone));
                     break;
                 }
@@ -3553,7 +3556,9 @@ impl ModemManager {
                 pending_since.remove(&sim_id);
                 continue;
             }
-            if super::core::sim_pacing().outage_active() || !modem.is_idle().await {
+            if super::core::sim_pacing().outage_active() || !modem.is_idle().await
+                || super::core::sim_quiet_for(&port).is_some_and(|quiet| quiet < SIM_QUIET)
+            {
                 continue;
             }
             log::info!("[SIM:{}] {} writing number {} to the SIM own-number phonebook (SIM had {:?})", sim_id, port, phone, on_sim);
@@ -3613,6 +3618,7 @@ impl ModemManager {
             return;
         };
         let port = device.com_port.clone();
+        super::note_port_restart(&port);
         self.manual_restarting_ports.write().await.insert(port.clone());
         self.set_restart_status(&port, "resetting", "Sending AT+CFUN=1,1".into()).await;
         let live = self.get_modem_by_com_port(&port).await;

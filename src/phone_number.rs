@@ -498,11 +498,25 @@ async fn ussd_auto(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_port
     }
     let mut failures: HashMap<String, (u32, std::time::Instant)> = HashMap::new();
     let mut rebooted: HashSet<String> = HashSet::new();
+    let mut restart_queue: HashMap<String, String> = HashMap::new();
     let mut in_flight: HashSet<String> = HashSet::new();
     let mut running: tokio::task::JoinSet<(SimInfo, Result<String, String>)> = tokio::task::JoinSet::new();
     let mut waiting = 0;
     loop {
         let cancelled = task.read().await.cancel_requested;
+        if !cancelled {
+            for (sim_id, com_port) in restart_queue.clone() {
+                if mm.clone().restart_port_in_background(&com_port).await {
+                    log::info!("[ussd] {} queued module restart started", com_port);
+                    restart_queue.remove(&sim_id);
+                    rebooted.insert(sim_id.clone());
+                    // The retry waits for the module to come back, not the long no-reply cooldown.
+                    failures.insert(sim_id, (1, std::time::Instant::now()));
+                } else {
+                    break;
+                }
+            }
+        }
         if !cancelled && running.len() < USSD_CONCURRENCY {
             let now = std::time::Instant::now();
             let mut candidates: Vec<SimInfo> = list_sims(&mm).await.into_iter()
@@ -512,7 +526,11 @@ async fn ussd_auto(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_port
                     && !in_flight.contains(&s.sim_id))
                 .collect();
             waiting = candidates.len();
-            candidates.retain(|s| failures.get(&s.sim_id).is_none_or(|(count, at)| now.duration_since(*at) >= retry_cooldown(*count)));
+            candidates.retain(|s| !restart_queue.contains_key(&s.sim_id)
+                && failures.get(&s.sim_id).is_none_or(|(count, at)| now.duration_since(*at) >= retry_cooldown(*count)
+                    // Restarted since it failed (by hand or queued): try again once the module is back.
+                    || crate::modem::last_port_restart(&s.com_port).is_some_and(|restart| restart > *at
+                        && now.duration_since(restart) >= Duration::from_secs(60))));
             candidates.sort_by_key(|s| (failures.get(&s.sim_id).map_or(0, |(count, _)| *count), extract_com_index(&s.com_port)));
             let paced = last_start.is_none_or(|at: std::time::Instant| now.duration_since(at) >= USSD_START_SPACING);
             for info in candidates.into_iter().take(if paced { 1 } else { 0 }) {
@@ -564,10 +582,16 @@ async fn ussd_auto(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_port
             *entry = (entry.0 + 1, std::time::Instant::now());
             // A SIM inserted while the module was running gets no USSD reply until the module
             // reboots (UK log: 9 such SIMs answered right after a port restart).
-            if message.contains("No USSD reply") && rebooted.insert(info.sim_id.clone())
-                && mm.clone().restart_port_in_background(&info.com_port).await
-            {
-                message.push_str("；已自动重启模块，稍后重试");
+            if message.contains("No USSD reply") && !rebooted.contains(&info.sim_id) {
+                if mm.clone().restart_port_in_background(&info.com_port).await {
+                    rebooted.insert(info.sim_id.clone());
+                    message.push_str("；已自动重启模块，稍后重试");
+                } else {
+                    // Paced or blocked: kept and tried again (UK: 28 deferred restarts were dropped
+                    // and those ports waited up to 30 min until 重启端口 by hand).
+                    restart_queue.insert(info.sim_id.clone(), info.com_port.clone());
+                    message.push_str("；模块重启排队中");
+                }
             }
         }
         log::info!("[ussd] {} {:?}: number={:?} {}", info.com_port, status, phone_number, message);

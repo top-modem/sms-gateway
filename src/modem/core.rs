@@ -63,7 +63,7 @@ impl SimPacing {
     const OUTAGE_PORTS: usize = 8;
     /// Reboots stay on hold this long after the last new failure of an outage.
     const OUTAGE_HOLD: Duration = Duration::from_secs(120);
-    const REBOOTS_PER_MINUTE: usize = 4;
+    const REBOOTS_PER_MINUTE: usize = 6;
 
     /// Records a SIM failure; true while failures look like a SIM bank / network outage.
     pub(crate) fn note_failure(&self, com_port: &str) -> bool {
@@ -113,6 +113,22 @@ impl SimPacing {
 pub(crate) fn sim_pacing() -> &'static SimPacing {
     static PACING: std::sync::OnceLock<SimPacing> = std::sync::OnceLock::new();
     PACING.get_or_init(|| SimPacing { state: Default::default() })
+}
+
+fn sim_trouble() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Instant>> {
+    static TROUBLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> =
+        std::sync::OnceLock::new();
+    TROUBLE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A SIM error (CPIN error, SIM busy, SMS storage not ready) seen on this port.
+pub(crate) fn note_sim_trouble(com_port: &str) {
+    sim_trouble().insert(com_port.to_string(), Instant::now());
+}
+
+/// How long the port's SIM has answered without errors (`None`: no error seen since start).
+pub(crate) fn sim_quiet_for(com_port: &str) -> Option<Duration> {
+    sim_trouble().get(com_port).map(Instant::elapsed)
 }
 
 #[cfg(test)]
@@ -1276,6 +1292,7 @@ impl Modem {
             match self.configure_sms_storage(storage).await {
                 Ok(()) => return Ok(()),
                 Err(error) if Self::sms_service_not_ready(&error) && attempt < 5 => {
+                    note_sim_trouble(&self.com_port);
                     log::warn!(
                         "[{}] SMS storage is not ready ({}); retry {}/5",
                         self.com_port,
@@ -2897,7 +2914,10 @@ impl Modem {
                 Self::sim_busy_streak(&self.com_port, false);
                 return Ok(status);
             }
-            Err(e) => e,
+            Err(e) => {
+                note_sim_trouble(&self.com_port);
+                e
+            }
         };
 
         let mut busy_for = Duration::ZERO;

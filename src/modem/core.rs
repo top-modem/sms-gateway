@@ -44,6 +44,15 @@ async fn write_serial(write: &mut WriteHalf<SerialStream>, bytes: &[u8], name: &
     }
 }
 
+/// Result of the recovery worker's short AT+CPIN? exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickProbe {
+    NoAnswer,
+    /// The module answers but reports no SIM inserted.
+    NoSim,
+    Present,
+}
+
 const TERMINATORS: &[&[u8]] = &[
     b"\r\nOK\r\n",
     b"\r\nERROR\r\n",
@@ -708,19 +717,26 @@ impl Modem {
     /// responding to CPIN) is present. This avoids the ~10-20 second cost of a
     /// full modem initialization on every empty port.
     pub async fn quick_probe_port(com_port: &str, baud_rate: u32) -> bool {
+        Self::quick_probe_state(com_port, baud_rate).await == QuickProbe::Present
+    }
+
+    pub async fn quick_probe_state(com_port: &str, baud_rate: u32) -> QuickProbe {
         let Some(response) = Self::quick_probe_exchange(com_port, baud_rate, b"AT+CPIN?\r\n").await
         else {
-            return false;
+            return QuickProbe::NoAnswer;
         };
 
         let upper = response.to_uppercase();
-        if upper.contains("+CPIN:") && !upper.contains("REMOVED") && !upper.contains("NOT INSERTED")
+        if upper.contains("NOT INSERTED") || upper.contains("CME ERROR: 10\r") {
+            return QuickProbe::NoSim;
+        }
+        if upper.contains("+CPIN:") && !upper.contains("REMOVED")
         {
-            return true;
+            return QuickProbe::Present;
         }
         // A plain OK with no CPIN info is unusual for a modem; still treat it as
         // present so the full init can decide.
-        upper.contains("OK")
+        if upper.contains("OK") { QuickProbe::Present } else { QuickProbe::NoAnswer }
     }
 
     // ─── Background reader task ────────────────────────────────────────────────

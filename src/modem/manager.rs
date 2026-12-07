@@ -15,7 +15,7 @@ use crate::config::{Settings, SmsStorage};
 use crate::db::{Call, Contact, ModemSMS, SimCard, Sms, SmsStatus};
 use crate::webhook;
 
-use super::core::Modem;
+use super::core::{Modem, QuickProbe};
 use super::types::*;
 
 /// Call-audio settings: ffmpeg converts modem AMR recordings for Aliyun recognition.
@@ -858,6 +858,8 @@ impl ModemManager {
         let mut denied_streak: u32 = 0;
         let mut unanswered_since: Option<Instant> = None;
         let mut last_unanswered_report: Option<Instant> = None;
+        let mut no_sim_probes: u32 = 0;
+        const NO_SIM_FULL_INIT_EVERY: u32 = 10;
 
         loop {
             // If the port is no longer in the unavailable list, this worker is done.
@@ -876,16 +878,34 @@ impl ModemManager {
 
             // Quick probe: empty ports fail fast. Acquire the shared probe semaphore
             // so a large number of unavailable ports cannot overwhelm the USB hub.
-            let present = if std::mem::take(&mut skip_next_probe) {
-                true
+            let probe = if std::mem::take(&mut skip_next_probe) {
+                QuickProbe::Present
             } else {
                 let port_lock = self.port_open_lock(&com_port).await;
                 let _port_open_guard = port_lock.lock().await;
                 let _permit = self.probe_semaphore.acquire().await;
-                tokio::time::timeout(Duration::from_secs(10), Modem::quick_probe_port(&com_port, baud_rate))
+                tokio::time::timeout(Duration::from_secs(10), Modem::quick_probe_state(&com_port, baud_rate))
                     .await
-                    .unwrap_or(false)
+                    .unwrap_or(QuickProbe::NoAnswer)
             };
+            if probe == QuickProbe::NoSim {
+                // The module answers; only the SIM is missing (UK: all SIMs pulled for hours).
+                // Counted as missing it queued 100+ empty ports for the single fallback init
+                // slot, and hung modules waited behind them for hours.
+                self.set_port_module_connected(&com_port, true).await;
+                self.set_port_has_sim(&com_port, false).await;
+                probe_miss_streak = 0;
+                unanswered_since = None;
+                no_sim_probes = no_sim_probes.wrapping_add(1);
+                // A full init now and then still catches a SIM the module did not notice.
+                if no_sim_probes % NO_SIM_FULL_INIT_EVERY != 1 {
+                    tokio::time::sleep(probe_interval).await;
+                    continue;
+                }
+            } else {
+                no_sim_probes = 0;
+            }
+            let present = probe != QuickProbe::NoAnswer;
             if !present {
                 probe_miss_streak = probe_miss_streak.saturating_add(1);
                 let had_module = self.port_runtime.read().await.get(&com_port)
@@ -1140,7 +1160,7 @@ impl ModemManager {
                             log::debug!("Port {} quick probe passed but full init failed again: {}", com_port, e_raw);
                         }
                     } else {
-                        log::warn!("Port {} quick probe passed but full init failed: {}", com_port, e_raw);
+                        log::warn!("Port {} full init failed (quick probe {:?}): {}", com_port, probe, e_raw);
                         last_init_error = e_raw.clone();
                         repeat_count = 1;
                         last_repeat_report = Instant::now();

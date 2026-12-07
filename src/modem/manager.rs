@@ -4437,6 +4437,8 @@ impl ModemManager {
         let mut call_answered = false;
         // A line read early while waiting for +CLIP after RING, handled on the next turn.
         let mut deferred_line: Option<String> = None;
+        // When the current call first rang; a call never answered cannot ring for minutes.
+        let mut active_call_since: Option<Instant> = None;
 
         info!("[URC {}] handler started", sim_id);
 
@@ -4491,6 +4493,18 @@ impl ModemManager {
                 continue;
             }
 
+            if line == "RING"
+                && active_call_id.is_some()
+                && !call_answered
+                && !modem.inbound_call_answered.load(Ordering::SeqCst)
+                && active_call_since.is_some_and(|since| since.elapsed() >= Duration::from_secs(120))
+            {
+                log::warn!("[URC {}] call {:?} rang 2+ min without an end; treating it as ended so the new call is handled",
+                    sim_id, active_call_id);
+                line = "NO CARRIER".to_string();
+                deferred_line = Some("RING".to_string());
+            }
+
             if line == "RING" {
                 if active_call_id.is_none() {
                     // First RING — insert new inbound call record.
@@ -4506,6 +4520,7 @@ impl ModemManager {
                                 direction: "inbound".into(),
                             });
                             active_call_id = Some(id.clone());
+                            active_call_since = Some(Instant::now());
                             call_answered = false;
                             *modem.inbound_call_id.lock().await = Some(id.clone());
                             modem.inbound_call_answered.store(false, Ordering::SeqCst);
@@ -4551,6 +4566,11 @@ impl ModemManager {
                                 info!("[URC {}] call {} from {:?} is a Vinted voice code, which the platforms do not take; declining", sim_id, id, current_phone);
                                 if let Err(error) = modem.hangup_call().await {
                                     log::warn!("[URC {}] cannot decline Vinted call {}: {}", sim_id, id, error);
+                                }
+                                // Not every module reports NO CARRIER for its own ATH; without it the call
+                                // stayed active and every later RING on the port was ignored (UK: 5 of 54).
+                                if deferred_line.is_none() {
+                                    deferred_line = Some("NO CARRIER".to_string());
                                 }
                                 continue;
                             }

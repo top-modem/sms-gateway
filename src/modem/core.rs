@@ -829,13 +829,16 @@ impl Modem {
         if upper.contains("NOT INSERTED") || upper.contains("CME ERROR: 10\r") {
             return QuickProbe::NoSim;
         }
-        if upper.contains("+CPIN:") && !upper.contains("REMOVED")
-        {
+        // A "+CPIN:" without a final OK/ERROR can be an unsolicited report from a module whose
+        // AT parser is stuck on the remote SIM (UK COM5: "Present" for 25 min, AT never answered).
+        let answered = upper.contains("\r\nOK") || upper.contains("ERROR");
+        if answered && upper.contains("+CPIN:") && !upper.contains("REMOVED") {
             return QuickProbe::Present;
         }
-        // A plain OK with no CPIN info is unusual for a modem; still treat it as
-        // present so the full init can decide.
-        if upper.contains("OK") { QuickProbe::Present } else { QuickProbe::NoAnswer }
+        if !answered && !response.trim().is_empty() {
+            log::info!("[{}] quick probe got output but no final result: {:?}", com_port, response);
+        }
+        if answered && upper.contains("OK") { QuickProbe::Present } else { QuickProbe::NoAnswer }
     }
 
     // ─── Background reader task ────────────────────────────────────────────────

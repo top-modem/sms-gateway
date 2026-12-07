@@ -4391,6 +4391,13 @@ impl ModemManager {
                                 }
                                 continue;
                             }
+                            if current_phone.as_deref().is_some_and(super::flash_call::is_vinted_caller) {
+                                info!("[URC {}] call {} from {:?} is a Vinted voice code, which the platforms do not take; declining", sim_id, id, current_phone);
+                                if let Err(error) = modem.hangup_call().await {
+                                    log::warn!("[URC {}] cannot decline Vinted call {}: {}", sim_id, id, error);
+                                }
+                                continue;
+                            }
                             let voice_port = crate::transcribe::VoiceOtpSettings::load().await
                                 .is_ok_and(|settings| settings.handles(&modem.com_port));
                             let call_mode = match waiting {

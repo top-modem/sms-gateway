@@ -83,6 +83,16 @@ pub(super) async fn waiting_items(phone: &str) -> Vec<(String, String, Option<St
     items
 }
 
+/// UK Vinted voice codes come from these London lines (Viber flash calls use the same lines,
+/// so a number awaited for Viber is checked first). The platforms take no voice codes for Vinted.
+const VINTED_CALLER_PREFIXES: &[&str] = &["2081033", "2080925"];
+
+pub(super) fn is_vinted_caller(caller: &str) -> bool {
+    let digits: String = caller.chars().filter(char::is_ascii_digit).collect();
+    let national = digits.strip_prefix("44").or_else(|| digits.strip_prefix('0')).unwrap_or(&digits);
+    VINTED_CALLER_PREFIXES.iter().any(|prefix| national.starts_with(prefix))
+}
+
 pub(super) fn viber_code(caller: &str) -> Option<String> {
     let digits: Vec<char> = caller.chars().filter(char::is_ascii_digit).collect();
     (digits.len() >= 4).then(|| digits[digits.len() - 4..].iter().collect())
@@ -128,6 +138,14 @@ mod tests {
         assert_eq!(viber_code("123"), None);
         assert_eq!(viber_message("+447700900123"), "来电号码转短信[+447700900123]:447700900123");
         assert_eq!(viber_message("447700900123"), "来电号码转短信[+447700900123]:447700900123");
+    }
+
+    #[test]
+    fn vinted_lines_are_recognised() {
+        assert!(is_vinted_caller("02081033139"));
+        assert!(is_vinted_caller("+442080925845"));
+        assert!(!is_vinted_caller("01134678552"));
+        assert!(!is_vinted_caller("02038564000"));
     }
 
     #[test]

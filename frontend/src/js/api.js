@@ -184,7 +184,7 @@ class ApiClient {
     }
 
     /**
-     * Save the phone number locally; physical SIMs also write the own-number phonebook.
+     * Save the phone number locally (the SIM is not written).
      * @param {string} simId - SIM card ID (ICCID)
      * @param {string} phoneNumber - Phone number to write
      */

@@ -44,6 +44,97 @@ async fn write_serial(write: &mut WriteHalf<SerialStream>, bytes: &[u8], name: &
     }
 }
 
+/// UK modules use SIMs from a remote SIM bank, so module reboots and SIM failures are paced
+/// fleet-wide: a link stall made ~55 ports fail at once and 55 reboots re-read every SIM together.
+pub(crate) struct SimPacing {
+    state: std::sync::Mutex<SimPacingState>,
+}
+
+#[derive(Default)]
+struct SimPacingState {
+    failures: std::collections::HashMap<String, Instant>,
+    reboots: std::collections::VecDeque<Instant>,
+    outage_until: Option<Instant>,
+}
+
+impl SimPacing {
+    /// Ports failing within this window count towards a SIM bank outage.
+    const OUTAGE_WINDOW: Duration = Duration::from_secs(60);
+    const OUTAGE_PORTS: usize = 8;
+    /// Reboots stay on hold this long after the last new failure of an outage.
+    const OUTAGE_HOLD: Duration = Duration::from_secs(120);
+    const REBOOTS_PER_MINUTE: usize = 4;
+
+    /// Records a SIM failure; true while failures look like a SIM bank / network outage.
+    pub(crate) fn note_failure(&self, com_port: &str) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        state.failures.retain(|_, at| now.duration_since(*at) < Self::OUTAGE_WINDOW);
+        let new_port = state.failures.insert(com_port.to_string(), now).is_none();
+        let failing = state.failures.len();
+        let was_outage = state.outage_until.is_some_and(|until| now < until);
+        if failing >= Self::OUTAGE_PORTS && (new_port || !was_outage) {
+            if !was_outage {
+                warn!("[SIM bank] {} ports reported a SIM failure within {} s: treating it as a SIM bank / network link outage; module reboots are held until it ends",
+                    failing, Self::OUTAGE_WINDOW.as_secs());
+            }
+            state.outage_until = Some(now + Self::OUTAGE_HOLD);
+        }
+        state.outage_until.is_some_and(|until| now < until)
+    }
+
+    /// A slot for one module reboot: none during an outage, at most a few per minute.
+    pub(crate) fn take_reboot_slot(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if state.outage_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        if state.outage_until.take().is_some() {
+            info!("[SIM bank] no new SIM failures for {} s: SIM bank link outage over", Self::OUTAGE_HOLD.as_secs());
+        }
+        while state.reboots.front().is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60)) {
+            state.reboots.pop_front();
+        }
+        if state.reboots.len() >= Self::REBOOTS_PER_MINUTE {
+            return false;
+        }
+        state.reboots.push_back(now);
+        true
+    }
+}
+
+pub(crate) fn sim_pacing() -> &'static SimPacing {
+    static PACING: std::sync::OnceLock<SimPacing> = std::sync::OnceLock::new();
+    PACING.get_or_init(|| SimPacing { state: Default::default() })
+}
+
+#[cfg(test)]
+mod sim_pacing_tests {
+    use super::*;
+
+    #[test]
+    fn many_ports_failing_together_hold_reboots() {
+        let pacing = SimPacing { state: Default::default() };
+        for port in 1..SimPacing::OUTAGE_PORTS {
+            assert!(!pacing.note_failure(&format!("COM{}", port)));
+        }
+        assert!(pacing.note_failure("COM99"));
+        assert!(!pacing.take_reboot_slot());
+    }
+
+    #[test]
+    fn reboots_are_limited_per_minute() {
+        let pacing = SimPacing { state: Default::default() };
+        for _ in 0..SimPacing::REBOOTS_PER_MINUTE {
+            assert!(pacing.take_reboot_slot());
+        }
+        assert!(!pacing.take_reboot_slot());
+        assert!(Modem::touches_sim("AT+CPIN?\r\n"));
+        assert!(!Modem::touches_sim("AT+CSQ\r\n"));
+    }
+}
+
 /// Result of the recovery worker's short AT+CPIN? exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickProbe {
@@ -88,6 +179,8 @@ const RAW_TERMINATORS: &[&[u8]] = &[
 
 const MAX_RETRIES: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(500);
+/// Commands answered from the remote SIM bank (UK modules, SIMs in HK) wait on internet round trips.
+const SIM_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_LINE_BUF: usize = 64 * 1024;
 
 /// Shared routing state between the background reader task and the command processor.
@@ -968,12 +1061,13 @@ impl Modem {
                     if at_command.counted { pending_commands.fetch_sub(1, Ordering::SeqCst); }
                     break;
                 }
+                let sim_command = Self::touches_sim(&at_command.command);
                 match Self::execute_command_impl(
                     &write_half,
                     &reader_state,
                     &at_command.command,
                     &name,
-                    Duration::from_secs(8),
+                    if sim_command { SIM_COMMAND_TIMEOUT } else { Duration::from_secs(8) },
                     &command_lock,
                 )
                 .await
@@ -985,7 +1079,9 @@ impl Modem {
                         }
                         break;
                     }
-                    Err(_e) if at_command.retries < MAX_RETRIES => {
+                    // Resending a SIM command while the module still waits on the remote SIM
+                    // piled commands up until the module stopped answering.
+                    Err(e) if at_command.retries < MAX_RETRIES && !(sim_command && e.kind() == io::ErrorKind::TimedOut) => {
                         at_command.retries += 1;
                         tokio::time::sleep(RETRY_DELAY).await;
                     }
@@ -999,6 +1095,16 @@ impl Modem {
                 }
             }
         }
+    }
+
+    /// Commands the module answers only after reading the SIM.
+    fn touches_sim(command: &str) -> bool {
+        const SIM_COMMANDS: &[&str] = &[
+            "AT+CPIN", "AT+CCID", "AT+QCCID", "AT+CIMI", "AT+CNUM", "AT+CPBS", "AT+CPBW", "AT+CPBR",
+            "AT+CSCA", "AT+CPMS", "AT+CRSM", "AT+CSIM", "AT$QCPBMPREF",
+        ];
+        let upper = command.trim_start().to_ascii_uppercase();
+        SIM_COMMANDS.iter().any(|prefix| upper.starts_with(prefix))
     }
 
     /// Send one AT command and await its response.
@@ -1204,13 +1310,19 @@ impl Modem {
     /// (e.g. the eSIM module) can force a refresh after switching profiles, instead
     /// of waiting for the next hot-swap detection cycle.
     pub(crate) async fn init_sim_info(&self) -> anyhow::Result<()> {
-        let (iccid_result, imsi_result, phone_result) = tokio::join!(
-            self.get_sim_iccid(),
-            self.get_sim_imsi(),
-            self.get_phone_number()
-        );
-
+        let (iccid_result, imsi_result) = tokio::join!(self.get_sim_iccid(), self.get_sim_imsi());
         let iccid = iccid_result.ok().flatten();
+        // Every SIM read crosses the internet to the remote SIM bank: skip AT+CNUM once the number is known.
+        let known_number = match iccid.as_deref() {
+            Some(id) => SimCard::find_by_conditions(Some(&crate::esim::normalize_iccid(id)), None, None, None).await
+                .ok()
+                .and_then(|cards| cards.into_iter().next())
+                .and_then(|card| card.phone_number)
+                .is_some_and(|phone| !phone.trim().is_empty()),
+            None => false,
+        };
+        let phone_result = if known_number { Ok(None) } else { self.get_phone_number().await };
+
         let imsi = imsi_result.ok().flatten();
         // Normalize the modem-reported MSISDN before storing: digits only,
         // no `+` prefix, no leading zeros.
@@ -2379,29 +2491,6 @@ impl Modem {
             .await
     }
 
-    /// Write the user's own phone number into the SIM "Own Number" phonebook.
-    /// Sequence: AT+CPBS="ON" then AT+CPBW=1,"<phone_number>",145
-    pub async fn write_phone_number(&self, phone_number: &str) -> io::Result<()> {
-        let mut last_error = None;
-        // Right after a network-mode switch the SIM phonebook often answers ERROR for a few seconds.
-        for attempt in 0..3 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-            }
-            let _ = self.send_command_with_ok("AT$QCPBMPREF=1\r\n").await;
-            let written = async {
-                self.send_command_with_ok("AT+CPBS=\"ON\"\r\n").await?;
-                self.send_command_with_ok(&format!("AT+CPBW=1,\"{}\",145\r\n", phone_number)).await
-            }
-            .await;
-            match written {
-                Ok(_) => return Ok(()),
-                Err(error) => last_error = Some(error),
-            }
-        }
-        Err(last_error.unwrap_or_else(|| io::Error::other("SIM phonebook write failed")))
-    }
-
     fn parse_phone_number(response: &str) -> Option<String> {
         response
             .lines()
@@ -2485,6 +2574,42 @@ impl Modem {
 
     fn clear_sim_recovery_backoff(&self) {
         Self::sim_recoveries().remove(&self.com_port);
+        Self::sim_failure_streak(&self.com_port, false);
+    }
+
+    /// How long this port has answered CPIN with CME 13/50 (per COM port, across handles).
+    fn sim_failure_streak(com_port: &str, failing: bool) -> Duration {
+        static SINCE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> =
+            std::sync::OnceLock::new();
+        let mut since = SINCE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if !failing {
+            since.remove(com_port);
+            return Duration::ZERO;
+        }
+        since.entry(com_port.to_string()).or_insert_with(Instant::now).elapsed()
+    }
+
+    /// The SIMs sit in a remote SIM bank: a CME 13 is mostly a stalled link that comes back by
+    /// itself, while a reboot re-reads the whole SIM over that link.
+    pub(crate) const SIM_FAILURE_GRACE: Duration = Duration::from_secs(45);
+
+    /// Whether a CME 13/50 on this port should now be answered with a recovery reboot.
+    pub(crate) async fn sim_failure_reboot_due(&self, cause: &io::Error) -> bool {
+        let failing_for = Self::sim_failure_streak(&self.com_port, true);
+        if sim_pacing().note_failure(&self.com_port) {
+            return false;
+        }
+        if failing_for < Self::SIM_FAILURE_GRACE {
+            info!("[CPIN恢复] 端口 {} {} 已持续 {} 秒，等待远程 SIM 自行恢复（{} 秒后再重启）",
+                self.com_port, cause, failing_for.as_secs(), Self::SIM_FAILURE_GRACE.as_secs());
+            return false;
+        }
+        if !self.sim_recovery_allowed().await {
+            info!("[CPIN恢复] 端口 {} 仍为 {}，恢复重启处于退避期或排队中", self.com_port, cause);
+            return false;
+        }
+        Self::sim_failure_streak(&self.com_port, false);
+        true
     }
 
     /// Whether an `AT+CFUN=1,1` SIM recovery may run now. eSIM machines recover with
@@ -2498,6 +2623,7 @@ impl Modem {
         let now = Instant::now();
         match recoveries.get(&self.com_port).copied() {
             Some((at, count)) if now.duration_since(at) < Self::sim_recovery_cooldown(count) => false,
+            _ if !sim_pacing().take_reboot_slot() => false,
             previous => {
                 let count = previous.map_or(1, |(_, count)| count.saturating_add(1));
                 recoveries.insert(self.com_port.clone(), (now, count));
@@ -2606,20 +2732,9 @@ impl Modem {
             anyhow::bail!("Receiving SIM identity changed; no SIM write performed");
         }
         match machine_type {
-            MachineType::Normal | MachineType::Msim => {
-                for command in [
-                    "AT$QCPBMPREF=1\r\n".to_string(),
-                    "AT+CPBS=\"ON\"\r\n".to_string(),
-                    format!("AT+CPBW=1,\"+{}\",145\r\n", identity.phone_number),
-                ] {
-                    let response = self.send_command_exclusive(&command, &command_guard).await?;
-                    if !response.contains("OK\r\n") {
-                        anyhow::bail!("Welcome SMS phonebook command rejected; identity not saved");
-                    }
-                }
-            }
-            MachineType::Esim => {}
-            MachineType::Unknown => anyhow::bail!("Cannot verify machine type; no SIM write performed"),
+            // No SIM phonebook write: it crossed the internet to the remote SIM bank and hung modules.
+            MachineType::Normal | MachineType::Msim | MachineType::Esim => {}
+            MachineType::Unknown => anyhow::bail!("Cannot verify machine type; identity not saved"),
         }
         drop(command_guard);
         if card.save_welcome_sms_identity(&identity.phone_number, identity.operator).await? {
@@ -2801,11 +2916,7 @@ impl Modem {
         if !Self::is_recoverable_sim_error(&first_err) {
             return Err(first_err);
         }
-        if !self.sim_recovery_allowed().await {
-            info!(
-                "[CPIN恢复] 端口 {} 仍为 {}，恢复重启处于退避期，稍后再发 AT+CFUN=1,1",
-                self.com_port, first_err
-            );
+        if !self.sim_failure_reboot_due(&first_err).await {
             return Err(first_err);
         }
         Err(self.start_sim_recovery_reboot(&first_err).await)

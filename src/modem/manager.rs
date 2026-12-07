@@ -1186,6 +1186,7 @@ impl ModemManager {
                     } else if stuck_since.get_or_insert_with(Instant::now).elapsed() >= AUTO_RESET_AFTER
                         && auto_resets < AUTO_RESET_MAX
                         && last_auto_reset.is_none_or(|at| at.elapsed() >= AUTO_RESET_EVERY)
+                        && super::core::sim_pacing().take_reboot_slot()
                     {
                         log::warn!(
                             "[auto-recover {}] module stuck for {} s ({}); sending AT+CFUN=1,1 ({}/{})",
@@ -1926,7 +1927,7 @@ impl ModemManager {
                     return Err(anyhow::anyhow!("No SIM detected"));
                 }
                 Err(e) => {
-                    if Modem::is_recoverable_sim_error(&e) && modem.sim_recovery_allowed().await {
+                    if Modem::is_recoverable_sim_error(&e) && modem.sim_failure_reboot_due(&e).await {
                         let reboot = modem.start_sim_recovery_reboot(&e).await;
                         return Err(anyhow::anyhow!("{} imei={:?}", reboot, last_imei));
                     }
@@ -3494,6 +3495,10 @@ impl ModemManager {
         if self.restart_block_reason(com_port).await.is_some() {
             return false;
         }
+        if !super::core::sim_pacing().take_reboot_slot() {
+            log::info!("[auto-recover {}] restart deferred: SIM bank outage or too many module reboots this minute", com_port);
+            return false;
+        }
         let transcribe_cfg = self.transcribe_config.read().await.clone();
         self.manual_restarting_ports_insert(com_port).await;
         tokio::spawn(self.clone().manual_restart_port(com_port.to_string(), sse, transcribe_cfg));
@@ -3800,13 +3805,12 @@ impl ModemManager {
         modem.get_sms_storage_status().await.map_err(Into::into)
     }
 
-    /// Save eSIM numbers locally; physical SIMs also write the own-number phonebook when
-    /// `write_sim` is set. UK: 10 of 2085 phonebook writes left the module answering nothing.
+    /// Save the number in the local database only. Writing the SIM own-number phonebook went over
+    /// the internet to the remote SIM bank and left 10 of 2085 UK modules answering nothing.
     pub async fn set_sim_phone_number(
         &self,
         sim_id: &str,
         phone_number: &str,
-        write_sim: bool,
     ) -> anyhow::Result<()> {
         let phone_guard = SimCard::lock_phone_number(sim_id).await;
         let modem = self
@@ -3827,15 +3831,7 @@ impl ModemManager {
             return Ok(());
         }
 
-        if !write_sim {
-            log::info!("[SIM:{}] saving phone number {} locally (no SIM phonebook write)", sim_id, phone_number);
-        } else {
-            log::info!("[SIM:{}] Writing phone number {} to SIM own-number phonebook", sim_id, phone_number);
-            if let Err(error) = modem.write_phone_number(phone_number).await {
-                // The number is still valid; keep it locally so the dashboard and platform can use it.
-                log::warn!("[SIM:{}] SIM own-number write failed, saving {} to the local DB only: {}", sim_id, phone_number, error);
-            }
-        }
+        log::info!("[SIM:{}] saving phone number {} locally", sim_id, phone_number);
 
         // Update DB and in-memory cache so the dashboard shows the new number immediately.
         match SimCard::find_by_conditions(Some(sim_id), None, None, None).await {
@@ -3845,7 +3841,7 @@ impl ModemManager {
                         log::warn!("[SIM:{}] Wrote phone number to SIM but failed to update local DB: {}", sim_id, e);
                     } else {
                         self.update_sim_cache(card).await;
-                        log::info!("[SIM:{}] Phone number {} saved to SIM and local DB/cache updated", sim_id, phone_number);
+                        log::info!("[SIM:{}] Phone number {} saved to local DB/cache", sim_id, phone_number);
                     }
                 } else {
                     log::warn!("[SIM:{}] Wrote phone number to SIM but no local DB record found to update", sim_id);

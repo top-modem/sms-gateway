@@ -406,11 +406,16 @@ where
         t.errors.clear();
         t.results.clear();
     }
-    let mut results = futures::stream::iter(targets.into_iter().map(|info| {
+    let stagger = task_type == "ussd";
+    let mut results = futures::stream::iter(targets.into_iter().enumerate().map(|(index, info)| {
         let mm = mm.clone();
         let lookup = &lookup;
         let task = task.clone();
         async move {
+            if stagger && index < concurrency {
+                // Same pacing as auto mode: SIM re-authentication goes over the remote SIM bank link.
+                tokio::time::sleep(Duration::from_secs(3 * index as u64)).await;
+            }
             if task.read().await.cancel_requested {
                 return PhoneResult { com_port: info.com_port, sim_id: info.sim_id, phone_number: None,
                     status: PhoneResultStatus::Skipped, message: "已停止".to_string() };
@@ -477,6 +482,10 @@ async fn ussd_auto(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_port
     const SCAN_INTERVAL: Duration = Duration::from_secs(3);
     // A port without 2G coverage must not hold a slot for long; it gets another turn later.
     const MAX_2G_WAIT: Duration = Duration::from_secs(180);
+    // Each start switches the network mode, which re-authenticates the SIM over the remote
+    // SIM bank link: one start at a time spreads that load.
+    const USSD_START_SPACING: Duration = Duration::from_secs(3);
+    let mut last_start: Option<std::time::Instant> = None;
     let stop = task.read().await.stop.clone();
     {
         let mut t = task.write().await;
@@ -505,7 +514,9 @@ async fn ussd_auto(mm: Arc<ModemManager>, task: TaskHandle, code: &str, com_port
             waiting = candidates.len();
             candidates.retain(|s| failures.get(&s.sim_id).is_none_or(|(count, at)| now.duration_since(*at) >= retry_cooldown(*count)));
             candidates.sort_by_key(|s| (failures.get(&s.sim_id).map_or(0, |(count, _)| *count), extract_com_index(&s.com_port)));
-            for info in candidates.into_iter().take(USSD_CONCURRENCY - running.len()) {
+            let paced = last_start.is_none_or(|at: std::time::Instant| now.duration_since(at) >= USSD_START_SPACING);
+            for info in candidates.into_iter().take(if paced { 1 } else { 0 }) {
+                last_start = Some(now);
                 in_flight.insert(info.sim_id.clone());
                 task.write().await.busy_ports.insert(info.com_port.to_ascii_uppercase());
                 let (mm, code, stop) = (mm.clone(), code.to_string(), stop.clone());
@@ -757,7 +768,7 @@ async fn write_phone_number(
     sim_id: &str,
     phone: &str,
 ) -> anyhow::Result<()> {
-    mm.set_sim_phone_number(sim_id, phone, false).await?;
+    mm.set_sim_phone_number(sim_id, phone).await?;
     if let Some(mut sim_card) = SimCard::query_all()
         .await?
         .into_iter()

@@ -846,8 +846,9 @@ impl ModemManager {
         // A module that answers AT but keeps reporting no SIM after a SIM swap (no hot-plug
         // detection) or never finishes init only recovers by a reboot.
         const AUTO_RESET_AFTER: Duration = Duration::from_secs(120);
-        const AUTO_RESET_EVERY: Duration = Duration::from_secs(600);
-        const AUTO_RESET_MAX: u8 = 3;
+        // UK COM4: the first reset was not taken, the next one only came 10 min later.
+        const AUTO_RESET_EVERY: Duration = Duration::from_secs(180);
+        const AUTO_RESET_MAX: u8 = 8;
         let mut stuck_since: Option<Instant> = None;
         let mut last_auto_reset: Option<Instant> = None;
         let mut auto_resets: u8 = 0;
@@ -3799,11 +3800,13 @@ impl ModemManager {
         modem.get_sms_storage_status().await.map_err(Into::into)
     }
 
-    /// Save eSIM numbers locally; physical SIMs also write the own-number phonebook.
+    /// Save eSIM numbers locally; physical SIMs also write the own-number phonebook when
+    /// `write_sim` is set. UK: 10 of 2085 phonebook writes left the module answering nothing.
     pub async fn set_sim_phone_number(
         &self,
         sim_id: &str,
         phone_number: &str,
+        write_sim: bool,
     ) -> anyhow::Result<()> {
         let phone_guard = SimCard::lock_phone_number(sim_id).await;
         let modem = self
@@ -3824,10 +3827,14 @@ impl ModemManager {
             return Ok(());
         }
 
-        log::info!("[SIM:{}] Writing phone number {} to SIM own-number phonebook", sim_id, phone_number);
-        if let Err(error) = modem.write_phone_number(phone_number).await {
-            // The number is still valid; keep it locally so the dashboard and platform can use it.
-            log::warn!("[SIM:{}] SIM own-number write failed, saving {} to the local DB only: {}", sim_id, phone_number, error);
+        if !write_sim {
+            log::info!("[SIM:{}] saving phone number {} locally (no SIM phonebook write)", sim_id, phone_number);
+        } else {
+            log::info!("[SIM:{}] Writing phone number {} to SIM own-number phonebook", sim_id, phone_number);
+            if let Err(error) = modem.write_phone_number(phone_number).await {
+                // The number is still valid; keep it locally so the dashboard and platform can use it.
+                log::warn!("[SIM:{}] SIM own-number write failed, saving {} to the local DB only: {}", sim_id, phone_number, error);
+            }
         }
 
         // Update DB and in-memory cache so the dashboard shows the new number immediately.

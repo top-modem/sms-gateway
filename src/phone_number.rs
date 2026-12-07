@@ -757,7 +757,7 @@ async fn write_phone_number(
     sim_id: &str,
     phone: &str,
 ) -> anyhow::Result<()> {
-    mm.set_sim_phone_number(sim_id, phone).await?;
+    mm.set_sim_phone_number(sim_id, phone, false).await?;
     if let Some(mut sim_card) = SimCard::query_all()
         .await?
         .into_iter()

@@ -988,7 +988,7 @@ impl ModemManager {
                 break;
             }
             let port_lock = self.port_open_lock(&com_port).await;
-            let _port_open_guard = port_lock.lock().await;
+            let port_open_guard = port_lock.lock().await;
             let result = Self::initialize_single_modem_safe(
                 com_port.clone(),
                 baud_rate,
@@ -1133,6 +1133,9 @@ impl ModemManager {
                     break;
                 }
                 Err(e) => {
+                    // The auto-reset below locks this port again; holding the guard deadlocked
+                    // the worker for good (UK: every auto-reset port stayed dead until 重启端口).
+                    drop(port_open_guard);
                     let permission_denied = e.chain().any(|cause| {
                         cause
                             .downcast_ref::<std::io::Error>()

@@ -4611,10 +4611,14 @@ impl ModemManager {
                             }
                             let voice_port = crate::transcribe::VoiceOtpSettings::load().await
                                 .is_ok_and(|settings| settings.handles(&modem.com_port));
+                            // Nothing awaited is handled in full as well: WhatsApp called a number no
+                            // platform listed (UK 12:49 COM33) and the listen-only call lost the code. The
+                            // code is uploaded only if an order for it exists when it is read.
                             let call_mode = match waiting {
                                 super::flash_call::WaitingFor::WhatsApp | super::flash_call::WaitingFor::OtherApp
-                                    | super::flash_call::WaitingFor::ViberOrVoice => super::voice_otp::CallMode::VoiceOtp,
-                                _ => super::voice_otp::CallMode::TranscribeOnly,
+                                    | super::flash_call::WaitingFor::ViberOrVoice
+                                    | super::flash_call::WaitingFor::Nothing => super::voice_otp::CallMode::VoiceOtp,
+                                super::flash_call::WaitingFor::Viber => super::voice_otp::CallMode::TranscribeOnly,
                             };
                             if voice_port {
                                 info!("[URC {}] call {} from {:?}: platform waits for {:?}; answering as {:?}", sim_id, id, current_phone, waiting, call_mode);

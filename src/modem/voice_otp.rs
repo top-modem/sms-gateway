@@ -589,12 +589,15 @@ pub(super) async fn maybe_start(
                 LISTEN_ONLY, false).await,
         };
         if let (Ok(()), Some(otp)) = (&outcome, progress.otp.clone()) {
+            // The order may have reached the waiting list while the call ran.
+            let awaited = if awaited.is_empty() { awaited_items(&io.sim_id).await } else { awaited.clone() };
             let label = code_label(progress.app.as_deref(), &otp, &awaited);
             log::info!("[Voice {}] call={} code {} heard as app {:?}; awaited {:?}; labelled {:?}",
                 modem.com_port, call_id, otp, progress.app, awaited, label);
             // A WhatsApp call to a number awaited only for Ticketmaster is not that order's code.
             // RedLine FAE: the platforms take no Vinted voice codes ("Code kind not accepted").
-            let upload = (label.is_some() || progress.app.is_none()) && progress.app.as_deref() != Some("Vinted");
+            let upload = !awaited.is_empty() && (label.is_some() || progress.app.is_none())
+                && progress.app.as_deref() != Some("Vinted");
             tokio::spawn(deliver_as_sms(modem.clone(), io.sim_id.clone(), call_id.clone(),
                 label.or(progress.app.clone()), otp, io.sse.clone(), upload));
         } else if progress.app.is_none() && awaited.iter().any(|(label, _)| is_viber(label))

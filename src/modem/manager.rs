@@ -2462,18 +2462,34 @@ impl ModemManager {
                     .unwrap_or(false);
                 // Probes run every cycle, so a live module answers something; total silence with
                 // failing commands is a hung module (UK: AT never answered until a power cycle).
+                // An OS error (access denied after the pool re-enumerated the port) is a dead handle,
+                // not a hung module: the USB replug path below reopens it without a reboot
+                // (UK: 151 such ports were held here behind deferred reboots).
                 let silent = modem.silent_for();
-                if !status_ready && status.is_none() && silent >= DEAD_MODULE_SILENCE {
+                let handle_gone = status_error.as_deref().is_some_and(|error| error.contains("os error"));
+                if !status_ready && status.is_none() && !handle_gone && silent >= DEAD_MODULE_SILENCE
+                    && mgr.clone().restart_port_in_background(&modem.com_port).await
+                {
                     log::warn!(
                         "[auto-recover {}] module sent nothing for {} s while AT commands failed ({:?}); restarting it",
                         modem.com_port, silent.as_secs(), status_error
                     );
-                    mgr.clone().restart_port_in_background(&modem.com_port).await;
                     return ProbeOutcome::TransientIssue {
                         iccid,
                         com_port: modem.com_port.clone(),
                         hide_identity: false,
                         sim_unreadable: false,
+                    };
+                }
+                if handle_gone && !status_ready {
+                    log::warn!(
+                        "[USB_REPLUG_RECOVERY] {} serial handle failed ({:?}); reopening the port",
+                        modem.com_port, status_error
+                    );
+                    return ProbeOutcome::ConfirmedAbsent {
+                        iccid,
+                        com_port: modem.com_port.clone(),
+                        modem,
                     };
                 }
                 if status_error.as_deref().is_some_and(Modem::is_sim_recovery_reboot) {
@@ -3594,7 +3610,13 @@ impl ModemManager {
             return false;
         }
         if !super::core::sim_pacing().take_reboot_slot() {
-            log::info!("[auto-recover {}] restart deferred: SIM bank outage or too many module reboots this minute", com_port);
+            static LAST_LOG: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Instant>>> =
+                std::sync::LazyLock::new(Default::default);
+            let mut last_log = LAST_LOG.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last_log.get(com_port).is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                last_log.insert(com_port.to_string(), Instant::now());
+                log::info!("[auto-recover {}] restart deferred: SIM bank outage or too many module reboots this minute", com_port);
+            }
             return false;
         }
         let transcribe_cfg = self.transcribe_config.read().await.clone();

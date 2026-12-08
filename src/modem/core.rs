@@ -2621,19 +2621,26 @@ impl Modem {
 
     fn clear_sim_recovery_backoff(&self) {
         Self::sim_recoveries().remove(&self.com_port);
-        Self::sim_failure_streak(&self.com_port, false);
     }
 
-    /// How long this port has answered CPIN with CME 13/50 (per COM port, across handles).
+    /// How long this port has kept reporting CME 13/50 (per COM port, across handles). Not
+    /// cleared by CPIN READY: UK COM89 answered CPIN READY but CME 13 on the ICCID read, and the
+    /// grace restarted every init so it was never rebooted. A minute without failures starts over.
     fn sim_failure_streak(com_port: &str, failing: bool) -> Duration {
-        static SINCE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> =
+        static SINCE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (Instant, Instant)>>> =
             std::sync::OnceLock::new();
         let mut since = SINCE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         if !failing {
             since.remove(com_port);
             return Duration::ZERO;
         }
-        since.entry(com_port.to_string()).or_insert_with(Instant::now).elapsed()
+        let now = Instant::now();
+        let entry = since.entry(com_port.to_string()).or_insert((now, now));
+        if now.duration_since(entry.1) > Duration::from_secs(60) {
+            entry.0 = now;
+        }
+        entry.1 = now;
+        now.duration_since(entry.0)
     }
 
     /// The SIMs sit in a remote SIM bank: a CME 13 is mostly a stalled link that comes back by
@@ -2647,8 +2654,14 @@ impl Modem {
             return false;
         }
         if failing_for < Self::SIM_FAILURE_GRACE {
-            info!("[CPIN恢复] 端口 {} {} 已持续 {} 秒，等待远程 SIM 自行恢复（{} 秒后再重启）",
-                self.com_port, cause, failing_for.as_secs(), Self::SIM_FAILURE_GRACE.as_secs());
+            static LAST_LOG: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> =
+                std::sync::LazyLock::new(Default::default);
+            let mut last_log = LAST_LOG.lock().unwrap_or_else(|e| e.into_inner());
+            if last_log.get(&self.com_port).is_none_or(|at| at.elapsed() >= Duration::from_secs(15)) {
+                last_log.insert(self.com_port.clone(), Instant::now());
+                info!("[CPIN恢复] 端口 {} {} 已持续 {} 秒，等待远程 SIM 自行恢复（{} 秒后再重启）",
+                    self.com_port, cause, failing_for.as_secs(), Self::SIM_FAILURE_GRACE.as_secs());
+            }
             return false;
         }
         if !self.sim_recovery_allowed().await {

@@ -1692,7 +1692,27 @@ pub async fn pick_upload_item_for_message(platform: &str, item_ids: &[String], m
             return Ok(Some(item_id.clone()));
         }
     }
+    // Named by nobody: the one item whose usual code length matches (Yahoo 6, Telegram 5).
+    if let Some(length) = message_code_length(message) {
+        let mut matching = Vec::new();
+        for item_id in item_ids {
+            if item_code_length(platform, item_id).await? == Some(length) {
+                matching.push(item_id.clone());
+            }
+        }
+        if let [only] = matching.as_slice() {
+            return Ok(Some(only.clone()));
+        }
+    }
     Ok(item_ids.first().cloned())
+}
+
+fn message_code_length(message: &str) -> Option<usize> {
+    static CODE: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"(?<![\d])\d(?:[ -]?\d){3,7}(?![\d])").expect("valid code pattern")
+    });
+    let found = CODE.find_iter(message).next()?.ok()?;
+    Some(found.as_str().chars().filter(char::is_ascii_digit).count())
 }
 
 /// Whether the SMS names one of these items of `platform`, e.g. "Telegram code: 72850".
@@ -1729,7 +1749,17 @@ pub async fn message_names_other_item(platform: &str, item_ids: &[String], messa
 
 /// Stricter than `message_names_item`: only distinctive words, so "Any other" or "code" never count.
 fn message_names_service(message: &str, item_name: &str) -> bool {
-    const GENERIC: &[&str] = &["other", "code", "your", "voice", "live", "mail", "messenger", "verification", "account"];
+    // Plain English words that are also catalog item names ("HELLO CYCLING", "send", "money"):
+    // UK "Hello - 430098" was taken for HELLO CYCLING and uploaded without the Yahoo prefix.
+    const GENERIC: &[&str] = &[
+        "other", "code", "your", "voice", "live", "mail", "messenger", "verification", "account",
+        "hello", "send", "money", "know", "price", "support", "payment", "rewards", "course", "surveys",
+        "access", "airlines", "factory", "menu", "with", "view", "league", "major", "five",
+        "gaming", "game", "cash", "coin", "test", "bakery", "wave", "flip", "keep", "peach", "soup",
+        "ping", "club", "coffee", "shop", "life", "point", "wallet", "pass", "card", "plus", "online",
+        "family", "express", "global", "energy", "health", "bike", "share", "cloud", "chat", "talk",
+        "meet", "dating", "link", "works", "cycling", "sign", "time", "here", "this", "from",
+    ];
     let words: Vec<String> = message
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -3418,6 +3448,9 @@ mod hardware_type_tests {
         assert!(!message_names_service("Your code is 12345", "Any other"));
         assert!(!message_names_service("Your verification code is 12345", "GoogleVoice"));
         assert!(!message_names_service("来电号码转短信[+447700900123]:447700900123", "Viber"));
+        assert!(!message_names_service("Hello - 430098", "HELLO CYCLING"));
+        assert!(message_names_service("Your LINE verification code is 1234", "LINE（赖）"));
+        assert_eq!(message_code_length("Hello - 430098"), Some(6));
     }
 
     #[tokio::test]

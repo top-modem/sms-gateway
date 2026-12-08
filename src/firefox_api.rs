@@ -349,6 +349,8 @@ pub fn is_unretryable_platform_rejection(resp: &ApiResponse) -> bool {
         || reason.contains("验证码长度")
         // The number is gone from the platform (手机号不存在或已释放, 号码已释放、被卡商下线或已关闭).
         || reason.contains("已释放")
+        // No order has taken this number on the platform.
+        || reason.contains("手机号未提取")
         || reason.contains("未找到验证码")
         || reason.contains("未检索到SmsCode")
         || {

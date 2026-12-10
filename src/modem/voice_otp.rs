@@ -61,6 +61,25 @@ trait CallIo: Sync {
     fn dtmf(&self, digit: char) -> impl Future<Output = Result<()>> + Send;
     fn hangup(&self) -> impl Future<Output = Result<()>> + Send;
     fn finish_remote_recording(&self) -> impl Future<Output = Result<()>> + Send;
+    /// Call list, radio and concurrent voice calls, for the trace.
+    fn diagnostics(&self) -> impl Future<Output = String> + Send;
+    /// Speech parts of a recording, for the trace.
+    fn speech(&self, audio: &[u8]) -> impl Future<Output = Option<String>> + Send;
+}
+
+/// Ports with a voice flow running: port -> (call id, start).
+fn running_voice_calls() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, (String, std::time::Instant)>> {
+    static CALLS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>> =
+        std::sync::LazyLock::new(Default::default);
+    CALLS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn compact_reply(reply: &str) -> String {
+    reply.split("\r\n").map(str::trim).filter(|line| !line.is_empty() && *line != "OK").collect::<Vec<_>>().join(" ")
+}
+
+fn mark(progress: &mut VoiceOtpProgress, since: Instant, event: impl std::fmt::Display) {
+    progress.trace.push(format!("{:.1}s {}", since.elapsed().as_secs_f32(), event));
 }
 
 struct LocalCall {
@@ -165,6 +184,27 @@ impl CallIo for LocalCall {
         self.modem.stop_ended_voice_recording(&self.call_id, &self.sim_id).await?;
         self.modem.voice_otp_finishing.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    async fn diagnostics(&self) -> String {
+        let mut parts = Vec::new();
+        for command in ["AT+CLCC\r\n", "AT+QNWINFO\r\n", "AT+CSQ\r\n"] {
+            match self.modem.voice_call_query(&self.call_id, &self.sim_id, command).await {
+                Ok(reply) => parts.push(compact_reply(&reply)),
+                Err(error) => parts.push(format!("{} failed: {}", command.trim(), error)),
+            }
+        }
+        let others: Vec<String> = running_voice_calls().iter()
+            .filter(|(port, _)| **port != self.modem.com_port)
+            .map(|(port, (_, started))| format!("{}+{}s", port, started.elapsed().as_secs()))
+            .collect();
+        parts.push(format!("other voice calls: [{}]", others.join(",")));
+        parts.join(" | ")
+    }
+
+    async fn speech(&self, audio: &[u8]) -> Option<String> {
+        let segments = crate::transcribe::speech_segments(audio, &self.config.ffmpeg_exe).await.ok()?;
+        Some(segments.iter().map(|(from, to)| format!("{:.1}-{:.1}", from, to)).collect::<Vec<_>>().join(" "))
     }
 }
 
@@ -315,6 +355,7 @@ async fn run(
             Ok(text) => {
                 if let Ok(VoicePrompt::PressDigit(digit)) = crate::transcribe::parse_voice_prompt(&text, settings.otp_length) {
                     record_prompt_readings(progress, &text);
+                    mark(progress, answered, format_args!("key {} heard in slice {}", digit, segment_index));
                     early_digit = Some(digit);
                     break;
                 }
@@ -449,12 +490,20 @@ async fn run(
             cancellable(async { Ok(()) }, cancel, deadline).await?;
             io.dtmf(digit).await?;
             progress.dtmf = Some(digit);
+            let dtmf_at = Instant::now();
+            mark(progress, answered, format_args!("dtmf {}", digit));
+            let diagnostics = io.diagnostics().await;
+            if !diagnostics.is_empty() {
+                mark(progress, answered, format_args!("after dtmf: {}", diagnostics));
+            }
             io.progress(progress).await?;
             let repeat_file = repeat_code_file(code_file);
             let mut ended = false;
-            match cancellable(async { tokio::time::sleep(Duration::from_secs(settings.code_seconds)).await; Ok(()) }, cancel, deadline).await {
+            let window = (dtmf_at + Duration::from_secs(settings.code_seconds)).saturating_duration_since(Instant::now());
+            match cancellable(async { tokio::time::sleep(window).await; Ok(()) }, cancel, deadline).await {
                 Ok(()) => {
                     io.stop().await?;
+                    mark(progress, answered, "code window end");
                     // Keep the repeat while the first window is recognised.
                     if io.record(&repeat_file).await.is_err() {
                         ended = true;
@@ -463,6 +512,7 @@ async fn run(
                 }
                 Err(error) if error.is::<RemoteCallEnded>() => {
                     io.finish_remote_recording().await?;
+                    mark(progress, answered, "caller hung up in code window");
                     ended = true;
                 }
                 Err(error) => return Err(error),
@@ -471,8 +521,12 @@ async fn run(
             state(io, progress, "downloading_code").await?;
             let mut code_audio = io.download(code_file).await?;
             io.save_audio(&code_audio, false).await?;
+            if let Some(speech) = io.speech(&code_audio).await {
+                mark(progress, answered, format_args!("code speech {}", speech));
+            }
             state(io, progress, "transcribing_code").await?;
             let code_text = survives_hangup(io.transcribe(&code_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
+            note_foreign_speech(progress, answered, &code_text, settings.otp_length);
             progress.code_transcript = Some(code_text.clone());
             if progress.app.is_none() {
                 // Only WhatsApp uses the two-step "press a key, then hear the code" call.
@@ -500,10 +554,14 @@ async fn run(
                     match cancellable(async { tokio::time::sleep(wait).await; Ok(()) }, cancel, deadline).await {
                         Ok(()) => {
                             io.stop().await?;
+                            mark(progress, answered, "repeat window end");
                             state(io, progress, "hanging_up").await?;
                             io.hangup().await?;
                         }
-                        Err(remote) if remote.is::<RemoteCallEnded>() => io.finish_remote_recording().await?,
+                        Err(remote) if remote.is::<RemoteCallEnded>() => {
+                            io.finish_remote_recording().await?;
+                            mark(progress, answered, "caller hung up in repeat window");
+                        }
                         Err(other) => return Err(other),
                     }
                     state(io, progress, "downloading_code").await?;
@@ -515,10 +573,14 @@ async fn run(
                         }
                     };
                     io.delete(&repeat_file).await;
+                    if let Some(speech) = io.speech(&repeat_audio).await {
+                        mark(progress, answered, format_args!("repeat speech {}", speech));
+                    }
                     append_amr(&mut code_audio, &repeat_audio);
                     io.save_audio(&code_audio, false).await?;
                     state(io, progress, "transcribing_code").await?;
                     let repeat_text = survives_hangup(io.transcribe(&repeat_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
+                    note_foreign_speech(progress, answered, &repeat_text, settings.otp_length);
                     let both = format!("{} {}", code_text, repeat_text);
                     progress.code_transcript = Some(both.clone());
                     let otp = crate::transcribe::key_call_code(&repeat_text, settings.otp_length)
@@ -537,6 +599,16 @@ async fn run(
 
 /// Second code window when the first held no clear code: one more full reading of the code.
 const REPEAT_CODE_WINDOW: Duration = Duration::from_secs(9);
+
+/// Marker of a code recording with English digits inside a Chinese reading (injected audio).
+const FOREIGN_SPEECH: &str = "FOREIGN_SPEECH";
+
+fn note_foreign_speech(progress: &mut VoiceOtpProgress, since: Instant, text: &str, length: usize) {
+    let english = crate::transcribe::english_number_words(text);
+    if english >= 3 && crate::transcribe::chinese_ivr_code(text, length).is_some() {
+        mark(progress, since, format_args!("{}: {} English number words inside the Chinese reading", FOREIGN_SPEECH, english));
+    }
+}
 
 fn repeat_code_file(code_file: &str) -> String {
     prompt_segment_file(code_file, 1)
@@ -645,6 +717,7 @@ pub(super) async fn maybe_start(
     let code_file = format!("vc{}.amr", token);
     tokio::spawn(async move {
         let _permit = permit;
+        running_voice_calls().insert(modem.com_port.clone(), (call_id.clone(), std::time::Instant::now()));
         let awaited = awaited_items(&io.sim_id).await;
         let mut progress = VoiceOtpProgress { provider: "aliyun".into(), ..Default::default() };
         progress.code_lengths = awaited.iter().filter_map(|(_, length)| *length).collect();
@@ -653,6 +726,15 @@ pub(super) async fn maybe_start(
             CallMode::TranscribeOnly => listen(&io, &settings, &mut progress, &mut cancellation, &prompt_file,
                 LISTEN_ONLY, false).await,
         };
+        if !progress.trace.is_empty() {
+            let caller = Call::phone_of(&call_id).await.ok().flatten().unwrap_or_default();
+            let trace = progress.trace.join(" | ");
+            if trace.contains(FOREIGN_SPEECH) {
+                log::warn!("[Voice {}] call={} from {} has foreign speech in the code audio; trace: {}", modem.com_port, call_id, caller, trace);
+            } else {
+                log::info!("[Voice {}] call={} from {} trace: {}", modem.com_port, call_id, caller, trace);
+            }
+        }
         if let (Ok(()), Some(otp)) = (&outcome, progress.otp.clone()) {
             // The order may have reached the waiting list while the call ran.
             let awaited = if awaited.is_empty() { awaited_items(&io.sim_id).await } else { awaited.clone() };
@@ -707,6 +789,11 @@ pub(super) async fn maybe_start(
             modem.inbound_recording_cancel_tx.lock().await.take();
             modem.voice_otp_cancel_tx.lock().await.take();
             *owned_call = None;
+        }
+        drop(owned_call);
+        let mut running = running_voice_calls();
+        if running.get(&modem.com_port).is_some_and(|(id, _)| *id == call_id) {
+            running.remove(&modem.com_port);
         }
     });
     Ok(true)
@@ -890,6 +977,8 @@ mod tests {
         }
         async fn hangup(&self) -> Result<()> { self.note("hangup".into()); Ok(()) }
         async fn finish_remote_recording(&self) -> Result<()> { self.note("stop_after_remote_end".into()); Ok(()) }
+        async fn diagnostics(&self) -> String { String::new() }
+        async fn speech(&self, _audio: &[u8]) -> Option<String> { None }
     }
 
     fn settings() -> VoiceOtpSettings {
@@ -930,6 +1019,8 @@ mod tests {
         let mut progress = VoiceOtpProgress::default();
         run(&io, &settings(), &mut progress, &mut cancellation, "prompt.amr", "code.amr").await.unwrap();
         assert_eq!(progress.otp.as_deref(), Some("742271"));
+        assert!(progress.trace.iter().any(|event| event.ends_with("dtmf 6")));
+        assert!(progress.trace.iter().any(|event| event.contains(FOREIGN_SPEECH)));
         let events = io.events.lock().unwrap();
         let position = |name: &str| events.iter().position(|event| event == name).unwrap();
         assert!(position("download:code.amr") < position("hangup"));

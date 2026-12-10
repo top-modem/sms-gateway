@@ -110,6 +110,9 @@ pub(crate) struct VoiceOtpProgress {
     #[serde(default)]
     pub app: Option<String>,
     pub error: Option<String>,
+    /// Timed events and call diagnostics, kept for investigating calls afterwards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trace: Vec<String>,
     /// Code lengths of the items the platform waits for on this number (from their past SMS).
     #[serde(skip)]
     pub code_lengths: Vec<usize>,
@@ -442,6 +445,55 @@ fn spoken_digit_runs(text: &str) -> Result<Vec<String>> {
     Ok(runs)
 }
 
+/// Speech parts of an AMR recording in seconds, from ffmpeg's silence detection.
+pub(crate) async fn speech_segments(amr_bytes: &[u8], ffmpeg_exe: &str) -> Result<Vec<(f32, f32)>> {
+    let path = std::env::temp_dir().join(format!("{}.amr", Uuid::new_v4()));
+    let _temp_files = TempAudioFiles(vec![path.clone()]);
+    tokio::fs::write(&path, amr_bytes).await.context("failed to write temp AMR file")?;
+    let child = hidden_command(ffmpeg_exe)
+        .args(["-hide_banner", "-nostats", "-i", path.to_str().unwrap(), "-af", "silencedetect=noise=-35dB:d=0.25", "-f", "null", "-"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("failed to launch ffmpeg")?;
+    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await
+        .context("ffmpeg timed out")?.context("ffmpeg error")?;
+    Ok(parse_speech_segments(&String::from_utf8_lossy(&output.stderr)))
+}
+
+fn parse_speech_segments(log: &str) -> Vec<(f32, f32)> {
+    let seconds = |text: &str| text.trim().split(|c: char| !(c.is_ascii_digit() || c == '.')).next().and_then(|v| v.parse::<f32>().ok());
+    let duration = log.split("Duration: ").nth(1).and_then(|rest| {
+        let mut parts = rest.split(',').next()?.trim().split(':');
+        let (h, m, s) = (parts.next()?.parse::<f32>().ok()?, parts.next()?.parse::<f32>().ok()?, parts.next()?.parse::<f32>().ok()?);
+        Some(h * 3600.0 + m * 60.0 + s)
+    });
+    let mut segments = Vec::new();
+    let mut speech_from = Some(0.0_f32);
+    for line in log.lines() {
+        if let Some(at) = line.split("silence_start: ").nth(1).and_then(seconds) {
+            if let Some(from) = speech_from.take() {
+                if at > from { segments.push((from, at)); }
+            }
+        } else if let Some(at) = line.split("silence_end: ").nth(1).and_then(seconds) {
+            speech_from = Some(at);
+        }
+    }
+    if let (Some(from), Some(end)) = (speech_from, duration) {
+        if end > from + 0.05 { segments.push((from, end)); }
+    }
+    segments
+}
+
+/// English number words in a transcript ("three, three, one, seven thousand").
+pub(crate) fn english_number_words(text: &str) -> usize {
+    text.split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|word| matches!(word.to_ascii_lowercase().as_str(),
+            "zero" | "oh" | "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "thousand" | "hundred"))
+        .count()
+}
+
 /// Convert an AMR recording to mono 16-bit WAV at `sample_rate` for cloud recognition.
 pub(crate) async fn convert_to_wav(amr_bytes: &[u8], ffmpeg_exe: &str, sample_rate: u32) -> Result<Vec<u8>> {
     convert_audio(amr_bytes, ffmpeg_exe, sample_rate, false).await
@@ -688,6 +740,16 @@ mod voice_otp_tests {
             assert!(key_call_code(text, 6).is_err(), "{text}");
         }
         assert_eq!(key_call_code("Your WhatsApp code is 1 2 3 4 5 6.", 6).unwrap(), "123456");
+        assert_eq!(english_number_words("您的验证码为233，verification code is three, three, one seven thousand 02"), 5);
+        assert_eq!(english_number_words("您的验证码为135540。"), 0);
+    }
+
+    #[test]
+    fn speech_segments_are_the_gaps_between_silences() {
+        let log = "  Duration: 00:00:11.03, start: 0.000000, bitrate: 8 kb/s\n\
+            [silencedetect @ 0x1] silence_start: 2.17\n[silencedetect @ 0x1] silence_end: 2.47 | silence_duration: 0.3\n\
+            [silencedetect @ 0x1] silence_start: 9.23\n[silencedetect @ 0x1] silence_end: 9.84 | silence_duration: 0.61\n";
+        assert_eq!(parse_speech_segments(log), vec![(0.0, 2.17), (2.47, 9.23), (9.84, 11.03)]);
     }
 
     #[test]

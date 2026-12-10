@@ -3437,6 +3437,17 @@ impl Modem {
         Ok(())
     }
 
+    /// A read-only AT query while the owned call is up (call diagnostics); the reply as received.
+    pub(super) async fn voice_call_query(&self, call_id: &str, sim_id: &str, command: &str) -> io::Result<String> {
+        if self.inbound_call_id.lock().await.as_deref() != Some(call_id)
+            || self.sim_id.read().await.as_deref() != Some(sim_id)
+        {
+            return Err(io::Error::other("The owned incoming call is no longer active"));
+        }
+        let guard = self.command_lock.lock().await;
+        self.send_command_exclusive(command, &guard).await
+    }
+
     pub(super) async fn quiet_voice_microphone(&self, call_id: &str, sim_id: &str) -> io::Result<()> {
         let current_call = self.inbound_call_id.lock().await;
         let current_sim = self.sim_id.read().await;

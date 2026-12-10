@@ -478,7 +478,7 @@ async fn run(
                 // Only WhatsApp uses the two-step "press a key, then hear the code" call.
                 progress.app = crate::transcribe::detect_voice_app(&code_text).or_else(|| Some("WhatsApp".to_string()));
             }
-            let otp = match crate::transcribe::extract_voice_otp(&code_text, settings.otp_length) {
+            let otp = match crate::transcribe::key_call_code(&code_text, settings.otp_length) {
                 Ok(otp) => {
                     if !ended {
                         let _ = io.stop().await;
@@ -521,9 +521,8 @@ async fn run(
                     let repeat_text = survives_hangup(io.transcribe(&repeat_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
                     let both = format!("{} {}", code_text, repeat_text);
                     progress.code_transcript = Some(both.clone());
-                    let otp = crate::transcribe::extract_voice_otp(&repeat_text, settings.otp_length)
-                        .or_else(|_| crate::transcribe::repeated_voice_otp(&both).context("no repeated reading"))
-                        .or_else(|_| crate::transcribe::extract_voice_otp(&both, settings.otp_length));
+                    let otp = crate::transcribe::key_call_code(&repeat_text, settings.otp_length)
+                        .or_else(|_| crate::transcribe::key_call_code(&both, settings.otp_length));
                     match otp {
                         Ok(otp) => otp,
                         Err(_) => return Err(error),

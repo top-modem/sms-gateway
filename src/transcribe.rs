@@ -377,6 +377,45 @@ pub(crate) fn repeated_voice_otp(text: &str) -> Option<String> {
     (repeated.len() == 1).then(|| repeated.into_iter().next().unwrap())
 }
 
+/// The code a Chinese IVR reads after "验证码为" ("您的验证码为135540。您的验证码为135"); `None`
+/// when the text has no such reading. Other digits are not the code: UK WhatsApp calls carried a
+/// fixed English clip "...verification code is three, three, three, one, seven, five" over the
+/// middle digits, and joining what was left of the reading gave a wrong code.
+pub(crate) fn chinese_ivr_code(text: &str, expected_length: usize) -> Option<Result<String>> {
+    static READING: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"验证码[为是][\s:：]*([0-9零〇一二两三四五六七八九][0-9零〇一二两三四五六七八九\s,，、-]*)?")
+            .expect("valid Chinese IVR reading pattern")
+    });
+    let mut found = false;
+    let mut codes = std::collections::BTreeSet::new();
+    for captures in READING.captures_iter(text).flatten() {
+        found = true;
+        let digits: String = captures.get(1).map_or("", |reading| reading.as_str()).chars()
+            .filter_map(|character| if character.is_ascii_digit() { Some(character) } else { spoken_digit(&character.to_string()) })
+            .collect();
+        if digits.len() == expected_length {
+            codes.insert(digits);
+        } else if digits.len() > expected_length
+            && digits.bytes().enumerate().all(|(index, digit)| digit == digits.as_bytes()[index % expected_length])
+        {
+            codes.insert(digits[..expected_length].to_string());
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(match codes.len() {
+        1 => Ok(codes.into_iter().next().unwrap()),
+        0 => Err(anyhow::anyhow!("No complete {}-digit reading after 验证码为", expected_length)),
+        _ => Err(anyhow::anyhow!("Readings after 验证码为 disagree: {:?}", codes)),
+    })
+}
+
+/// The code of a "press a key, then hear the code" call (WhatsApp).
+pub(crate) fn key_call_code(text: &str, expected_length: usize) -> Result<String> {
+    chinese_ivr_code(text, expected_length).unwrap_or_else(|| extract_voice_otp(text, expected_length))
+}
+
 fn spoken_digit_runs(text: &str) -> Result<Vec<String>> {
     static RUN: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
         fancy_regex::Regex::new(r"(?i)(?<![A-Za-z0-9])(?:[0-9]+|zero\b|oh\b|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|[零〇一二两三四五六七八九]+)(?:[\s,，-]+(?:[0-9]+|zero\b|oh\b|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|[零〇一二两三四五六七八九]+))*(?![A-Za-z0-9])")
@@ -625,6 +664,30 @@ mod voice_otp_tests {
         assert!(!is_vinted_ivr("Their application code zero of three, two, eight, nine."));
         assert!(!is_vinted_ivr("Your confirmation code is four, six, three."));
         assert!(is_vinted_ivr("Please enter organ activation code four, four, six, five"));
+    }
+
+    #[test]
+    fn whatsapp_chinese_code_is_only_read_after_yanzhengma_wei() {
+        for (text, code) in [
+            ("您的验证码为135540。您的验证码为。", "135540"),
+            ("一、您的验证码为312078，您的验证码为三。", "312078"),
+            ("S mac, 您的验证码为634385 ，您的验证码为634。", "634385"),
+            ("您的验证码为781920。您的验证码为7819。", "781920"),
+            ("2、您的验证码为742271。您的验证码为742271。", "742271"),
+        ] {
+            assert_eq!(key_call_code(text, 6).unwrap(), code, "{text}");
+        }
+        // UK 2026-12-10: a fixed English clip over the middle digits must never become the code.
+        for text in [
+            "您的验证码为7 novation total three，three, three one, seven thousand 4227。您的月。",
+            "2、您的验证码为401 verification code in three，three, three one seven five 231，您的验证码。",
+            "72，您的验证码为66，vivo code is three, three, three one, seven thousand 7782。您的业。",
+            "哎，您的验证码为233，verification code is three, three, three, one, seven, five。您的验证码。",
+            "您的验证码为135540。您的验证码为135541。",
+        ] {
+            assert!(key_call_code(text, 6).is_err(), "{text}");
+        }
+        assert_eq!(key_call_code("Your WhatsApp code is 1 2 3 4 5 6.", 6).unwrap(), "123456");
     }
 
     #[test]

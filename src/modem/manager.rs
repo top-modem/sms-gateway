@@ -4574,7 +4574,17 @@ impl ModemManager {
                                     }
                                 }
                             }
-                            let waiting = super::flash_call::waiting_for(&sim_id).await;
+                            let mut waiting = super::flash_call::waiting_for(&sim_id).await;
+                            if matches!(waiting, super::flash_call::WaitingFor::Viber | super::flash_call::WaitingFor::ViberOrVoice) {
+                                if let Some(caller) = current_phone.as_deref() {
+                                    // UK 17:49: WhatsApp's 01616948777 called a number awaited for Viber and its
+                                    // number was uploaded (and accepted) as the Viber code.
+                                    if crate::db::is_voice_ivr_caller(caller).await.unwrap_or(false) {
+                                        info!("[URC {}] call {} from {} is a known voice-code IVR, not a Viber flash call", sim_id, id, caller);
+                                        waiting = super::flash_call::WaitingFor::OtherApp;
+                                    }
+                                }
+                            }
                             if waiting == super::flash_call::WaitingFor::Viber {
                                 let caller = match current_phone.clone() {
                                     Some(phone) => Some(phone),

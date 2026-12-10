@@ -402,7 +402,7 @@ async fn run(
             let prompt = progress.prompt_transcript.as_deref().unwrap_or("");
             // Once the IVR hung up, both readings are in the prompt; without a known length the
             // reading the other contains is the code (UK: 60 s waits ended in "No clear press instruction").
-            let code = crate::transcribe::code_for_lengths(prompt, &progress.code_lengths)
+            let code = crate::transcribe::code_for_lengths(prompt, &code_lengths_for(prompt, &progress.code_lengths))
                 .or_else(|| remote_ended.then(|| crate::transcribe::agreed_reading(prompt)).flatten());
             match code {
                 Some(code) => Ok(VoicePrompt::DirectOtp(code)),
@@ -454,7 +454,7 @@ async fn run(
             let both = format!("{} {}", progress.prompt_transcript.as_deref().unwrap_or(""), code_text);
             let otp = crate::transcribe::is_vinted_ivr(&both).then(|| crate::transcribe::vinted_code(&both)).flatten()
                 .or_else(|| crate::transcribe::repeated_voice_otp(&both))
-                .or_else(|| crate::transcribe::code_for_lengths(&both, &progress.code_lengths)).map(Ok)
+                .or_else(|| crate::transcribe::code_for_lengths(&both, &code_lengths_for(&both, &progress.code_lengths))).map(Ok)
                 .unwrap_or_else(|| crate::transcribe::extract_voice_otp(&code_text, settings.otp_length))
                 .or_else(|_| crate::transcribe::extract_voice_otp(&both, settings.otp_length))
                 .or_else(|error| if code_text.is_empty() { Err(error) } else { spoken_code(&code_text, settings.otp_length) })
@@ -600,6 +600,12 @@ async fn run(
 /// Second code window when the first held no clear code: one more full reading of the code.
 const REPEAT_CODE_WINDOW: Duration = Duration::from_secs(9);
 
+/// Vinted codes have 4 digits whatever else the number awaits (UK: "96807" was taken as a
+/// Telegram-length code from "in six, eight, zero, a repeat, nine, six, eight, zero, seven").
+fn code_lengths_for(text: &str, awaited: &[usize]) -> Vec<usize> {
+    if crate::transcribe::is_vinted_ivr(text) { vec![4] } else { awaited.to_vec() }
+}
+
 /// Marker of a code recording with English digits inside a Chinese reading (injected audio).
 const FOREIGN_SPEECH: &str = "FOREIGN_SPEECH";
 
@@ -735,6 +741,15 @@ pub(super) async fn maybe_start(
                 log::info!("[Voice {}] call={} from {} trace: {}", modem.com_port, call_id, caller, trace);
             }
         }
+        if progress.dtmf.is_some() || (progress.otp.is_some() && !matches!(progress.app.as_deref(), Some("Vinted" | "Viber"))) {
+            if let Some(caller) = Call::phone_of(&call_id).await.ok().flatten().filter(|phone| !phone.trim().is_empty())
+                .filter(|phone| !super::flash_call::is_vinted_caller(phone))
+            {
+                if let Err(error) = crate::db::remember_voice_ivr_caller(&caller, progress.app.as_deref()).await {
+                    log::warn!("[Voice {}] cannot remember IVR caller {}: {}", modem.com_port, caller, error);
+                }
+            }
+        }
         if let (Ok(()), Some(otp)) = (&outcome, progress.otp.clone()) {
             // The order may have reached the waiting list while the call ran.
             let awaited = if awaited.is_empty() { awaited_items(&io.sim_id).await } else { awaited.clone() };
@@ -743,8 +758,10 @@ pub(super) async fn maybe_start(
                 modem.com_port, call_id, otp, progress.app, awaited, label);
             // A WhatsApp call to a number awaited only for Ticketmaster is not that order's code.
             // RedLine FAE: the platforms take no Vinted voice codes ("Code kind not accepted").
+            // UK: a 5-digit "Dola voice code" (one digit not heard) was uploaded for a 6-digit Dola order.
+            let length_fits = awaited.iter().any(|(_, length)| length.is_none_or(|length| length == otp.len()));
             let upload = !awaited.is_empty() && (label.is_some() || progress.app.is_none())
-                && progress.app.as_deref() != Some("Vinted");
+                && progress.app.as_deref() != Some("Vinted") && length_fits;
             tokio::spawn(deliver_as_sms(modem.clone(), io.sim_id.clone(), call_id.clone(),
                 label.or(progress.app.clone()), otp, io.sse.clone(), upload));
         } else if progress.app.is_none() && awaited.iter().any(|(label, _)| is_viber(label))
@@ -753,7 +770,11 @@ pub(super) async fn maybe_start(
         {
             // Nothing was said and the caller hung up at once: a Viber flash call, whose code is the caller number.
             let caller = Call::phone_of(&call_id).await.ok().flatten().filter(|phone| !phone.trim().is_empty());
-            if let Some((caller, code)) = caller.and_then(|caller| super::flash_call::viber_code(&caller).map(|code| (caller, code))) {
+            let known_ivr = match caller.as_deref() {
+                Some(caller) => crate::db::is_voice_ivr_caller(caller).await.unwrap_or(false),
+                None => false,
+            };
+            if let Some((caller, code)) = caller.filter(|_| !known_ivr).and_then(|caller| super::flash_call::viber_code(&caller).map(|code| (caller, code))) {
                 log::info!("[Voice {}] call={} carried no code while Viber is awaited: flash call from {}", modem.com_port, call_id, caller);
                 tokio::spawn(super::flash_call::deliver_viber_code(modem.clone(), io.sim_id.clone(), call_id.clone(),
                     caller, code, io.sse.clone()));
@@ -842,7 +863,7 @@ fn code_label(app: Option<&str>, otp: &str, awaited: &[(String, Option<usize>)])
     let same_length: Vec<_> = awaited.iter().filter(|(_, length)| *length == Some(otp.len())).collect();
     match (same_length.as_slice(), awaited) {
         ([(label, _)], _) => Some(label.clone()),
-        (_, [(label, _)]) => Some(label.clone()),
+        (_, [(label, length)]) if length.is_none_or(|length| length == otp.len()) => Some(label.clone()),
         _ => None,
     }
 }
@@ -909,6 +930,9 @@ mod tests {
         assert_eq!(voice_otp_message(None, "844889"), "Voice code 844889");
         let awaited = vec![("Instagram".to_string(), Some(6)), ("Ticketmaster".to_string(), Some(6)), ("Vinted".to_string(), Some(4))];
         assert_eq!(code_label(None, "1299", &awaited).as_deref(), Some("Vinted"));
+        // UK 16:18: "Vici code three, eight, two, two, nine" is not a 6-digit Dola code.
+        assert_eq!(code_label(None, "38229", &[("Dola".to_string(), Some(6))]), None);
+        assert_eq!(code_label(None, "382291", &[("Dola".to_string(), Some(6))]).as_deref(), Some("Dola"));
         // WhatsApp IVR on a number awaited for Instagram/Ticketmaster: no item can be named.
         assert_eq!(code_label(Some("WhatsApp"), "871456", &awaited), None);
         let awaited = vec![("WhatsApp".to_string(), Some(6)), ("Ticketmaster".to_string(), Some(6))];

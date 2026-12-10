@@ -181,7 +181,11 @@ pub(crate) fn voice_prompt_readings(text: &str) -> Result<Vec<char>> {
         fancy_regex::Regex::new(r#"(?i)(?:\bpress(?:\s+(?:the|number|digit|key))*\s+["'“‘「『]?(zero|one|two|three|four|five|six|seven|eight|nine|[0-9])\b["'”’」』]?|(?:请)?按(?:下|键)?\s*["'“‘「『]?([0-9零〇一二两三四五六七八九])["'”’」』]?(?![0-9零〇一二两三四五六七八九]))"#)
             .expect("valid voice prompt pattern")
     });
-    let lower = text.to_lowercase().replace('岸', "按");
+    let mut lower = text.to_lowercase().replace('岸', "按");
+    if lower.contains("验证码") {
+        // UK WhatsApp: "验证码请按啊" (八 without its b), every reading of the call the same.
+        lower = lower.replace("按啊", "按八");
+    }
     let matches = PRESS.captures_iter(&lower).collect::<std::result::Result<Vec<_>, _>>()?;
     let mut readings = Vec::new();
     for matched in &matches {
@@ -307,6 +311,9 @@ pub(crate) fn vinted_code(text: &str) -> Option<String> {
         4 => Some(first.clone()),
         3 => repeat.and_then(|repeat| match repeat.len() {
             4 if repeat.starts_with(first.as_str()) || repeat.ends_with(first.as_str()) => Some(repeat.clone()),
+            // "in six, eight, zero, a repeat, nine, six, eight, zero, seven": the first digit lost
+            // in the first reading, "valid" heard as a digit after the repeat → 9680.
+            5 if repeat[1..4] == first[..] => Some(repeat[..4].to_string()),
             // Each reading lost a different end: "eight five one", "three eight five" → 3851.
             3 if repeat[1..] == first[..2] => Some(format!("{}{}", repeat, &first[2..])),
             3 if first[1..] == repeat[..2] => Some(format!("{}{}", first, &repeat[2..])),
@@ -703,6 +710,7 @@ mod voice_otp_tests {
             ("Please send you a interactivity code or six one seven, I repeat, for six one, seven, valid next two minutes.", Some("4617")),
             ("Please enter inactivation code, the eight, five, one, I repeat, eight, five and valid the next two minutes.", Some("3851")),
             ("Please enter interactive tivo code eight, five one, I repeat three, eight, five and valid. The max s. Two minutes.", Some("3851")),
+            ("Please send your interactivity code in six, eight, zero, a repeat, nine, six, eight, zero, seven, the next two minutes.", Some("9680")),
             ("Please send your interactivity code and five, three, two. I repeat, five, three, valid the next two minutes.", None),
         ] {
             assert_eq!(vinted_code(text).as_deref(), code, "{}", text);
@@ -758,6 +766,8 @@ mod voice_otp_tests {
             ("Whats验证码，请按七荣耀接收。Whats up验证码请按7。", '7'),
             ("Whats app验码，请按4主要接收。Whats app请按4。", '4'),
             ("Whats up, 验证码请按零主要接收。Whats up验证码请按0。", '0'),
+            ("Whats验证码请按啊，听说whats app请按啊。", '8'),
+            ("Whats app验证码，请按啊接收。Whats app验证码请按啊。", '8'),
         ] {
             assert_eq!(parse_voice_prompt(prompt, 6).unwrap(), VoicePrompt::PressDigit(key), "{}", prompt);
         }

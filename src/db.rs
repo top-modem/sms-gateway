@@ -3800,6 +3800,33 @@ pub async fn set_sim_number_written(iccid: &str, phone_number: &str) -> Result<(
     Ok(())
 }
 
+/// A caller whose call was an IVR reading a voice code (it asked for a key or spoke the code).
+pub async fn remember_voice_ivr_caller(phone: &str, app: Option<&str>) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO voice_ivr_callers (phone, app, calls, last_seen) VALUES (?, ?, 1, datetime('now'))
+         ON CONFLICT(phone) DO UPDATE SET app = COALESCE(excluded.app, app), calls = calls + 1, last_seen = excluded.last_seen",
+    )
+    .bind(phone)
+    .bind(app)
+    .execute(get_pool()?)
+    .await?;
+    Ok(())
+}
+
+/// Whether this caller is a known voice-code IVR (also from calls still on record where a key was pressed).
+pub async fn is_voice_ivr_caller(phone: &str) -> Result<bool> {
+    let known: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM voice_ivr_callers WHERE phone = ?
+         UNION SELECT 1 FROM calls WHERE phone = ? AND json_valid(voice_otp) AND json_extract(voice_otp, '$.dtmf') IS NOT NULL
+         LIMIT 1",
+    )
+    .bind(phone)
+    .bind(phone)
+    .fetch_optional(get_pool()?)
+    .await?;
+    Ok(known.is_some())
+}
+
 pub async fn set_port_msim_slot(com_port: &str, slot: i64) -> Result<()> {
     if !(1..=4).contains(&slot) {
         return Err(anyhow::anyhow!("Multi-SIM slot must be between 1 and 4"));

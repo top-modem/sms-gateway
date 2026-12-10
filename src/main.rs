@@ -692,6 +692,12 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                         }
                                     }
                                 }
+                                Ok(Some(sms)) if db::Sms::was_uploaded(&sim_id, &sms.message).await.unwrap_or(false) => {
+                                    // A resend of a code a platform already took (maybe in other words):
+                                    // under this item it would fill the order with another service's code.
+                                    mark_task_processed = false;
+                                    log::info!("[火狐狸轮询 {}] 最新短信的验证码已上传过，不按 Item_ID {} 再次上传 - 号码: {}, 短信: {}", tag, item_id, phone_num, sms.message);
+                                }
                                 Ok(Some(sms)) => {
                                     let upload_content = db::build_upload_sms_content(tag, &item_id, &sms.message)
                                         .await
@@ -813,7 +819,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                 }
                                 Ok(None) => {
                                     mark_task_processed = false;
-                                    log::warn!("[火狐狸轮询] 读取 SMS 后未找到短信 (SIM: {}, 号码: {})", sim_id, phone_num);
+                                    log::debug!("[火狐狸轮询] 读取 SMS 后未找到短信 (SIM: {}, 号码: {})", sim_id, phone_num);
                                     // Check the result list in case platform already has content
                                     if let Ok(result_resp) = firefox_api::get_result_phone_list(&client, &api_key, country_id, phone_num, &item_id).await {
                                         if let Some(data) = result_resp.data {

@@ -44,6 +44,8 @@
 
   // Export tab
   let exportSelected = $state([]);
+  let exportWithPhone = $state(true);
+  let exportWithIccid = $state(true);
   let exportDialogOpen = $state(false);
   let exportFileName = $state('');
   let exportFileInput = $state(null);
@@ -414,9 +416,13 @@
   }
 
   function exportNumbers() {
+    if (!exportWithPhone && !exportWithIccid) return;
     const numbers = numberedSims
       .filter(s => exportSelected.includes(s.sim_id))
-      .map(s => `${String(s.phone_number).trim()},${digitsOnly(s.sim_id)}`);
+      .map(s => [
+        exportWithPhone ? String(s.phone_number).trim() : null,
+        exportWithIccid ? digitsOnly(s.sim_id) : null,
+      ].filter(value => value !== null).join(','));
     if (numbers.length === 0) return;
     let name = exportFileName.trim().replace(/[\\/:*?"<>|]/g, '_') || 'phone_numbers';
     if (!/\.txt$/i.test(name)) name += '.txt';
@@ -978,14 +984,24 @@
 
             <div class="flex items-center justify-between">
               <span class="text-sm text-gray-500 dark:text-gray-400">{$t('export_selected_count', { n: exportCount })}</span>
+              <div class="flex items-center gap-4">
+              <label class="inline-flex items-center gap-1.5 text-sm text-gray-700 dark:text-gray-300 whitespace-nowrap">
+                <input type="checkbox" class="accent-blue-600" bind:checked={exportWithPhone} />
+                {$t('export_col_phone')}
+              </label>
+              <label class="inline-flex items-center gap-1.5 text-sm text-gray-700 dark:text-gray-300 whitespace-nowrap">
+                <input type="checkbox" class="accent-blue-600" bind:checked={exportWithIccid} />
+                {$t('export_col_iccid')}
+              </label>
               <button
                 onclick={openExportDialog}
-                disabled={exportCount === 0}
+                disabled={exportCount === 0 || (!exportWithPhone && !exportWithIccid)}
                 class="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition"
               >
                 <Icon icon="carbon:document-export" class="w-4 h-4" />
                 {$t('btn_export_numbers')}
               </button>
+              </div>
             </div>
           </div>
         {/if}
@@ -1020,8 +1036,8 @@
           </div>
         {/if}
 
-        <!-- Shared results -->
-        {#if taskStatus.results.length > 0}
+        <!-- Results of the task this tab started (USSD results stay on the USSD tab) -->
+        {#if taskStatus.results.length > 0 && taskStatus.task_type === activeTab}
           <div class="bg-white dark:bg-zinc-900 rounded-xl border border-gray-200 dark:border-zinc-800 p-4 sm:p-6 shadow-sm">
             <h3 class="text-sm font-semibold text-gray-800 dark:text-gray-200 mb-3">{$t('phone_col_status')}</h3>
             <div class="overflow-x-auto rounded-lg border border-gray-200 dark:border-zinc-800 max-h-96 overflow-y-auto">

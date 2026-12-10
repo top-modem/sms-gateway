@@ -269,9 +269,11 @@ pub(crate) fn detect_voice_app(text: &str) -> Option<String> {
 /// The UK Vinted IVR: "Please enter your Vinted activation code 4 4 6 5. I repeat, 4 4 6 5, valid
 /// for the next two minutes." Recognition mangles "Vinted activation" ("interactivity",
 /// "inactivation", "interaction tivo", "organ activation") but keeps "...tivity/ation code".
+/// Other IVRs say "verification/application/confirmation code" (UK: Dola calls were taken for
+/// Vinted and their codes dropped), so those words do not count.
 pub(crate) fn is_vinted_ivr(text: &str) -> bool {
     static VINTED: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
-        fancy_regex::Regex::new(r"(?i)\bvinted\b|(?:ation|tivity|tivo|tivy|tively|ival|val)\s+(?:code|tode|told|card)\b")
+        fancy_regex::Regex::new(r"(?i)\bvinted\b|(?<!verific)(?<!applic)(?<!confirm)(?<!notific)(?<!registr)(?<!authentic)(?<!identific)(?:ation|tivity|tivo|tivy|tively|ival|val)\s+(?:code|tode|told|card)\b")
             .expect("valid Vinted pattern")
     });
     VINTED.is_match(text).unwrap_or(false)
@@ -618,6 +620,11 @@ mod voice_otp_tests {
         assert!(is_vinted_ivr("Please enter the accent val code, one, six"));
         assert_eq!(detect_voice_app("Please enter your inactivation code, eight, four, seven, eight").as_deref(), Some("Vinted"));
         assert!(!is_vinted_ivr("要接收WhatsApp验证码，请按一"));
+        // UK: Dola / other IVRs.
+        assert!(!is_vinted_ivr("Verification code zero three eight, eight, two."));
+        assert!(!is_vinted_ivr("Their application code zero of three, two, eight, nine."));
+        assert!(!is_vinted_ivr("Your confirmation code is four, six, three."));
+        assert!(is_vinted_ivr("Please enter organ activation code four, four, six, five"));
     }
 
     #[test]

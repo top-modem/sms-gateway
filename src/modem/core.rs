@@ -1857,7 +1857,7 @@ impl Modem {
         let mut fresh = Vec::new();
         for sms in sms_list {
             if !sms.send && crate::db::Sms::was_uploaded(&sim_id, &sms.message).await.unwrap_or(false) {
-                log::info!("[{}] SMS already accepted by a platform; not uploading it again: {:?}", sim_id, sms.message);
+                log::info!("[{}] SMS or its code already accepted by a platform; not uploading it again: {:?}", sim_id, sms.message);
             } else {
                 fresh.push(sms.clone());
             }

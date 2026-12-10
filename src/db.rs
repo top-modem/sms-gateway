@@ -778,17 +778,28 @@ impl Sms {
     }
 
     /// Find SMS records that were recently inserted for a SIM card
-    /// Whether this SIM's same incoming text was accepted by a platform in the last hour.
+    /// Whether this SIM's same incoming text was accepted by a platform in the last hour, or a
+    /// text without any service name carries a code already accepted. Services resend a code in
+    /// other words (Facebook "Your verification code for the session is: 08114" after "08114 is
+    /// your Facebook code"); the nameless wording went to the number's next order (UK: a Facebook
+    /// code filled an Amazon order, whose real OTP was then refused with 已回码或释放). A resend
+    /// naming its service still goes out: Facebook reuses a code for the next Facebook order.
     pub async fn was_uploaded(sim_id: &str, message: &str) -> Result<bool> {
-        let found: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM sms WHERE sim_id = ? AND message = ? AND send = 0 AND uploaded_to_platform = 1
-               AND platform_uploaded_at >= datetime('now', '-60 minutes') LIMIT 1",
+        let accepted: Vec<String> = sqlx::query_scalar(
+            "SELECT message FROM sms WHERE sim_id = ? AND send = 0 AND uploaded_to_platform = 1
+               AND platform_uploaded_at >= datetime('now', '-60 minutes') ORDER BY id DESC LIMIT 100",
         )
         .bind(sim_id)
-        .bind(message)
-        .fetch_optional(get_pool()?)
+        .fetch_all(get_pool()?)
         .await?;
-        Ok(found.is_some())
+        if accepted.iter().any(|text| text == message) {
+            return Ok(true);
+        }
+        let Some(code) = message_code(message) else { return Ok(false) };
+        if !accepted.iter().any(|text| message_code(text).as_ref() == Some(&code)) {
+            return Ok(false);
+        }
+        Ok(!message_names_some_service(message).await?)
     }
 
     /// Received SMS of the last `minutes` that never reached a platform (e.g. the number was
@@ -1708,11 +1719,16 @@ pub async fn pick_upload_item_for_message(platform: &str, item_ids: &[String], m
 }
 
 fn message_code_length(message: &str) -> Option<usize> {
+    message_code(message).map(|code| code.len())
+}
+
+/// The digits of the first 4–8 digit code in an SMS ("FB-59117" → 59117, "123 456" → 123456).
+fn message_code(message: &str) -> Option<String> {
     static CODE: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
         fancy_regex::Regex::new(r"(?<![\d])\d(?:[ -]?\d){3,7}(?![\d])").expect("valid code pattern")
     });
     let found = CODE.find_iter(message).next()?.ok()?;
-    Some(found.as_str().chars().filter(char::is_ascii_digit).count())
+    Some(found.as_str().chars().filter(char::is_ascii_digit).collect())
 }
 
 /// Whether the SMS names one of these items of `platform`, e.g. "Telegram code: 72850".
@@ -1745,6 +1761,16 @@ pub async fn message_names_other_item(platform: &str, item_ids: &[String], messa
     Ok(names.iter()
         .filter(|name| !own.contains(name))
         .any(|name| message_names_service(message, name)))
+}
+
+/// Whether the SMS names any catalog service.
+async fn message_names_some_service(message: &str) -> Result<bool> {
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT item_name FROM firefox_item_names UNION SELECT item_name FROM platform_item_names",
+    )
+    .fetch_all(get_pool()?)
+    .await?;
+    Ok(names.iter().any(|name| message_names_service(message, name)))
 }
 
 /// Stricter than `message_names_item`: only distinctive words, so "Any other" or "code" never count.
@@ -3451,6 +3477,9 @@ mod hardware_type_tests {
         assert!(!message_names_service("Hello - 430098", "HELLO CYCLING"));
         assert!(message_names_service("Your LINE verification code is 1234", "LINE（赖）"));
         assert_eq!(message_code_length("Hello - 430098"), Some(6));
+        assert_eq!(message_code("<#> 08114 is your Facebook code\nLaz+nxCarLW").as_deref(), Some("08114"));
+        assert_eq!(message_code("Your verification code for the session is: 08114\n \n  ").as_deref(), Some("08114"));
+        assert_eq!(message_code("FB-59117 is your Facebook confirmation code").as_deref(), Some("59117"));
     }
 
     #[tokio::test]

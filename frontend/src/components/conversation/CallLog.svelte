@@ -36,6 +36,13 @@
   let filteredLog = $derived(scopeSimIds.length ? log.filter(call => scopeSimIds.includes(call.sim_id)) : log);
   let incoming = $derived($incomingCall);
   let active = $derived($activeCall);
+  let scopeLabels = $derived(scopeSimIds.map(simLabel));
+
+  // Phone number first, ICCID when the SIM has no known number.
+  function simLabel(simId) {
+    const sim = sims.find((card) => card.id === simId);
+    return sim?.phone_number || simId;
+  }
 
   onMount(() => {
     callActions.refreshLog();
@@ -242,10 +249,10 @@
   <!-- Header -->
   <div class="px-4 py-3 border-b border-gray-200/70 dark:border-zinc-800 shrink-0">
     <h2 class="text-base font-semibold text-gray-900 dark:text-white">{$t('call_log_title')}</h2>
-    {#if scopeSimIds.length === 1}
-      <p class="text-xs text-blue-600 dark:text-blue-400 mt-0.5">SIM: {scopeSimIds[0].slice(0, 12)}…</p>
-    {:else if scopeSimIds.length > 1}
-      <p class="text-xs text-blue-600 dark:text-blue-400 mt-0.5">{selectedPorts.join(', ') || `${scopeSimIds.length} SIM`}</p>
+    {#if scopeSimIds.length > 0 && scopeSimIds.length <= 3}
+      <p class="text-xs text-blue-600 dark:text-blue-400 mt-0.5 truncate" title={selectedPorts.join(', ')}>SIM: {scopeLabels.join(', ')}</p>
+    {:else if scopeSimIds.length > 3}
+      <p class="text-xs text-blue-600 dark:text-blue-400 mt-0.5 truncate" title={scopeLabels.join(', ')}>{scopeLabels.slice(0, 3).join(', ')} … ({scopeSimIds.length} SIM)</p>
     {/if}
     <p class="text-xs text-gray-500 dark:text-zinc-500 mt-0.5">
       SSE: <span class={$callSseConnected ? 'text-green-500' : 'text-red-400'}>
@@ -388,7 +395,7 @@
         class="text-sm rounded-lg border border-gray-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-gray-800 dark:text-gray-100 px-2 py-1.5 min-w-0 max-w-[180px] shrink-0"
       >
         {#each callSims as sim}
-          <option value={sim.id}>{sim.alias ?? sim.phone_number ?? sim.id.slice(0, 8)}</option>
+          <option value={sim.id}>{sim.phone_number || sim.alias || sim.id}</option>
         {/each}
       </select>
       <input
@@ -438,7 +445,7 @@
               {call.phone ?? $t('unknown')}
             </p>
             <p class="text-xs text-gray-500 dark:text-zinc-500 truncate">
-              {call.sim_id.slice(0, 12)}… · {call.status}
+              {simLabel(call.sim_id)} · {call.status}
               {#if call.ended_at && call.status === 'ended'}
                 · {durationLabel(call.started_at, call.ended_at)}
               {/if}

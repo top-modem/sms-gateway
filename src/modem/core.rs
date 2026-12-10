@@ -52,31 +52,37 @@ pub(crate) struct SimPacing {
 
 #[derive(Default)]
 struct SimPacingState {
-    failures: std::collections::HashMap<String, Instant>,
+    /// Port -> (first, last) failure of its current failing streak.
+    failures: std::collections::HashMap<String, (Instant, Instant)>,
     reboots: std::collections::VecDeque<Instant>,
     outage_until: Option<Instant>,
 }
 
 impl SimPacing {
-    /// Ports failing within this window count towards a SIM bank outage.
+    /// Ports that start failing within this window count towards a SIM bank outage.
     const OUTAGE_WINDOW: Duration = Duration::from_secs(60);
     const OUTAGE_PORTS: usize = 8;
-    /// Reboots stay on hold this long after the last new failure of an outage.
+    /// A port still failing within this long continues its streak and is not a new failure:
+    /// UK 2026-12-10 51 ports stuck in CME 13 re-counted every minute and held reboots for good.
+    const STREAK_GAP: Duration = Duration::from_secs(300);
+    /// Reboots stay on hold this long after the last port that newly started failing.
     const OUTAGE_HOLD: Duration = Duration::from_secs(120);
-    const REBOOTS_PER_MINUTE: usize = 6;
+    /// The pool firmware recovers CME 13 modules with AT+CFUN=1,1 (44 at once, all READY).
+    const REBOOTS_PER_MINUTE: usize = 20;
 
     /// Records a SIM failure; true while failures look like a SIM bank / network outage.
     pub(crate) fn note_failure(&self, com_port: &str) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        state.failures.retain(|_, at| now.duration_since(*at) < Self::OUTAGE_WINDOW);
-        let new_port = state.failures.insert(com_port.to_string(), now).is_none();
-        let failing = state.failures.len();
+        state.failures.retain(|_, (_, last)| now.duration_since(*last) < Self::STREAK_GAP);
+        let new_port = !state.failures.contains_key(com_port);
+        state.failures.entry(com_port.to_string()).or_insert((now, now)).1 = now;
+        let starting = state.failures.values().filter(|(first, _)| now.duration_since(*first) < Self::OUTAGE_WINDOW).count();
         let was_outage = state.outage_until.is_some_and(|until| now < until);
-        if failing >= Self::OUTAGE_PORTS && (new_port || !was_outage) {
+        if new_port && starting >= Self::OUTAGE_PORTS {
             if !was_outage {
-                warn!("[SIM bank] {} ports reported a SIM failure within {} s: treating it as a SIM bank / network link outage; module reboots are held until it ends",
-                    failing, Self::OUTAGE_WINDOW.as_secs());
+                warn!("[SIM bank] {} ports started reporting a SIM failure within {} s: treating it as a SIM bank / network link outage; module reboots are held until it ends",
+                    starting, Self::OUTAGE_WINDOW.as_secs());
             }
             state.outage_until = Some(now + Self::OUTAGE_HOLD);
         }
@@ -143,6 +149,31 @@ mod sim_pacing_tests {
         }
         assert!(pacing.note_failure("COM99"));
         assert!(!pacing.take_reboot_slot());
+    }
+
+    #[test]
+    fn ports_stuck_in_cme13_do_not_renew_an_outage() {
+        let pacing = SimPacing { state: Default::default() };
+        let earlier = Instant::now() - Duration::from_secs(90);
+        {
+            let mut state = pacing.state.lock().unwrap();
+            for port in 1..=50 {
+                state.failures.insert(format!("COM{}", port), (earlier, earlier));
+            }
+        }
+        for port in 1..=50 {
+            assert!(!pacing.note_failure(&format!("COM{}", port)));
+        }
+        assert!(pacing.take_reboot_slot());
+    }
+
+    #[test]
+    fn cme13_answers_the_quick_probe() {
+        assert_eq!(Modem::classify_quick_probe("\r\n+CME ERROR: 13\r\n"), QuickProbe::Present);
+        assert_eq!(Modem::classify_quick_probe("\r\n+CPIN: READY\r\n\r\nOK\r\n"), QuickProbe::Present);
+        assert_eq!(Modem::classify_quick_probe("\r\n+CME ERROR: 10\r\n"), QuickProbe::NoSim);
+        assert_eq!(Modem::classify_quick_probe("\r\n+CPIN: READY\r\n"), QuickProbe::NoAnswer);
+        assert_eq!(Modem::classify_quick_probe(""), QuickProbe::NoAnswer);
     }
 
     #[test]
@@ -840,21 +871,23 @@ impl Modem {
         else {
             return QuickProbe::NoAnswer;
         };
+        let probe = Self::classify_quick_probe(&response);
+        if probe == QuickProbe::NoAnswer && !response.trim().is_empty() {
+            log::info!("[{}] quick probe got output but no final result: {:?}", com_port, response);
+        }
+        probe
+    }
 
+    fn classify_quick_probe(response: &str) -> QuickProbe {
         let upper = response.to_uppercase();
         if upper.contains("NOT INSERTED") || upper.contains("CME ERROR: 10\r") {
             return QuickProbe::NoSim;
         }
         // A "+CPIN:" without a final OK/ERROR can be an unsolicited report from a module whose
         // AT parser is stuck on the remote SIM (UK COM5: "Present" for 25 min, AT never answered).
-        let answered = upper.contains("\r\nOK") || upper.contains("ERROR");
-        if answered && upper.contains("+CPIN:") && !upper.contains("REMOVED") {
-            return QuickProbe::Present;
-        }
-        if !answered && !response.trim().is_empty() {
-            log::info!("[{}] quick probe got output but no final result: {:?}", com_port, response);
-        }
-        if answered && upper.contains("OK") { QuickProbe::Present } else { QuickProbe::NoAnswer }
+        // CME 13 answers too: taken as silent, 51 such ports waited ~2 min each for the one
+        // fallback init slot and their SIM recovery reboot never came.
+        if upper.contains("\r\nOK") || upper.contains("ERROR") { QuickProbe::Present } else { QuickProbe::NoAnswer }
     }
 
     // ─── Background reader task ────────────────────────────────────────────────
@@ -2625,7 +2658,8 @@ impl Modem {
 
     /// How long this port has kept reporting CME 13/50 (per COM port, across handles). Not
     /// cleared by CPIN READY: UK COM89 answered CPIN READY but CME 13 on the ICCID read, and the
-    /// grace restarted every init so it was never rebooted. A minute without failures starts over.
+    /// grace restarted every init so it was never rebooted. Three minutes without failures start
+    /// over (with 50 ports re-initialising, one port's attempts were over a minute apart).
     fn sim_failure_streak(com_port: &str, failing: bool) -> Duration {
         static SINCE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (Instant, Instant)>>> =
             std::sync::OnceLock::new();
@@ -2636,7 +2670,7 @@ impl Modem {
         }
         let now = Instant::now();
         let entry = since.entry(com_port.to_string()).or_insert((now, now));
-        if now.duration_since(entry.1) > Duration::from_secs(60) {
+        if now.duration_since(entry.1) > Duration::from_secs(180) {
             entry.0 = now;
         }
         entry.1 = now;

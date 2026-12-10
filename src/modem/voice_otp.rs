@@ -450,31 +450,97 @@ async fn run(
             io.dtmf(digit).await?;
             progress.dtmf = Some(digit);
             io.progress(progress).await?;
+            let repeat_file = repeat_code_file(code_file);
+            let mut ended = false;
             match cancellable(async { tokio::time::sleep(Duration::from_secs(settings.code_seconds)).await; Ok(()) }, cancel, deadline).await {
                 Ok(()) => {
                     io.stop().await?;
-                    state(io, progress, "hanging_up").await?;
-                    io.hangup().await?;
+                    // Keep the repeat while the first window is recognised.
+                    if io.record(&repeat_file).await.is_err() {
+                        ended = true;
+                        if io.active().await.is_ok() { io.hangup().await?; }
+                    }
                 }
                 Err(error) if error.is::<RemoteCallEnded>() => {
                     io.finish_remote_recording().await?;
+                    ended = true;
                 }
                 Err(error) => return Err(error),
             }
+            let repeat_started = Instant::now();
             state(io, progress, "downloading_code").await?;
-            let code_audio = io.download(code_file).await?;
+            let mut code_audio = io.download(code_file).await?;
             io.save_audio(&code_audio, false).await?;
             state(io, progress, "transcribing_code").await?;
-            let code_text = cancellable(io.transcribe(&code_audio, crate::aliyun_asr::Priority::Background), cancel, deadline).await?;
+            let code_text = survives_hangup(io.transcribe(&code_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
             progress.code_transcript = Some(code_text.clone());
             if progress.app.is_none() {
                 // Only WhatsApp uses the two-step "press a key, then hear the code" call.
                 progress.app = crate::transcribe::detect_voice_app(&code_text).or_else(|| Some("WhatsApp".to_string()));
             }
-            progress.otp = Some(crate::transcribe::extract_voice_otp(&code_text, settings.otp_length)?);
+            let otp = match crate::transcribe::extract_voice_otp(&code_text, settings.otp_length) {
+                Ok(otp) => {
+                    if !ended {
+                        let _ = io.stop().await;
+                        io.delete(&repeat_file).await;
+                        if io.active().await.is_ok() {
+                            state(io, progress, "hanging_up").await?;
+                            io.hangup().await?;
+                        }
+                    }
+                    otp
+                }
+                Err(error) if ended => return Err(error),
+                Err(error) => {
+                    // UK: an English sentence over the first Chinese reading left no clear code;
+                    // the IVR repeats the code about every 4 s, so the next reading is read alone.
+                    state(io, progress, "recording_code").await?;
+                    let window = REPEAT_CODE_WINDOW.min(Duration::from_secs(settings.code_seconds));
+                    let wait = (repeat_started + window).saturating_duration_since(Instant::now());
+                    match cancellable(async { tokio::time::sleep(wait).await; Ok(()) }, cancel, deadline).await {
+                        Ok(()) => {
+                            io.stop().await?;
+                            state(io, progress, "hanging_up").await?;
+                            io.hangup().await?;
+                        }
+                        Err(remote) if remote.is::<RemoteCallEnded>() => io.finish_remote_recording().await?,
+                        Err(other) => return Err(other),
+                    }
+                    state(io, progress, "downloading_code").await?;
+                    let repeat_audio = match io.download(&repeat_file).await {
+                        Ok(audio) => audio,
+                        Err(download_error) => {
+                            log::warn!("Voice code repeat could not be downloaded: {:#}", download_error);
+                            return Err(error);
+                        }
+                    };
+                    io.delete(&repeat_file).await;
+                    append_amr(&mut code_audio, &repeat_audio);
+                    io.save_audio(&code_audio, false).await?;
+                    state(io, progress, "transcribing_code").await?;
+                    let repeat_text = survives_hangup(io.transcribe(&repeat_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
+                    let both = format!("{} {}", code_text, repeat_text);
+                    progress.code_transcript = Some(both.clone());
+                    let otp = crate::transcribe::extract_voice_otp(&repeat_text, settings.otp_length)
+                        .or_else(|_| crate::transcribe::repeated_voice_otp(&both).context("no repeated reading"))
+                        .or_else(|_| crate::transcribe::extract_voice_otp(&both, settings.otp_length));
+                    match otp {
+                        Ok(otp) => otp,
+                        Err(_) => return Err(error),
+                    }
+                }
+            };
+            progress.otp = Some(otp);
         }
     }
     state(io, progress, "completed").await
+}
+
+/// Second code window when the first held no clear code: one more full reading of the code.
+const REPEAT_CODE_WINDOW: Duration = Duration::from_secs(9);
+
+fn repeat_code_file(code_file: &str) -> String {
+    prompt_segment_file(code_file, 1)
 }
 
 /// How an answered call on a voice OTP port is handled, from what the platform waits for.
@@ -632,7 +698,7 @@ pub(super) async fn maybe_start(
         }
         if modem.inbound_call_id.lock().await.as_deref().is_none_or(|current| current == call_id) {
             if modem.stop_ended_voice_recording(&call_id, &io.sim_id).await.is_ok() {
-                for filename in [&prompt_file, &code_file] {
+                for filename in [prompt_file.clone(), code_file.clone(), repeat_code_file(&code_file)] {
                     let _ = modem.send_command(&format!("AT+QFDEL=\"{}\"\r\n", filename)).await;
                 }
             }
@@ -848,7 +914,27 @@ mod tests {
             < events.iter().position(|event| event == "download:prompt.amr").unwrap());
         assert_eq!(events.iter().filter(|event| event.starts_with("dtmf:")).count(), 1);
         assert!(events.iter().position(|event| event == "record:code.amr").unwrap() < events.iter().position(|event| event == "dtmf:5").unwrap());
-        assert!(events.iter().position(|event| event == "hangup").unwrap() < events.iter().position(|event| event == "download:code.amr").unwrap());
+        assert!(events.iter().position(|event| event == "record:code_1.amr").unwrap() < events.iter().position(|event| event == "download:code.amr").unwrap());
+        assert!(events.iter().position(|event| event == "download:code.amr").unwrap() < events.iter().position(|event| event == "hangup").unwrap());
+        assert!(!events.iter().any(|event| event == "download:code_1.amr"));
+    }
+
+    #[tokio::test]
+    async fn unclear_first_code_window_is_read_again_from_the_repeat() {
+        let io = FakeCall::new(&[
+            "WhatsApp验证码，请按6。",
+            "您的验证码为7 novation total three，three, three one, seven thousand 4227。您的月。",
+            "您的验证码为742271。您的验证码为742。",
+        ]);
+        let (_sender, receiver) = oneshot::channel();
+        let (_user_sender, mut cancellation) = VoiceCancellation::for_test(receiver);
+        let mut progress = VoiceOtpProgress::default();
+        run(&io, &settings(), &mut progress, &mut cancellation, "prompt.amr", "code.amr").await.unwrap();
+        assert_eq!(progress.otp.as_deref(), Some("742271"));
+        let events = io.events.lock().unwrap();
+        let position = |name: &str| events.iter().position(|event| event == name).unwrap();
+        assert!(position("download:code.amr") < position("hangup"));
+        assert!(position("hangup") < position("download:code_1.amr"));
     }
 
     #[tokio::test]

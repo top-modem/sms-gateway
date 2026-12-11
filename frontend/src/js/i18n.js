@@ -1127,7 +1127,7 @@ const translations = {
     device_id_label:          '设备 ID（DeviceID）',
     device_id_ph:             '0 – 2147483647',
     device_id_fixed:          '设备 ID：{id}',
-    device_id_hint:           '红线平台把号码归到此设备下；留空为设备 0。',
+    device_id_hint:           '火狐平台把号码归到此设备下；留空为设备 0。',
     device_id_hint_default:   '号码归到此设备下；留空则使用默认 {id}。',
     msg_device_id_saved:      '设备 ID 已保存。',
     col_uploaded_platforms:   '已上传平台',

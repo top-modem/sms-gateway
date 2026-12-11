@@ -1310,6 +1310,8 @@ impl Modem {
 
         *self.sms_storage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = sms_storage;
 
+        self.restore_automatic_network_mode().await;
+
         if let Err(e) = self.init_sim_info().await {
             log::warn!(
                 "Failed to initialize SIM info for device {}: {}",
@@ -1331,6 +1333,19 @@ impl Modem {
         }
 
         Ok(())
+    }
+
+    /// The USSD lookup switches the module to GSM only and a port restart in the middle (SIM swap,
+    /// CME 13 recovery) closed the handle before it could switch back; the module keeps the mode.
+    /// UK Three has no 2G network: its SIMs never registered and no welcome SMS came (2026-12-11).
+    async fn restore_automatic_network_mode(&self) {
+        match self.nwscanmode().await {
+            Ok(mode @ (1 | 2)) => match self.set_nwscanmode(0).await {
+                Ok(()) => warn!("[{}] network scan mode was {} (left by an interrupted USSD lookup); set back to automatic", self.com_port, mode),
+                Err(error) => warn!("[{}] network scan mode is {} and could not be set to automatic: {}", self.com_port, mode, error),
+            },
+            _ => {}
+        }
     }
 
     /// SIM SMS storage is not ready yet (314) or a list was rejected because storage

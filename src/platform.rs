@@ -32,7 +32,7 @@ impl Platform {
     pub fn name(self) -> &'static str {
         match self {
             Platform::WorldCode => "沃码 WorldCode",
-            Platform::RedLine => "红线 RedLine",
+            Platform::RedLine => "火狐 RedLine",
         }
     }
 

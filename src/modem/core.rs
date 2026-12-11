@@ -56,6 +56,7 @@ struct SimPacingState {
     failures: std::collections::HashMap<String, (Instant, Instant)>,
     reboots: std::collections::VecDeque<Instant>,
     outage_until: Option<Instant>,
+    outage_started: Option<Instant>,
 }
 
 impl SimPacing {
@@ -67,6 +68,11 @@ impl SimPacing {
     const STREAK_GAP: Duration = Duration::from_secs(300);
     /// Reboots stay on hold this long after the last port that newly started failing.
     const OUTAGE_HOLD: Duration = Duration::from_secs(120);
+    /// One outage holds reboots at most this long, and a new one is not declared for
+    /// `OUTAGE_REARM`: at a start most SIMs fail at first, and the hold kept 38 CME 13 ports
+    /// waiting ~3 min (UK 2026-12-11) although AT+CFUN=1,1 recovers them at once.
+    const OUTAGE_MAX: Duration = Duration::from_secs(60);
+    const OUTAGE_REARM: Duration = Duration::from_secs(600);
     /// The pool firmware recovers CME 13 modules with AT+CFUN=1,1 (44 at once, all READY).
     const REBOOTS_PER_MINUTE: usize = 20;
 
@@ -80,11 +86,18 @@ impl SimPacing {
         let starting = state.failures.values().filter(|(first, _)| now.duration_since(*first) < Self::OUTAGE_WINDOW).count();
         let was_outage = state.outage_until.is_some_and(|until| now < until);
         if new_port && starting >= Self::OUTAGE_PORTS {
-            if !was_outage {
-                warn!("[SIM bank] {} ports started reporting a SIM failure within {} s: treating it as a SIM bank / network link outage; module reboots are held until it ends",
-                    starting, Self::OUTAGE_WINDOW.as_secs());
+            match state.outage_started.filter(|started| now.duration_since(*started) < Self::OUTAGE_REARM) {
+                None => {
+                    warn!("[SIM bank] {} ports started reporting a SIM failure within {} s: treating it as a SIM bank / network link outage; module reboots are held for up to {} s",
+                        starting, Self::OUTAGE_WINDOW.as_secs(), Self::OUTAGE_MAX.as_secs());
+                    state.outage_started = Some(now);
+                    state.outage_until = Some(now + Self::OUTAGE_HOLD.min(Self::OUTAGE_MAX));
+                }
+                Some(started) if was_outage => {
+                    state.outage_until = Some((now + Self::OUTAGE_HOLD).min(started + Self::OUTAGE_MAX));
+                }
+                Some(_) => {}
             }
-            state.outage_until = Some(now + Self::OUTAGE_HOLD);
         }
         state.outage_until.is_some_and(|until| now < until)
     }
@@ -162,6 +175,20 @@ mod sim_pacing_tests {
             }
         }
         for port in 1..=50 {
+            assert!(!pacing.note_failure(&format!("COM{}", port)));
+        }
+        assert!(pacing.take_reboot_slot());
+    }
+
+    #[test]
+    fn an_outage_holds_reboots_for_one_minute_at_most() {
+        let pacing = SimPacing { state: Default::default() };
+        {
+            let mut state = pacing.state.lock().unwrap();
+            state.outage_started = Some(Instant::now() - Duration::from_secs(70));
+            state.outage_until = Some(Instant::now() - Duration::from_secs(10));
+        }
+        for port in 1..=20 {
             assert!(!pacing.note_failure(&format!("COM{}", port)));
         }
         assert!(pacing.take_reboot_slot());
@@ -2677,9 +2704,9 @@ impl Modem {
         now.duration_since(entry.0)
     }
 
-    /// The SIMs sit in a remote SIM bank: a CME 13 is mostly a stalled link that comes back by
-    /// itself, while a reboot re-reads the whole SIM over that link.
-    pub(crate) const SIM_FAILURE_GRACE: Duration = Duration::from_secs(45);
+    /// The SIMs sit in a remote SIM bank: a CME 13 can be a stalled link that comes back by itself,
+    /// but since the pool firmware update AT+CFUN=1,1 recovers it at once (UK 2026-12-11).
+    pub(crate) const SIM_FAILURE_GRACE: Duration = Duration::from_secs(20);
 
     /// Whether a CME 13/50 on this port should now be answered with a recovery reboot.
     pub(crate) async fn sim_failure_reboot_due(&self, cause: &io::Error) -> bool {

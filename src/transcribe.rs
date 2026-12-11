@@ -183,8 +183,9 @@ pub(crate) fn voice_prompt_readings(text: &str) -> Result<Vec<char>> {
     });
     let mut lower = text.to_lowercase().replace('岸', "按");
     if lower.contains("验证码") {
-        // UK WhatsApp: "验证码请按啊" (八 without its b), every reading of the call the same.
-        lower = lower.replace("按啊", "按八");
+        // UK WhatsApp: "验证码请按啊" (八 without its b), every reading of the call the same;
+        // "验证码提案8" (请按 heard as 提案).
+        lower = lower.replace("按啊", "按八").replace("提案", "请按");
     }
     let matches = PRESS.captures_iter(&lower).collect::<std::result::Result<Vec<_>, _>>()?;
     let mut readings = Vec::new();
@@ -768,6 +769,7 @@ mod voice_otp_tests {
             ("Whats up, 验证码请按零主要接收。Whats up验证码请按0。", '0'),
             ("Whats验证码请按啊，听说whats app请按啊。", '8'),
             ("Whats app验证码，请按啊接收。Whats app验证码请按啊。", '8'),
+            ("WhatsApp验证码提案8 whats app证码提案8。", '8'),
         ] {
             assert_eq!(parse_voice_prompt(prompt, 6).unwrap(), VoicePrompt::PressDigit(key), "{}", prompt);
         }

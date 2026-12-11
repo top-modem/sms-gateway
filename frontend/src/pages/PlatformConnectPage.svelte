@@ -160,7 +160,8 @@
         apiClient.getWorldcodeAutoUpload(),
       ]);
       const platformData = platformsRes?.data ?? platformsRes ?? {};
-      platforms = platformData.platforms ?? [];
+      // Users want RedLine listed first on this page.
+      platforms = [...(platformData.platforms ?? [])].sort((a, b) => (b.id === 'redline') - (a.id === 'redline'));
       simPlatforms = platformData.sim_platforms ?? {};
       keyDrafts = Object.fromEntries(platforms.map(p => [p.id, p.api_key ?? '']));
       deviceDrafts = Object.fromEntries(platforms.map(p => [p.id, p.device_id ?? '']));

@@ -861,6 +861,14 @@ impl ModemManager {
         let mut last_unanswered_report: Option<Instant> = None;
         let mut no_sim_probes: u32 = 0;
         const NO_SIM_FULL_INIT_EVERY: u32 = 10;
+        // UK 2026-12-11: modules kept "+CME ERROR: 10" for up to 20 min after the SIM bank
+        // presented their SIM; AT+CFUN=1,1 brought them back at once.
+        const NO_SIM_RESET_AFTER: Duration = Duration::from_secs(60);
+        const NO_SIM_RESET_EVERY: Duration = Duration::from_secs(120);
+        const NO_SIM_RESET_MAX: u8 = 6;
+        let mut no_sim_since: Option<Instant> = None;
+        let mut no_sim_resets: u8 = 0;
+        let mut last_no_sim_reset: Option<Instant> = None;
 
         loop {
             // If the port is no longer in the unavailable list, this worker is done.
@@ -898,6 +906,30 @@ impl ModemManager {
                 probe_miss_streak = 0;
                 unanswered_since = None;
                 no_sim_probes = no_sim_probes.wrapping_add(1);
+                let since = *no_sim_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= NO_SIM_RESET_AFTER
+                    && no_sim_resets < NO_SIM_RESET_MAX
+                    && last_no_sim_reset.is_none_or(|at| at.elapsed() >= NO_SIM_RESET_EVERY)
+                    && super::core::sim_pacing().take_reboot_slot()
+                {
+                    log::warn!("[auto-recover {}] no SIM reported for {} s; sending AT+CFUN=1,1 so the module reads the SIM again ({}/{})",
+                        com_port, since.elapsed().as_secs(), no_sim_resets + 1, NO_SIM_RESET_MAX);
+                    let sent = {
+                        let port_lock = self.port_open_lock(&com_port).await;
+                        let _port_open_guard = port_lock.lock().await;
+                        tokio::time::timeout(Duration::from_secs(10), Modem::send_reset_on_port(&com_port, baud_rate))
+                            .await
+                            .unwrap_or(false)
+                    };
+                    no_sim_resets += 1;
+                    last_no_sim_reset = Some(Instant::now());
+                    no_sim_since = None;
+                    if sent {
+                        tokio::time::sleep(Duration::from_secs(35)).await;
+                        no_sim_probes = 0;
+                        continue;
+                    }
+                }
                 // A full init now and then still catches a SIM the module did not notice.
                 if no_sim_probes % NO_SIM_FULL_INIT_EVERY != 1 {
                     tokio::time::sleep(probe_interval).await;
@@ -905,6 +937,7 @@ impl ModemManager {
                 }
             } else {
                 no_sim_probes = 0;
+                no_sim_since = None;
             }
             let present = probe != QuickProbe::NoAnswer;
             if !present {
@@ -1178,12 +1211,15 @@ impl ModemManager {
                             && self.get_last_known_sim_card_for_port(&com_port).await.is_some())
                         || e_raw.contains("Modem initialization timed out")
                         || e_raw.contains("Modem AT init failed");
+                    // An AT init answered with ERROR is a module in SIM failure (UK 2026-12-11 17:56:
+                    // 42 ports, AT+CMGF=0 rejected): it answers, so a reboot need not wait 2 min.
+                    let reset_after = if e_raw.contains("Modem AT init failed") { Duration::from_secs(30) } else { AUTO_RESET_AFTER };
                     if denied {
                         // Alternates with the timeout on a hung module (UK COM8: 127 failures, never reset).
                     } else if !stuck {
                         stuck_since = None;
                         auto_resets = 0;
-                    } else if stuck_since.get_or_insert_with(Instant::now).elapsed() >= AUTO_RESET_AFTER
+                    } else if stuck_since.get_or_insert_with(Instant::now).elapsed() >= reset_after
                         && auto_resets < AUTO_RESET_MAX
                         && last_auto_reset.is_none_or(|at| at.elapsed() >= AUTO_RESET_EVERY)
                         && super::core::sim_pacing().take_reboot_slot()

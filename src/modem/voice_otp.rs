@@ -502,12 +502,17 @@ async fn run(
             let window = (dtmf_at + Duration::from_secs(settings.code_seconds)).saturating_duration_since(Instant::now());
             match cancellable(async { tokio::time::sleep(window).await; Ok(()) }, cancel, deadline).await {
                 Ok(()) => {
-                    io.stop().await?;
-                    mark(progress, answered, "code window end");
-                    // Keep the repeat while the first window is recognised.
-                    if io.record(&repeat_file).await.is_err() {
+                    if io.stop().await.is_err() && io.active().await.is_err() {
+                        io.finish_remote_recording().await?;
+                        mark(progress, answered, "caller hung up at the end of the code window");
                         ended = true;
-                        if io.active().await.is_ok() { io.hangup().await?; }
+                    } else {
+                        mark(progress, answered, "code window end");
+                        // Keep the repeat while the first window is recognised.
+                        if io.record(&repeat_file).await.is_err() {
+                            ended = true;
+                            if io.active().await.is_ok() { let _ = io.hangup().await; }
+                        }
                     }
                 }
                 Err(error) if error.is::<RemoteCallEnded>() => {
@@ -539,7 +544,10 @@ async fn run(
                         io.delete(&repeat_file).await;
                         if io.active().await.is_ok() {
                             state(io, progress, "hanging_up").await?;
-                            io.hangup().await?;
+                            // UK 17:02 COM87: the caller hung up first and the failed ATH lost code 251909.
+                            if let Err(error) = io.hangup().await {
+                                mark(progress, answered, format_args!("hang-up after the code failed: {:#}", error));
+                            }
                         }
                     }
                     otp
@@ -553,10 +561,16 @@ async fn run(
                     let wait = (repeat_started + window).saturating_duration_since(Instant::now());
                     match cancellable(async { tokio::time::sleep(wait).await; Ok(()) }, cancel, deadline).await {
                         Ok(()) => {
-                            io.stop().await?;
-                            mark(progress, answered, "repeat window end");
-                            state(io, progress, "hanging_up").await?;
-                            io.hangup().await?;
+                            if io.stop().await.is_err() && io.active().await.is_err() {
+                                io.finish_remote_recording().await?;
+                                mark(progress, answered, "caller hung up at the end of the repeat window");
+                            } else {
+                                mark(progress, answered, "repeat window end");
+                                state(io, progress, "hanging_up").await?;
+                                if let Err(error) = io.hangup().await {
+                                    mark(progress, answered, format_args!("hang-up failed: {:#}", error));
+                                }
+                            }
                         }
                         Err(remote) if remote.is::<RemoteCallEnded>() => {
                             io.finish_remote_recording().await?;

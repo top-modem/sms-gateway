@@ -3413,6 +3413,15 @@ impl Modem {
         Ok(parse_clcc_incoming_number(&response))
     }
 
+    /// Whether AT+CLCC lists an incoming or waiting voice call (stat 4/5, mode 0); true when unknown.
+    pub async fn has_ringing_call(&self) -> bool {
+        let Ok(response) = self.query_clcc().await else { return true };
+        response.lines().filter_map(|line| line.trim().strip_prefix("+CLCC:")).any(|line| {
+            let fields: Vec<_> = line.split(',').map(str::trim).collect();
+            fields.get(1) == Some(&"1") && matches!(fields.get(2), Some(&"4") | Some(&"5")) && fields.get(3) == Some(&"0")
+        })
+    }
+
     /// Delete all files from modem UFS to free space before a new recording.
     pub async fn delete_files(&self) -> io::Result<()> {
         self.send_command_with_ok("AT+QFDEL=\"*\"\r\n").await?;

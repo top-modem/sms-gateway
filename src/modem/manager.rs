@@ -4503,6 +4503,7 @@ impl ModemManager {
         let mut deferred_line: Option<String> = None;
         // When the current call first rang; a call never answered cannot ring for minutes.
         let mut active_call_since: Option<Instant> = None;
+        let mut last_declined: Option<Instant> = None;
 
         info!("[URC {}] handler started", sim_id);
 
@@ -4570,6 +4571,15 @@ impl ModemManager {
             }
 
             if line == "RING" {
+                if active_call_id.is_none()
+                    && last_declined.is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+                    && !modem.has_ringing_call().await
+                {
+                    // UK 15:33:57: RINGs queued before the handler started made one declined Vinted
+                    // call look like 5 calls in one second.
+                    log::debug!("[URC {}] RING left over from the declined call; no call rings now", sim_id);
+                    continue;
+                }
                 if active_call_id.is_none() {
                     // First RING — insert new inbound call record.
                     // phone may be None here (EC20 sends RING before +CLIP:); we'll patch it when +CLIP: arrives.
@@ -4635,6 +4645,7 @@ impl ModemManager {
                                         if let Err(error) = modem.hangup_call().await {
                                             log::warn!("[URC {}] cannot decline Viber call {}: {}", sim_id, id, error);
                                         }
+                                        last_declined = Some(Instant::now());
                                         if deferred_line.is_none() {
                                             deferred_line = Some("NO CARRIER".to_string());
                                         }
@@ -4648,6 +4659,7 @@ impl ModemManager {
                                 if let Err(error) = modem.hangup_call().await {
                                     log::warn!("[URC {}] cannot decline Vinted call {}: {}", sim_id, id, error);
                                 }
+                                last_declined = Some(Instant::now());
                                 // Not every module reports NO CARRIER for its own ATH; without it the call
                                 // stayed active and every later RING on the port was ignored (UK: 5 of 54).
                                 if deferred_line.is_none() {

@@ -134,6 +134,21 @@ pub(crate) fn sim_pacing() -> &'static SimPacing {
     PACING.get_or_init(|| SimPacing { state: Default::default() })
 }
 
+fn sms_reads() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, chrono::NaiveDateTime>> {
+    static READS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, chrono::NaiveDateTime>>> =
+        std::sync::OnceLock::new();
+    READS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Last successful read of the port's SMS storage (GMT+8, like stored SMS timestamps).
+fn last_sms_read(com_port: &str) -> Option<chrono::NaiveDateTime> {
+    sms_reads().get(com_port).copied()
+}
+
+fn note_sms_read(com_port: &str) {
+    sms_reads().insert(com_port.to_string(), now_gmt8());
+}
+
 fn sim_trouble() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Instant>> {
     static TROUBLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> =
         std::sync::OnceLock::new();
@@ -2300,19 +2315,22 @@ impl Modem {
     /// on the SIM for the next poll. Only one caller per modem runs this at a time.
     pub async fn take_stored_sms(&self) -> anyhow::Result<(Vec<ModemSMS>, Vec<String>)> {
         let _reading = self.sms_read_lock.lock().await;
+        let (mut sms_list, consumed) = self.read_sms(SmsType::All).await?;
         if self.clear_stored_sms_pending.load(std::sync::atomic::Ordering::SeqCst) {
-            // Storage is rejected (CMS 314/350) for a few seconds after a new SIM; retried next poll.
-            if let Err(error) = self.send_command_with_ok("AT+CMGD=1,4\r\n").await {
-                if !Self::sms_service_not_ready(&error) {
-                    return Err(error.into());
-                }
-                self.select_sms_storage().await?;
-                self.send_command_with_ok("AT+CMGD=1,4\r\n").await?;
-            }
+            // Module memory can still hold SMS of the SIM that left, but the new SIM's welcome SMS
+            // arrive within a minute of it registering: deleting all of them (AT+CMGD=1,4) lost
+            // Three welcome SMS and the numbers in them (UK 2026-12-12). Only SMS older than the
+            // last read on this port can belong to the previous SIM.
+            let cutoff = last_sms_read(&self.com_port)
+                .map(|at| at - chrono::Duration::minutes(2))
+                .unwrap_or_else(|| now_gmt8() - chrono::Duration::minutes(30));
+            let before = sms_list.len();
+            sms_list.retain(|sms| sms.send || sms.timestamp >= cutoff);
             self.clear_stored_sms_pending.store(false, std::sync::atomic::Ordering::SeqCst);
-            log::info!("[{}] SIM swap: deleted the previous SIM's SMS from module memory", self.com_port);
+            log::info!("[{}] SIM swap: dropped {} SMS of the previous SIM from module memory, kept {} received since {}",
+                self.com_port, before - sms_list.len(), sms_list.len(), cutoff);
         }
-        let (sms_list, consumed) = self.read_sms(SmsType::All).await?;
+        note_sms_read(&self.com_port);
         let mut contact_ids = Vec::new();
         if !sms_list.is_empty() {
             let mut attempt = 0;
@@ -2927,8 +2945,21 @@ impl Modem {
             if let Err(error) = self.sync_welcome_sms_identity(&sms_list).await {
                 log::warn!("[{}] Welcome SMS SIM sync failed: {}", self.com_port, error);
             }
+            // This read takes the SMS off the module, so the regular reader never uploads them.
+            self.upload_recent_sms(&sms_list).await;
         }
         Ok(())
+    }
+
+    /// Uploads SMS that a read other than the regular one took off the module (UK 2026-12-12
+    /// 09:50: Telegram and Ticketmaster codes stored but never uploaded). Older SMS were
+    /// left on the module while nothing read it; their orders are gone.
+    pub(crate) async fn upload_recent_sms(&self, sms_list: &[ModemSMS]) {
+        let since = now_gmt8() - chrono::Duration::minutes(15);
+        let recent: Vec<ModemSMS> = sms_list.iter().filter(|sms| !sms.send && sms.timestamp >= since).cloned().collect();
+        if !recent.is_empty() {
+            self.upload_incoming_sms(&recent).await;
+        }
     }
 
     pub async fn get_sms_center(&self) -> io::Result<Option<String>> {

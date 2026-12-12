@@ -2323,13 +2323,22 @@ impl ModemManager {
         self.refresh_sim_cache(&[sim_id.to_string()]).await;
 
         let latest = sms_list
-            .into_iter()
+            .iter()
             .filter(|s| !s.send)
-            .max_by_key(|s| s.timestamp);
+            .max_by_key(|s| s.timestamp)
+            .cloned();
 
         let Some(sms) = latest else {
             return Ok(None);
         };
+        // The caller handles only the latest SMS; the others this read took off the module
+        // would never be uploaded (UK 09:49 COM13: "Telegram code: 88358" before a WhatsApp code).
+        let others: Vec<_> = sms_list.into_iter()
+            .filter(|s| !(s.timestamp == sms.timestamp && s.message == sms.message))
+            .collect();
+        if !others.is_empty() {
+            modem.upload_recent_sms(&others).await;
+        }
 
         let sms_id = match Sms::find_latest_incoming_id_by_sim_message(sim_id, &sms.message).await {
             Ok(Some(id)) => id,

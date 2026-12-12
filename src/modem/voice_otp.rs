@@ -601,7 +601,20 @@ async fn run(
                         .or_else(|_| crate::transcribe::key_call_code(&both, settings.otp_length));
                     match otp {
                         Ok(otp) => otp,
-                        Err(_) => return Err(error),
+                        // UK 01:35 COM56 "127123，…127128。 3。": the window end cut the second
+                        // reading's last digit in two; recognised as one recording it is whole.
+                        Err(_) => {
+                            let joined = survives_hangup(io.transcribe(&code_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
+                            let otp = crate::transcribe::key_call_code(&joined, settings.otp_length);
+                            mark(progress, answered, format_args!("code and repeat recognised together: {:?}", joined));
+                            match otp {
+                                Ok(otp) => {
+                                    progress.code_transcript = Some(joined);
+                                    otp
+                                }
+                                Err(_) => return Err(error),
+                            }
+                        }
                     }
                 }
             };
@@ -1063,6 +1076,22 @@ mod tests {
         let position = |name: &str| events.iter().position(|event| event == name).unwrap();
         assert!(position("download:code.amr") < position("hangup"));
         assert!(position("hangup") < position("download:code_1.amr"));
+    }
+
+    #[tokio::test]
+    async fn reading_cut_by_the_code_window_end_is_read_from_both_recordings_together() {
+        let io = FakeCall::new(&[
+            "WhatsApp验证码，请按2。",
+            "2、您的验证码为127123，您的验证码为127128。",
+            "3。",
+            "您的验证码为127123，您的验证码为127123。",
+        ]);
+        let (_sender, receiver) = oneshot::channel();
+        let (_user_sender, mut cancellation) = VoiceCancellation::for_test(receiver);
+        let mut progress = VoiceOtpProgress::default();
+        run(&io, &settings(), &mut progress, &mut cancellation, "prompt.amr", "code.amr").await.unwrap();
+        assert_eq!(progress.otp.as_deref(), Some("127123"));
+        assert!(progress.trace.iter().any(|event| event.contains("recognised together")));
     }
 
     #[tokio::test]

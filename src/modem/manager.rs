@@ -3557,6 +3557,9 @@ impl ModemManager {
         const REATTACH_AFTER: Duration = Duration::from_secs(120);
         const REATTACH_GAP: Duration = Duration::from_secs(300);
         const MAX_REATTACHES: u32 = 3;
+        // Three's welcome SMS normally arrive within 4 min of the SIM coming up (UK max 215 s).
+        const WELCOME_RESCUE_AFTER: Duration = Duration::from_secs(240);
+        const MAX_WELCOME_REATTACHES: u32 = 2;
         loop {
             tokio::time::sleep(CHECK_EVERY).await;
             let modems: Vec<(String, Arc<Modem>)> = self.modems.read().await
@@ -3579,7 +3582,7 @@ impl ModemManager {
                 let watch = {
                     let mut states = super::core::ims_watch();
                     let watch = states.entry(sim_id.clone()).or_insert(super::core::ImsWatch {
-                        registered, since: now, reattaches: 0, last_reattach: None,
+                        registered, since: now, reattaches: 0, last_reattach: None, first_seen: now, welcome_reattaches: 0,
                     });
                     if watch.registered != registered {
                         if registered {
@@ -3593,15 +3596,39 @@ impl ModemManager {
                     }
                     *watch
                 };
+                let has_number = self.sim_cards_cache.read().await.get(&sim_id)
+                    .and_then(|card| card.phone_number.clone())
+                    .is_some_and(|phone| !phone.trim().is_empty());
+                // UK 17:15: Three's number SMS never came to 6 of 100 new SIMs while its other
+                // welcome SMS did; COM63 got its number 19 s after a re-attach.
+                if !has_number && watch.first_seen.elapsed() >= WELCOME_RESCUE_AFTER
+                    && watch.welcome_reattaches < MAX_WELCOME_REATTACHES
+                    && watch.last_reattach.is_none_or(|at| at.elapsed() >= REATTACH_GAP)
+                    && !super::core::sim_pacing().outage_active()
+                    && !crate::db::SimCard::find_by_conditions(Some(&sim_id), None, None, None).await
+                        .is_ok_and(|cards| cards.iter().any(|card| card.phone_number.as_deref().is_some_and(|phone| !phone.trim().is_empty())))
+                {
+                    log::warn!("[Welcome {}] {} has no number {} s after it came up; re-attaching so the network retries the welcome SMS ({}/{})",
+                        port, sim_id, watch.first_seen.elapsed().as_secs(), watch.welcome_reattaches + 1, MAX_WELCOME_REATTACHES);
+                    if let Err(error) = modem.reattach_network().await {
+                        log::warn!("[Welcome {}] re-attach failed: {}", port, error);
+                    }
+                    if let Some(watch) = super::core::ims_watch().get_mut(&sim_id) {
+                        watch.welcome_reattaches += 1;
+                        watch.last_reattach = Some(std::time::Instant::now());
+                    }
+                    continue;
+                }
                 if registered || watch.since.elapsed() < REATTACH_AFTER || watch.reattaches >= MAX_REATTACHES
                     || watch.last_reattach.is_some_and(|at| at.elapsed() < REATTACH_GAP)
                     || super::core::sim_pacing().outage_active()
                 {
                     continue;
                 }
-                let network = modem.get_network_info().await.ok().flatten().unwrap_or_default();
+                let network = modem.send_command("AT+QNWINFO\r\n").await.unwrap_or_default();
+                let network = network.lines().find(|line| line.starts_with("+QNWINFO:")).unwrap_or("").trim().to_string();
                 log::warn!("[IMS {}] {} has no IMS for {} s ({}): calls cannot reach it; re-attaching ({}/{})",
-                    port, sim_id, watch.since.elapsed().as_secs(), network.replace("\r\n", " ").trim(),
+                    port, sim_id, watch.since.elapsed().as_secs(), network,
                     watch.reattaches + 1, MAX_REATTACHES);
                 if let Err(error) = modem.reattach_network().await {
                     log::warn!("[IMS {}] re-attach failed: {}", port, error);

@@ -178,6 +178,8 @@ pub(crate) struct ImsWatch {
     pub since: Instant,
     pub reattaches: u32,
     pub last_reattach: Option<Instant>,
+    pub first_seen: Instant,
+    pub welcome_reattaches: u32,
 }
 
 pub(crate) fn ims_watch() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, ImsWatch>> {
@@ -2419,6 +2421,14 @@ impl Modem {
             log::debug!("[{}] AT+CMGL raw response: {}", sim_id, trimmed);
         }
         let batch = parse_pdu_sms(&response, &sim_id);
+        // Part 1 of Three's 5-part welcome SMS holds the number; do not wait for parts that may never come.
+        let early_welcome: Vec<ModemSMS> = batch.incomplete.iter()
+            .filter_map(|item| {
+                let first = item.parts.first()?.as_ref()?;
+                crate::phone_number::parse_welcome_sms(first)?;
+                Some(ModemSMS { contact: item.sender.clone(), timestamp: item.timestamp, message: first.clone(), send: false, sim_id: sim_id.clone() })
+            })
+            .collect();
         let mut sms_list = batch.messages;
         let mut consumed = batch.consumed_indices;
         let expired = self.take_expired_incomplete(batch.incomplete, Instant::now());
@@ -2447,6 +2457,11 @@ impl Modem {
                 );
             }
         }
+        if !early_welcome.is_empty() {
+            if let Err(error) = self.sync_welcome_sms_identity(&early_welcome).await {
+                log::warn!("[{}] Welcome SMS SIM sync from its first part failed: {}", self.com_port, error);
+            }
+        }
         Ok((sms_list, consumed))
     }
 
@@ -2471,7 +2486,8 @@ impl Modem {
             } else {
                 if first_seen == now {
                     log::info!(
-                        "Multipart SMS from {} (ref {}) has {}/{} parts; keeping fragments until the rest arrive",
+                        "[{}] Multipart SMS from {} (ref {}) has {}/{} parts; keeping fragments until the rest arrive",
+                        self.com_port,
                         item.sender,
                         item.reference,
                         item.parts.iter().filter(|p| p.is_some()).count(),

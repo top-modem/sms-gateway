@@ -133,6 +133,9 @@ mod welcome_sms_tests {
         );
         assert!(is_operator_welcome_sms("Hi there, welcome to Three. \n\nBy using your SIM, you're agreeing to our Pay As You Go terms."));
         assert!(!is_operator_welcome_sms("[Ticketmaster] Hi there, welcome to Three."));
+        // Part 1 of 5 alone (UK 12-12: the other parts of some welcome SMS never came).
+        let first_part = "Hi there, welcome to Three. \n\nYour number for this SIM is 07853875786. \n\nIf you'd like to bring across a number from another network, follow these instruc";
+        assert_eq!(parse_welcome_sms(first_part).map(|identity| identity.phone_number), Some("7853875786".to_string()));
         assert!(parse_welcome_sms("Hi there, welcome to Three. Your number for this SIM is 07848998171.").is_some());
     }
 

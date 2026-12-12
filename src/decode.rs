@@ -258,7 +258,7 @@ pub fn parse_pdu_sms(cmgl_entries: &str, sim_id: &str) -> ParsedSmsBatch {
                     index,
                     String::from(sim_id),
                 ) {
-                    log::info!("多段短信完整，添加到消息列表");
+                    log::info!("[{}] 多段短信完整，添加到消息列表 (引用{}, {}段)", sim_id, reference, total);
                     messages.push(sms);
                     consumed_indices.extend(indices);
                 }

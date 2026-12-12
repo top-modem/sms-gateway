@@ -104,6 +104,14 @@ pub(crate) fn parse_welcome_sms(message: &str) -> Option<WelcomeSmsIdentity> {
     })
 }
 
+/// Any of the operator's welcome SMS (number, terms, app): no platform order waits for them.
+pub(crate) fn is_operator_welcome_sms(message: &str) -> bool {
+    static WELCOME: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)\A\s*Hi\s+there,\s*welcome\s+to\s+Three\.").expect("valid welcome SMS pattern")
+    });
+    WELCOME.is_match(message).unwrap_or(false)
+}
+
 #[cfg(test)]
 mod welcome_sms_tests {
     use super::*;
@@ -123,6 +131,8 @@ mod welcome_sms_tests {
             parse_welcome_sms("  HI THERE, WELCOME TO THREE.\r\n\r\nYour number for this SIM is 07848998171.\r\n"),
             parse_welcome_sms("Hi there, welcome to Three. Your number for this SIM is 07848998171."),
         );
+        assert!(is_operator_welcome_sms("Hi there, welcome to Three. \n\nBy using your SIM, you're agreeing to our Pay As You Go terms."));
+        assert!(!is_operator_welcome_sms("[Ticketmaster] Hi there, welcome to Three."));
         assert!(parse_welcome_sms("Hi there, welcome to Three. Your number for this SIM is 07848998171.").is_some());
     }
 

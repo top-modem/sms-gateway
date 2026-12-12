@@ -357,6 +357,9 @@ async fn upload_ready_numbers(
         {
             continue;
         }
+        if crate::modem::core::calls_need_ims(card.imsi.as_deref()) && !crate::modem::core::ims_ready_for_platform(&sim_id) {
+            continue;
+        }
         let country = if settings.country_id.trim().is_empty() {
             match country_for_imsi(card.imsi.as_deref()) {
                 Some(country) => country.to_string(),

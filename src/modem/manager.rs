@@ -3550,6 +3550,71 @@ impl ModemManager {
         }
     }
 
+    /// Watches IMS on SIMs whose calls only come over VoLTE (Three UK). Without IMS the number
+    /// is held back from the platforms, and the module is made to attach again.
+    pub async fn run_ims_watchdog(self: Arc<Self>) {
+        const CHECK_EVERY: Duration = Duration::from_secs(30);
+        const REATTACH_AFTER: Duration = Duration::from_secs(120);
+        const REATTACH_GAP: Duration = Duration::from_secs(300);
+        const MAX_REATTACHES: u32 = 3;
+        loop {
+            tokio::time::sleep(CHECK_EVERY).await;
+            let modems: Vec<(String, Arc<Modem>)> = self.modems.read().await
+                .iter().map(|(port, modem)| (port.clone(), modem.clone())).collect();
+            let mut watched = HashSet::new();
+            for (port, modem) in modems {
+                let Some(sim_id) = modem.sim_id.read().await.clone() else { continue };
+                let imsi = self.sim_cards_cache.read().await.get(&sim_id).and_then(|card| card.imsi.clone());
+                if !super::core::calls_need_ims(imsi.as_deref()) {
+                    continue;
+                }
+                watched.insert(sim_id.clone());
+                if !modem.is_idle().await {
+                    continue;
+                }
+                let Ok(Some(registered)) = tokio::time::timeout(Duration::from_secs(10), modem.ims_registered()).await else {
+                    continue;
+                };
+                let now = std::time::Instant::now();
+                let watch = {
+                    let mut states = super::core::ims_watch();
+                    let watch = states.entry(sim_id.clone()).or_insert(super::core::ImsWatch {
+                        registered, since: now, reattaches: 0, last_reattach: None,
+                    });
+                    if watch.registered != registered {
+                        if registered {
+                            log::info!("[IMS {}] {} registered after {} s without IMS ({} re-attach(es))",
+                                port, sim_id, watch.since.elapsed().as_secs(), watch.reattaches);
+                            watch.reattaches = 0;
+                            watch.last_reattach = None;
+                        }
+                        watch.registered = registered;
+                        watch.since = now;
+                    }
+                    *watch
+                };
+                if registered || watch.since.elapsed() < REATTACH_AFTER || watch.reattaches >= MAX_REATTACHES
+                    || watch.last_reattach.is_some_and(|at| at.elapsed() < REATTACH_GAP)
+                    || super::core::sim_pacing().outage_active()
+                {
+                    continue;
+                }
+                let network = modem.get_network_info().await.ok().flatten().unwrap_or_default();
+                log::warn!("[IMS {}] {} has no IMS for {} s ({}): calls cannot reach it; re-attaching ({}/{})",
+                    port, sim_id, watch.since.elapsed().as_secs(), network.replace("\r\n", " ").trim(),
+                    watch.reattaches + 1, MAX_REATTACHES);
+                if let Err(error) = modem.reattach_network().await {
+                    log::warn!("[IMS {}] re-attach failed: {}", port, error);
+                }
+                if let Some(watch) = super::core::ims_watch().get_mut(&sim_id) {
+                    watch.reattaches += 1;
+                    watch.last_reattach = Some(std::time::Instant::now());
+                }
+            }
+            super::core::ims_watch().retain(|sim_id, _| watched.contains(sim_id));
+        }
+    }
+
     /// Writes each SIM's number into its own-number phonebook once, so a SIM moved to another
     /// machine still carries it. The SIMs sit in a remote SIM bank: one SIM at a time across
     /// the pool, only on idle ports, never during a SIM bank outage, and only well after the

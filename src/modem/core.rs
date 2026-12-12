@@ -165,6 +165,36 @@ pub(crate) fn sim_quiet_for(com_port: &str) -> Option<Duration> {
     sim_trouble().get(com_port).map(Instant::elapsed)
 }
 
+/// Three UK (234-20, 235-94) has no 2G/3G: calls reach its SIMs only over VoLTE, once IMS is registered.
+pub(crate) fn calls_need_ims(imsi: Option<&str>) -> bool {
+    imsi.is_some_and(|imsi| imsi.starts_with("23420") || imsi.starts_with("23594"))
+}
+
+/// IMS state of a SIM as last seen by the IMS watchdog.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImsWatch {
+    pub registered: bool,
+    /// When `registered` last changed (first check for a new SIM).
+    pub since: Instant,
+    pub reattaches: u32,
+    pub last_reattach: Option<Instant>,
+}
+
+pub(crate) fn ims_watch() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, ImsWatch>> {
+    static WATCH: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, ImsWatch>>> =
+        std::sync::OnceLock::new();
+    WATCH.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A SIM without IMS this long is put on the platforms anyway: its SMS still arrive.
+pub(crate) const IMS_UPLOAD_ANYWAY: Duration = Duration::from_secs(600);
+
+/// Whether a SIM that needs IMS for calls may go on the platforms (UK: WhatsApp voice calls never
+/// reached Three SIMs that registered on LTE band 20 without IMS).
+pub(crate) fn ims_ready_for_platform(sim_id: &str) -> bool {
+    ims_watch().get(sim_id).is_some_and(|watch| watch.registered || watch.since.elapsed() >= IMS_UPLOAD_ANYWAY)
+}
+
 #[cfg(test)]
 mod sim_pacing_tests {
     use super::*;
@@ -1946,6 +1976,9 @@ impl Modem {
         // again only earns 重复验证码 and a retry loop (UK: one code re-sent for 20 min).
         let mut fresh = Vec::new();
         for sms in sms_list {
+            if !sms.send && crate::phone_number::is_operator_welcome_sms(&sms.message) {
+                continue;
+            }
             if !sms.send && crate::db::Sms::was_uploaded(&sim_id, &sms.message).await.unwrap_or(false) {
                 log::info!("[{}] SMS or its code already accepted by a platform; not uploading it again: {:?}", sim_id, sms.message);
             } else {
@@ -2617,6 +2650,33 @@ impl Modem {
             && self.outbound_call_id.lock().await.is_none()
             && self.voice_otp_call_id.lock().await.is_none()
             && self.ussd_reply_tx.lock().await.is_none()
+    }
+
+    /// `+QCFG: "ims",1,1`: the last value is whether IMS (VoLTE) is registered.
+    fn parse_ims_registered(response: &str) -> Option<bool> {
+        let line = response.lines().find(|line| line.trim_start().starts_with("+QCFG: \"ims\""))?;
+        Some(line.split(',').nth(2)?.trim() == "1")
+    }
+
+    pub async fn ims_registered(&self) -> Option<bool> {
+        let response = self.send_command_with_ok("AT+QCFG=\"ims\"\r\n").await.ok()?;
+        Self::parse_ims_registered(&response)
+    }
+
+    /// Radio off and on (the SIM stays powered): the module attaches again and retries IMS,
+    /// often on another band (UK Three: no IMS on band 20, then IMS on band 1).
+    pub async fn reattach_network(&self) -> io::Result<()> {
+        self.send_command_with_ok("AT+CFUN=4\r\n").await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut result = Ok(());
+        for _ in 0..3 {
+            result = self.send_command_with_ok("AT+CFUN=1\r\n").await.map(|_| ());
+            if result.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        result
     }
 
     /// One AT+CPBS/AT+CPBW pair, never repeated: the SIM is in a remote SIM bank and a retried
@@ -4870,6 +4930,15 @@ impl Modem {
 #[cfg(test)]
 mod tests {
     use super::Modem;
+
+    #[test]
+    fn ims_state_is_the_last_qcfg_value() {
+        assert_eq!(Modem::parse_ims_registered("\r\n+QCFG: \"ims\",1,1\r\n\r\nOK\r\n"), Some(true));
+        assert_eq!(Modem::parse_ims_registered("\r\n+QCFG: \"ims\",1,0\r\n\r\nOK\r\n"), Some(false));
+        assert_eq!(Modem::parse_ims_registered("\r\nOK\r\n"), None);
+        assert!(super::calls_need_ims(Some("234200509051010")));
+        assert!(!super::calls_need_ims(Some("234159374334740")));
+    }
 
     #[test]
     fn cops_access_technology_reads_last_field() {

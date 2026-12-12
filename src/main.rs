@@ -215,6 +215,7 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
     tokio::spawn(platform_auto::heartbeat_worker());
     tokio::spawn(api::start_ussd_auto_on_launch(modem_manager.clone()));
     tokio::spawn(modem_manager.clone().run_sim_number_writer());
+    tokio::spawn(modem_manager.clone().run_ims_watchdog());
     tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
             platform_auto::remove_numbers_on_exit().await;
@@ -672,6 +673,9 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                             // Read SMS from modem, sync to DB, and get the latest incoming message
                             let mut mark_task_processed = true;
                             match modem_manager.read_sms_and_get_latest(&sim_id).await {
+                                Ok(Some(sms)) if crate::phone_number::is_operator_welcome_sms(&sms.message) => {
+                                    mark_task_processed = false;
+                                }
                                 Ok(Some(sms)) if db::message_names_other_item(tag, std::slice::from_ref(&item_id), &sms.message).await.unwrap_or(false) => {
                                     // The latest SMS is for another service (e.g. an earlier Telegram order);
                                     // uploading it under this item would hand the code to the wrong order.

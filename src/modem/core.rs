@@ -188,13 +188,19 @@ pub(crate) fn ims_watch() -> std::sync::MutexGuard<'static, std::collections::Ha
     WATCH.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A SIM without IMS this long is put on the platforms anyway: its SMS still arrive.
-pub(crate) const IMS_UPLOAD_ANYWAY: Duration = Duration::from_secs(600);
+/// A number whose SIM lost IMS this long comes off the platforms until IMS is back: a WhatsApp
+/// call it cannot take gets the number blacklisted (UK 12-12: COM63 went up after 10 min without IMS).
+pub(crate) const IMS_LOST_REMOVE: Duration = Duration::from_secs(120);
 
 /// Whether a SIM that needs IMS for calls may go on the platforms (UK: WhatsApp voice calls never
 /// reached Three SIMs that registered on LTE band 20 without IMS).
 pub(crate) fn ims_ready_for_platform(sim_id: &str) -> bool {
-    ims_watch().get(sim_id).is_some_and(|watch| watch.registered || watch.since.elapsed() >= IMS_UPLOAD_ANYWAY)
+    ims_watch().get(sim_id).is_some_and(|watch| watch.registered)
+}
+
+/// How long a watched SIM has been without IMS (`None`: registered or not watched).
+pub(crate) fn ims_lost_for(sim_id: &str) -> Option<Duration> {
+    ims_watch().get(sim_id).filter(|watch| !watch.registered).map(|watch| watch.since.elapsed())
 }
 
 #[cfg(test)]

@@ -261,14 +261,18 @@ async fn remove_missing_numbers(
         let key = (platform, sim_id.clone());
         if active.contains(&sim_id) {
             let port = mm.get_modem(&sim_id).await.map(|modem| modem.com_port.clone()).unwrap_or_default();
-            match uploaded_port {
-                _ if port.is_empty() => continue,
-                None => {
-                    crate::db::set_sim_platform_port(&sim_id, platform.id(), &port).await?;
-                    continue;
+            if let Some(lost) = crate::modem::core::ims_lost_for(&sim_id).filter(|lost| *lost >= crate::modem::core::IMS_LOST_REMOVE) {
+                reasons.push(format!("{} on {} has had no IMS for {} s", sim_id, port, lost.as_secs()));
+            } else {
+                match uploaded_port {
+                    _ if port.is_empty() => continue,
+                    None => {
+                        crate::db::set_sim_platform_port(&sim_id, platform.id(), &port).await?;
+                        continue;
+                    }
+                    Some(uploaded_port) if uploaded_port == port => continue,
+                    Some(uploaded_port) => reasons.push(format!("{} moved {}->{}", sim_id, uploaded_port, port)),
                 }
-                Some(uploaded_port) if uploaded_port == port => continue,
-                Some(uploaded_port) => reasons.push(format!("{} moved {}->{}", sim_id, uploaded_port, port)),
             }
         } else {
             let missing_for = now.duration_since(*state.missing_since.entry(key.clone()).or_insert(now));

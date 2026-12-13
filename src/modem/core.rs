@@ -170,6 +170,42 @@ pub(crate) fn calls_need_ims(imsi: Option<&str>) -> bool {
     imsi.is_some_and(|imsi| imsi.starts_with("23420") || imsi.starts_with("23594"))
 }
 
+static URC_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `urc_mode` in config.toml: SMS are read on `+CMTI` / `+QIND: SMS DONE` as they arrive.
+pub(crate) fn set_urc_mode(enabled: bool) {
+    URC_MODE.store(enabled, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn urc_mode() -> bool {
+    URC_MODE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Module and SIM state URCs that no command of ours gets as its reply.
+pub(crate) fn is_state_urc(line: &str) -> bool {
+    ["+CMTI:", "+CDSI:", "+QIND:", "+QSIMSTAT:", "+QUSIM:", "+CFUN:"].iter().any(|prefix| line.starts_with(prefix))
+}
+
+type SmsReadRequests = (mpsc::UnboundedSender<String>, std::sync::Mutex<Option<mpsc::UnboundedReceiver<String>>>);
+
+fn sms_read_requests() -> &'static SmsReadRequests {
+    static REQUESTS: std::sync::OnceLock<SmsReadRequests> = std::sync::OnceLock::new();
+    REQUESTS.get_or_init(|| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (tx, std::sync::Mutex::new(Some(rx)))
+    })
+}
+
+/// Asks the SMS reader to read this port now (URC mode).
+pub(crate) fn request_sms_read(com_port: &str) {
+    let _ = sms_read_requests().0.send(com_port.to_string());
+}
+
+/// The receiving end for the SMS reader; `None` after the first call.
+pub(crate) fn take_sms_read_requests() -> Option<mpsc::UnboundedReceiver<String>> {
+    sms_read_requests().1.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// IMS state of a SIM as last seen by the IMS watchdog.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ImsWatch {
@@ -1315,8 +1351,9 @@ impl Modem {
         }
     }
 
-    /// Forward any call-state URC lines embedded inside a command response buffer.
-    /// EC20F modems can include e.g. `NO CARRIER` before `OK` in the ATH response.
+    /// Forward any URC lines embedded inside a command response buffer.
+    /// EC20F modems can include e.g. `NO CARRIER` before `OK` in the ATH response, and a
+    /// `+CMTI` or `+QIND: SMS DONE` arriving during a command was swallowed with its reply.
     fn forward_embedded_call_urcs(
         response: &str,
         urc_tx: &mpsc::UnboundedSender<String>,
@@ -1324,11 +1361,12 @@ impl Modem {
     ) {
         for line in response.split("\r\n") {
             let trimmed = line.trim();
-            if matches!(trimmed, "NO CARRIER" | "BUSY" | "RING" | "CONNECT")
+            if matches!(trimmed, "NO CARRIER" | "BUSY" | "RING" | "CONNECT" | "RDY" | "POWERED DOWN")
                 || trimmed.starts_with("VOICE CALL: END")
                 || trimmed.starts_with("+CLIP:")
                 || trimmed.starts_with("+CEND:")
                 || trimmed.starts_with("+CUSD:")
+                || is_state_urc(trimmed)
             {
                 debug!("Re-forwarding embedded URC [{}]: {}", name, trimmed);
                 let _ = urc_tx.send(trimmed.to_string());
@@ -1378,6 +1416,15 @@ impl Modem {
         }
 
         *self.sms_storage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = sms_storage;
+
+        if urc_mode() {
+            // New SMS as +CMTI to this port; SIM insert/remove as +QSIMSTAT. Not kept over a reboot.
+            for command in ["AT+CNMI=2,1,0,0,0\r\n", "AT+QSIMSTAT=1\r\n"] {
+                if let Err(error) = self.send_command_with_ok(command).await {
+                    warn!("[{}] URC mode: {} failed: {}", self.com_port, command.trim(), error);
+                }
+            }
+        }
 
         self.restore_automatic_network_mode().await;
 
@@ -4968,6 +5015,16 @@ impl Modem {
 #[cfg(test)]
 mod tests {
     use super::Modem;
+
+    #[test]
+    fn urc_lines_inside_a_command_reply_are_forwarded() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // A new SMS and SMS DONE arriving while a command waits for OK used to be swallowed.
+        Modem::forward_embedded_call_urcs("\r\n+CPIN: READY\r\n+CMTI: \"ME\",3\r\n+QIND: SMS DONE\r\n\r\nOK\r\n", &tx, "t");
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("+CMTI: \"ME\",3"));
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("+QIND: SMS DONE"));
+        assert!(rx.try_recv().is_err(), "the command's own +CPIN reply is not a URC");
+    }
 
     #[test]
     fn ims_state_is_the_last_qcfg_value() {

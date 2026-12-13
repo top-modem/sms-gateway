@@ -152,6 +152,10 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
     };
 
     let modem_manager = Arc::new(ModemManager::new(&config));
+    modem::core::set_urc_mode(config.settings.urc_mode.unwrap_or(false));
+    if modem::core::urc_mode() {
+        log::info!("URC mode: SMS are read on +CMTI, with a full sweep every {} s", config.settings.urc_sms_sweep_secs.unwrap_or(60));
+    }
 
     #[cfg(not(feature = "mock-data"))]
     let esim_service = Arc::new(esim::EsimService::new(
@@ -187,7 +191,7 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
 
     tokio::spawn(read_sms_worker(
         modem_manager.clone(),
-        config.settings.read_sms_frequency,
+        if modem::core::urc_mode() { config.settings.urc_sms_sweep_secs.unwrap_or(60).max(10) } else { config.settings.read_sms_frequency },
         sse_manager.clone(),
         webhook_manager.clone(),
     ));
@@ -479,21 +483,43 @@ async fn read_sms_worker(
     sse_manager: Arc<SseManager>,
     webhook_manager: Option<webhook::WebhookManager>,
 ) {
+    let mut requests = if modem::core::urc_mode() { modem::core::take_sms_read_requests() } else { None };
+    let mut next_sweep = tokio::time::Instant::now();
     loop {
         if !crate::service_control::is_running() {
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
             continue;
         }
 
-        modem_manager
-            .read_all_sms_async(
-                SmsType::RecUnread,
-                sse_manager.clone(),
-                webhook_manager.clone(),
-            )
-            .await;
+        if tokio::time::Instant::now() >= next_sweep {
+            modem_manager
+                .read_all_sms_async(
+                    SmsType::RecUnread,
+                    sse_manager.clone(),
+                    webhook_manager.clone(),
+                )
+                .await;
+            next_sweep = tokio::time::Instant::now() + tokio::time::Duration::from_secs(read_sms_frequency);
+        }
 
-        tokio::time::sleep(tokio::time::Duration::from_secs(read_sms_frequency)).await;
+        let Some(rx) = requests.as_mut() else {
+            tokio::time::sleep_until(next_sweep).await;
+            continue;
+        };
+        let first = tokio::select! {
+            port = rx.recv() => port,
+            _ = tokio::time::sleep_until(next_sweep) => None,
+        };
+        let Some(first) = first else { continue };
+        // The parts of one multipart SMS arrive as several +CMTI within a second.
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        let mut ports = std::collections::HashSet::from([first]);
+        while let Ok(port) = rx.try_recv() {
+            ports.insert(port);
+        }
+        modem_manager
+            .read_sms_of_ports(Some(&ports), SmsType::RecUnread, sse_manager.clone(), webhook_manager.clone())
+            .await;
     }
 }
 

@@ -79,6 +79,11 @@ pub struct Settings {
     pub username: Option<String>,
     pub password: Option<String>,
     pub read_sms_frequency: u64,
+    /// Read SMS when the module reports them (+CMTI, +QIND: SMS DONE) instead of every
+    /// `read_sms_frequency` seconds; a full sweep still runs every `urc_sms_sweep_secs`.
+    pub urc_mode: Option<bool>,
+    /// Seconds between full SMS sweeps in URC mode (default 60).
+    pub urc_sms_sweep_secs: Option<u64>,
     pub webhooks_max_concurrent: Option<usize>,
     pub webhooks: Option<Vec<WebhookConfig>>,
     pub sms_storage: Option<SmsStorage>,

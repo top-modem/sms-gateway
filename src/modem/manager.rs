@@ -2384,6 +2384,17 @@ impl ModemManager {
         sse_manager: Arc<SseManager>,
         webhook_manager: Option<webhook::WebhookManager>,
     ) {
+        self.read_sms_of_ports(None, sms_type, sse_manager, webhook_manager).await;
+    }
+
+    /// Reads the SMS of the given ports (all active ports for `None`).
+    pub async fn read_sms_of_ports(
+        &self,
+        ports: Option<&HashSet<String>>,
+        sms_type: SmsType,
+        sse_manager: Arc<SseManager>,
+        webhook_manager: Option<webhook::WebhookManager>,
+    ) {
         // Only active modems are read; ports that are recovering are not in `self.modems`,
         // so they must not hold back SMS reads on every other port.
         // Snapshot the active modems and release the map lock BEFORE any serial
@@ -2393,7 +2404,10 @@ impl ModemManager {
         let entries: Vec<(String, Arc<Modem>)> = {
             let modems = self.modems.read().await;
             let mut v = Vec::with_capacity(modems.len());
-            for modem in modems.values() {
+            for (port, modem) in modems.iter() {
+                if ports.is_some_and(|ports| !ports.contains(port)) {
+                    continue;
+                }
                 if modem.is_esim_mode().await {
                     continue;
                 }
@@ -5081,7 +5095,23 @@ impl ModemManager {
                 continue;
             }
 
-            // Any other URC (e.g. +CMTI:, +CSQ:) — log at trace level
+            if line.starts_with("+CMTI:") || line.starts_with("+CDSI:") || line == "+QIND: SMS DONE" {
+                if super::core::urc_mode() {
+                    log::info!("[URC {}] {} on {}: reading SMS now", sim_id, line, modem.com_port);
+                    super::core::request_sms_read(&modem.com_port);
+                } else {
+                    log::debug!("[URC {}] {}", sim_id, line);
+                }
+                continue;
+            }
+            if matches!(line.as_str(), "RDY" | "POWERED DOWN" | "+QIND: PB DONE" | "+QUSIM: 1")
+                || line.starts_with("+CPIN:") || line.starts_with("+QSIMSTAT:") || line.starts_with("+CFUN:")
+            {
+                log::info!("[URC {}] module/SIM event on {}: {}", sim_id, modem.com_port, line);
+                continue;
+            }
+
+            // Any other URC (e.g. +CSQ:) — log at trace level
             log::trace!("[URC {}] unhandled: {:?}", sim_id, line);
         }
     }

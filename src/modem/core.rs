@@ -2026,11 +2026,11 @@ impl Modem {
         _sms_type: SmsType,
         sse_manager: Arc<SseManager>,
         webhook_manager: Option<webhook::WebhookManager>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<usize> {
         // Always read ALL messages so previously-read messages aren't missed
         let (sms_list, contact_ids) = self.take_stored_sms().await?;
         if sms_list.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
 
         if let Some(webhook_mgr) = webhook_manager {
@@ -2048,7 +2048,7 @@ impl Modem {
         }
 
         self.upload_incoming_sms(&sms_list).await;
-        Ok(())
+        Ok(sms_list.iter().filter(|sms| !sms.send).count())
     }
 
     /// Uploads received messages (already stored in the `sms` table) to the enabled platforms
@@ -2074,7 +2074,7 @@ impl Modem {
         // again only earns 重复验证码 and a retry loop (UK: one code re-sent for 20 min).
         let mut fresh = Vec::new();
         for sms in sms_list {
-            if !sms.send && crate::phone_number::is_operator_welcome_sms(&sms.message) {
+            if !sms.send && crate::phone_number::is_operator_notice_sms(&sms.message) {
                 continue;
             }
             if !sms.send && crate::db::Sms::was_uploaded(&sim_id, &sms.message).await.unwrap_or(false) {

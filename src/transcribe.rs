@@ -178,15 +178,20 @@ fn spoken_digit(token: &str) -> Option<char> {
 
 pub(crate) fn voice_prompt_readings(text: &str) -> Result<Vec<char>> {
     static PRESS: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
-        fancy_regex::Regex::new(r#"(?i)(?:\bpress(?:\s+(?:the|number|digit|key))*\s+["'“‘「『]?(zero|one|two|three|four|five|six|seven|eight|nine|[0-9])\b["'”’」』]?|(?:请)?按(?:下|键)?\s*["'“‘「『]?([0-9零〇一二两三四五六七八九])["'”’」』]?(?![0-9零〇一二两三四五六七八九]))"#)
+        fancy_regex::Regex::new(r#"(?i)(?:\bpress(?:\s+(?:the|number|digit|key))*\s+["'“‘「『]?(zero|one|two|three|four|five|six|seven|eight|nine|[0-9])\b["'”’」』]?|(?:请)?按(?:下|键|第)?\s*[，,。.]?\s*["'“‘「『]?([0-9零〇一二两三四五六七八九])["'”’」』]?(?![0-9零〇一二两三四五六七八九]))"#)
             .expect("valid voice prompt pattern")
     });
+    // UK: "请按11" (the key heard twice) names key 1.
+    static DOUBLED: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"按([0-9])\1(?![0-9])").expect("valid doubled key pattern")
+    });
     let mut lower = text.to_lowercase().replace('岸', "按");
-    if lower.contains("验证码") {
+    if lower.contains("验证码") || lower.contains("证码") || lower.contains("wha") {
         // UK WhatsApp: "验证码请按啊" (八 without its b), every reading of the call the same;
-        // "验证码提案8" (请按 heard as 提案).
+        // "验证码提案8" (请按 heard as 提案); "这是whaup in my提案。8。" (12-13 COM39: key found 9 s late).
         lower = lower.replace("按啊", "按八").replace("提案", "请按");
     }
+    let lower = DOUBLED.replace_all(&lower, "按$1").into_owned();
     let matches = PRESS.captures_iter(&lower).collect::<std::result::Result<Vec<_>, _>>()?;
     let mut readings = Vec::new();
     for matched in &matches {
@@ -770,6 +775,11 @@ mod voice_otp_tests {
             ("Whats验证码请按啊，听说whats app请按啊。", '8'),
             ("Whats app验证码，请按啊接收。Whats app验证码请按啊。", '8'),
             ("WhatsApp验证码提案8 whats app证码提案8。", '8'),
+            // UK 12-13: punctuation between 请按 and the key, "按第一", the key heard twice.
+            ("这是whaup in my提案。8。", '8'),
+            ("接收whats app码提案。八要接收whats app ma水岸。", '8'),
+            ("Up验证码请按第一输入，whats up验证码请按。", '1'),
+            ("口验证码请按11。", '1'),
         ] {
             assert_eq!(parse_voice_prompt(prompt, 6).unwrap(), VoicePrompt::PressDigit(key), "{}", prompt);
         }

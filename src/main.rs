@@ -704,7 +704,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                             // Read SMS from modem, sync to DB, and get the latest incoming message
                             let mut mark_task_processed = true;
                             match modem_manager.read_sms_and_get_latest(&sim_id).await {
-                                Ok(Some(sms)) if crate::phone_number::is_operator_welcome_sms(&sms.message) => {
+                                Ok(Some(sms)) if crate::phone_number::is_operator_notice_sms(&sms.message) => {
                                     mark_task_processed = false;
                                 }
                                 Ok(Some(sms)) if db::message_names_other_item(tag, std::slice::from_ref(&item_id), &sms.message).await.unwrap_or(false) => {

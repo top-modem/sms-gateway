@@ -104,12 +104,14 @@ pub(crate) fn parse_welcome_sms(message: &str) -> Option<WelcomeSmsIdentity> {
     })
 }
 
-/// Any of the operator's welcome SMS (number, terms, app): no platform order waits for them.
-pub(crate) fn is_operator_welcome_sms(message: &str) -> bool {
-    static WELCOME: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?i)\A\s*Hi\s+there,\s*welcome\s+to\s+Three\.").expect("valid welcome SMS pattern")
+/// The operator's own SMS (welcome, missed-call and voicemail notices): no platform order waits
+/// for them (UK 12-13 COM48: "From Three: 1 missed call(s): 441202057103" was taken as a WhatsApp code).
+pub(crate) fn is_operator_notice_sms(message: &str) -> bool {
+    static NOTICE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)\A\s*(Hi\s+there,\s*welcome\s+to\s+Three\.|From\s+Three:\s*\d+\s+missed\s+call|You\s+have\s+\d+\s+new\s+voicemail)")
+            .expect("valid operator notice pattern")
     });
-    WELCOME.is_match(message).unwrap_or(false)
+    NOTICE.is_match(message).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -131,8 +133,11 @@ mod welcome_sms_tests {
             parse_welcome_sms("  HI THERE, WELCOME TO THREE.\r\n\r\nYour number for this SIM is 07848998171.\r\n"),
             parse_welcome_sms("Hi there, welcome to Three. Your number for this SIM is 07848998171."),
         );
-        assert!(is_operator_welcome_sms("Hi there, welcome to Three. \n\nBy using your SIM, you're agreeing to our Pay As You Go terms."));
-        assert!(!is_operator_welcome_sms("[Ticketmaster] Hi there, welcome to Three."));
+        assert!(is_operator_notice_sms("Hi there, welcome to Three. \n\nBy using your SIM, you're agreeing to our Pay As You Go terms."));
+        assert!(!is_operator_notice_sms("[Ticketmaster] Hi there, welcome to Three."));
+        assert!(is_operator_notice_sms("From Three: 1 missed call(s):\n\n441202057103 (1) 2026-12-13 07:39\n\nPress 'call' to return the call."));
+        assert!(is_operator_notice_sms("You have 1 new Voicemail(s).\n\nCall 333 or +447782333333"));
+        assert!(!is_operator_notice_sms("Your WhatsApp code: 123-456"));
         // Part 1 of 5 alone (UK 12-12: the other parts of some welcome SMS never came).
         let first_part = "Hi there, welcome to Three. \n\nYour number for this SIM is 07853875786. \n\nIf you'd like to bring across a number from another network, follow these instruc";
         assert_eq!(parse_welcome_sms(first_part).map(|identity| identity.phone_number), Some("7853875786".to_string()));

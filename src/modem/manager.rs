@@ -2421,17 +2421,22 @@ impl ModemManager {
             v
         };
 
+        let sweep = ports.is_none() && super::core::urc_mode();
         let sim_ids: Vec<_> = entries.iter().map(|(sim_id, _)| sim_id.clone()).collect();
         let mut futures = FuturesUnordered::new();
         for (sim_id, modem) in entries {
             let sse_manager = sse_manager.clone();
             let webhook_manager = webhook_manager.clone();
             futures.push(async move {
-                if let Err(e) = modem
+                match modem
                     .read_sms_async_insert(sms_type, sse_manager, webhook_manager)
                     .await
                 {
-                    error!("Failed to read SMS for {}: {}", sim_id, e);
+                    // Each SMS should have come with +CMTI and been read at once; the sweep only backs it up.
+                    Ok(found) if sweep && found > 0 => log::warn!(
+                        "[URC check] {} ({}): {} SMS found by the sweep, not read on +CMTI", modem.com_port, sim_id, found),
+                    Ok(_) => {}
+                    Err(e) => error!("Failed to read SMS for {}: {}", sim_id, e),
                 }
                 modem.retry_welcome_sms_identity().await;
             });

@@ -483,39 +483,44 @@ async fn read_sms_worker(
     sse_manager: Arc<SseManager>,
     webhook_manager: Option<webhook::WebhookManager>,
 ) {
-    let mut requests = if modem::core::urc_mode() { modem::core::take_sms_read_requests() } else { None };
-    let mut next_sweep = tokio::time::Instant::now();
+    if let Some(requests) = modem::core::urc_mode().then(modem::core::take_sms_read_requests).flatten() {
+        // Apart from the sweep, so a slow port in the sweep does not hold back a reported SMS.
+        tokio::spawn(read_reported_sms(modem_manager.clone(), requests, sse_manager.clone(), webhook_manager.clone()));
+    }
     loop {
         if !crate::service_control::is_running() {
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
             continue;
         }
 
-        if tokio::time::Instant::now() >= next_sweep {
-            modem_manager
-                .read_all_sms_async(
-                    SmsType::RecUnread,
-                    sse_manager.clone(),
-                    webhook_manager.clone(),
-                )
-                .await;
-            next_sweep = tokio::time::Instant::now() + tokio::time::Duration::from_secs(read_sms_frequency);
-        }
+        modem_manager
+            .read_all_sms_async(
+                SmsType::RecUnread,
+                sse_manager.clone(),
+                webhook_manager.clone(),
+            )
+            .await;
 
-        let Some(rx) = requests.as_mut() else {
-            tokio::time::sleep_until(next_sweep).await;
-            continue;
-        };
-        let first = tokio::select! {
-            port = rx.recv() => port,
-            _ = tokio::time::sleep_until(next_sweep) => None,
-        };
-        let Some(first) = first else { continue };
+        tokio::time::sleep(tokio::time::Duration::from_secs(read_sms_frequency)).await;
+    }
+}
+
+/// URC mode: reads the ports that reported a new SMS (+CMTI) or a ready SMS store.
+async fn read_reported_sms(
+    modem_manager: ModemManagerRef,
+    mut requests: tokio::sync::mpsc::UnboundedReceiver<String>,
+    sse_manager: Arc<SseManager>,
+    webhook_manager: Option<webhook::WebhookManager>,
+) {
+    while let Some(first) = requests.recv().await {
         // The parts of one multipart SMS arrive as several +CMTI within a second.
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
         let mut ports = std::collections::HashSet::from([first]);
-        while let Ok(port) = rx.try_recv() {
+        while let Ok(port) = requests.try_recv() {
             ports.insert(port);
+        }
+        if !crate::service_control::is_running() {
+            continue;
         }
         modem_manager
             .read_sms_of_ports(Some(&ports), SmsType::RecUnread, sse_manager.clone(), webhook_manager.clone())

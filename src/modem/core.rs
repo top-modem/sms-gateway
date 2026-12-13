@@ -176,6 +176,8 @@ pub(crate) struct ImsWatch {
     pub registered: bool,
     /// When `registered` last changed (first check for a new SIM).
     pub since: Instant,
+    /// Last successful AT+QCFG="ims" reading.
+    pub checked: Instant,
     pub reattaches: u32,
     pub last_reattach: Option<Instant>,
     pub first_seen: Instant,
@@ -198,9 +200,23 @@ pub(crate) fn ims_ready_for_platform(sim_id: &str) -> bool {
     ims_watch().get(sim_id).is_some_and(|watch| watch.registered)
 }
 
-/// How long a watched SIM has been without IMS (`None`: registered or not watched).
+/// How long a watched SIM has been without IMS, by a reading of the last minute (`None`:
+/// registered, not watched or not read lately). UK 12-13 09:44: COM51 was taken off the platforms
+/// on a 2-minute-old reading while it took a WhatsApp call, and the code it read had no order.
 pub(crate) fn ims_lost_for(sim_id: &str) -> Option<Duration> {
-    ims_watch().get(sim_id).filter(|watch| !watch.registered).map(|watch| watch.since.elapsed())
+    ims_watch().get(sim_id)
+        .filter(|watch| !watch.registered && watch.checked.elapsed() <= Duration::from_secs(60))
+        .map(|watch| watch.since.elapsed())
+}
+
+/// A call reached the SIM, so its IMS works whatever the last reading said.
+pub(crate) fn note_call_reached(sim_id: &str) {
+    if let Some(watch) = ims_watch().get_mut(sim_id) {
+        if !watch.registered {
+            watch.registered = true;
+            watch.since = Instant::now();
+        }
+    }
 }
 
 #[cfg(test)]

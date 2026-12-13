@@ -260,8 +260,15 @@ async fn remove_missing_numbers(
     for (sim_id, country_id, uploaded_port) in uploads {
         let key = (platform, sim_id.clone());
         if active.contains(&sim_id) {
-            let port = mm.get_modem(&sim_id).await.map(|modem| modem.com_port.clone()).unwrap_or_default();
-            if let Some(lost) = crate::modem::core::ims_lost_for(&sim_id).filter(|lost| *lost >= crate::modem::core::IMS_LOST_REMOVE) {
+            let modem = mm.get_modem(&sim_id).await;
+            let port = modem.as_ref().map(|modem| modem.com_port.clone()).unwrap_or_default();
+            let lost = crate::modem::core::ims_lost_for(&sim_id).filter(|lost| *lost >= crate::modem::core::IMS_LOST_REMOVE);
+            // A port in a call (or USSD) is reachable now; its code still needs the order.
+            let busy = match (&modem, lost) {
+                (Some(modem), Some(_)) => !modem.is_idle().await,
+                _ => false,
+            };
+            if let Some(lost) = lost.filter(|_| !busy) {
                 reasons.push(format!("{} on {} has had no IMS for {} s", sim_id, port, lost.as_secs()));
             } else {
                 match uploaded_port {

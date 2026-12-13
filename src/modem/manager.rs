@@ -3570,25 +3570,32 @@ impl ModemManager {
             let modems: Vec<(String, Arc<Modem>)> = self.modems.read().await
                 .iter().map(|(port, modem)| (port.clone(), modem.clone())).collect();
             let mut watched = HashSet::new();
+            let mut targets = Vec::new();
             for (port, modem) in modems {
                 let Some(sim_id) = modem.sim_id.read().await.clone() else { continue };
                 let imsi = self.sim_cards_cache.read().await.get(&sim_id).and_then(|card| card.imsi.clone());
-                if !super::core::calls_need_ims(imsi.as_deref()) {
-                    continue;
+                if super::core::calls_need_ims(imsi.as_deref()) {
+                    watched.insert(sim_id.clone());
+                    targets.push((port, modem, sim_id));
                 }
-                watched.insert(sim_id.clone());
+            }
+            // All at once: one port after the other took 1.5-2.5 min per round with 100 Three
+            // SIMs, and numbers were taken off the platforms on IMS states minutes old.
+            let readings = futures::future::join_all(targets.iter().map(|(_, modem, _)| async move {
                 if !modem.is_idle().await {
-                    continue;
+                    return None;
                 }
-                let Ok(Some(registered)) = tokio::time::timeout(Duration::from_secs(10), modem.ims_registered()).await else {
-                    continue;
-                };
+                tokio::time::timeout(Duration::from_secs(10), modem.ims_registered()).await.ok().flatten()
+            })).await;
+            for ((port, modem, sim_id), registered) in targets.into_iter().zip(readings) {
+                let Some(registered) = registered else { continue };
                 let now = std::time::Instant::now();
                 let watch = {
                     let mut states = super::core::ims_watch();
                     let watch = states.entry(sim_id.clone()).or_insert(super::core::ImsWatch {
-                        registered, since: now, reattaches: 0, last_reattach: None, first_seen: now, welcome_reattaches: 0,
+                        registered, since: now, checked: now, reattaches: 0, last_reattach: None, first_seen: now, welcome_reattaches: 0,
                     });
+                    watch.checked = now;
                     if watch.registered != registered {
                         if registered {
                             log::info!("[IMS {}] {} registered after {} s without IMS ({} re-attach(es))",
@@ -4710,6 +4717,7 @@ impl ModemManager {
                     match Call::insert(&sim_id, current_phone.as_deref(), "inbound").await {
                         Ok(id) => {
                             info!("[URC {}] incoming call {} from {:?}", sim_id, id, current_phone);
+                            super::core::note_call_reached(&sim_id);
                             sse.send_call_event(CallEvent {
                                 event_type: "incoming_call".into(),
                                 sim_id: sim_id.clone(),

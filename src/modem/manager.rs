@@ -1117,8 +1117,28 @@ impl ModemManager {
                         .await
                         .insert(com_port.clone(), modem_arc.clone());
 
+                    // Calls first: once the modem is in the map, the runtime sync may abort this
+                    // worker (UK 12-13 08:55: 92 swapped-in Three SIMs never got a URC handler
+                    // while their first SMS read waited out CMS 314, and no call was answered).
+                    let handle = tokio::spawn(Self::run_urc_handler(
+                        sim_id.clone(),
+                        modem_arc.clone(),
+                        sse_manager.clone(),
+                        transcribe_cfg.clone(),
+                    ));
+                    if let Some(old) = self
+                        .urc_tasks
+                        .write()
+                        .await
+                        .insert(com_port.clone(), handle)
+                    {
+                        old.abort();
+                    }
+
                     if is_new {
-                        self.init_new_sim_sms_data(vec![sim_id.clone()]).await;
+                        let manager = self.clone();
+                        let new_sim = sim_id.clone();
+                        tokio::spawn(async move { manager.init_new_sim_sms_data(vec![new_sim]).await });
                     }
 
                     // Refresh the SIM cache entry for this SIM.
@@ -1144,22 +1164,6 @@ impl ModemManager {
                                 sim_id, e
                             );
                         }
-                    }
-
-                    // Start/replace the URC handler for this specific COM port.
-                    let handle = tokio::spawn(Self::run_urc_handler(
-                        sim_id.clone(),
-                        modem_arc.clone(),
-                        sse_manager.clone(),
-                        transcribe_cfg.clone(),
-                    ));
-                    if let Some(old) = self
-                        .urc_tasks
-                        .write()
-                        .await
-                        .insert(com_port.clone(), handle)
-                    {
-                        old.abort();
                     }
 
                     // Remove the port from the unavailable list and stop this worker.
@@ -2438,6 +2442,7 @@ impl ModemManager {
             log::debug!("Skipping SIM recheck while initial modem discovery is still running");
             return;
         }
+        self.ensure_urc_handlers(&sse_manager, &transcribe_cfg).await;
 
         // ── Demotion: parallel AT+CPIN? / AT+CCID on all active modems ────────
         let active_entries: Vec<(String, Arc<Modem>)> = {
@@ -4551,6 +4556,24 @@ impl ModemManager {
             return Ok(Some((call_id, status.to_string())));
         }
         Ok(None)
+    }
+
+    /// A live modem without a running URC handler never answers its calls; only a restart
+    /// started the handler again before.
+    async fn ensure_urc_handlers(&self, sse_manager: &Arc<SseManager>, transcribe_cfg: &Option<Arc<TranscribeConfig>>) {
+        let modems: Vec<(String, Arc<Modem>)> = self.modems.read().await
+            .iter().map(|(port, modem)| (port.clone(), modem.clone())).collect();
+        for (port, modem) in modems {
+            let Some(sim_id) = modem.sim_id.read().await.clone() else { continue };
+            if self.urc_tasks.read().await.get(&port).is_some_and(|task| !task.is_finished()) {
+                continue;
+            }
+            log::warn!("[URC {}] {} had no running call handler; starting it", sim_id, port);
+            let handle = tokio::spawn(Self::run_urc_handler(sim_id, modem, sse_manager.clone(), transcribe_cfg.clone()));
+            if let Some(old) = self.urc_tasks.write().await.insert(port, handle) {
+                old.abort();
+            }
+        }
     }
 
     // ─── URC handler tasks ────────────────────────────────────────────────────

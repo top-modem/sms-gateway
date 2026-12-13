@@ -621,6 +621,7 @@ impl ModemManager {
     /// leaving SIM's history is deleted by design (pooled SIMs are reused) and module
     /// memory is emptied before the new SIM's first SMS read.
     async fn note_port_sim(&self, com_port: &str, sim_id: &str, modem: &Modem) {
+        super::core::note_sim_presence_urc(com_port, true);
         let previous = self.port_sim_history.write().await.insert(com_port.to_string(), sim_id.to_string());
         let Some(previous) = previous.filter(|previous| previous != sim_id) else { return };
         info!("SIM swap on {}: {} -> {}", com_port, previous, sim_id);
@@ -5107,6 +5108,11 @@ impl ModemManager {
             if matches!(line.as_str(), "RDY" | "POWERED DOWN" | "+QIND: PB DONE" | "+QUSIM: 1")
                 || line.starts_with("+CPIN:") || line.starts_with("+QSIMSTAT:") || line.starts_with("+CFUN:")
             {
+                match line.as_str() {
+                    "+QSIMSTAT: 1,0" | "+CPIN: NOT INSERTED" => super::core::note_sim_presence_urc(&modem.com_port, false),
+                    "+QSIMSTAT: 1,1" | "+CPIN: READY" => super::core::note_sim_presence_urc(&modem.com_port, true),
+                    _ => {}
+                }
                 log::info!("[URC {}] module/SIM event on {}: {}", sim_id, modem.com_port, line);
                 continue;
             }

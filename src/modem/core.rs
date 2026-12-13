@@ -186,6 +186,33 @@ pub(crate) fn is_state_urc(line: &str) -> bool {
     ["+CMTI:", "+CDSI:", "+QIND:", "+QSIMSTAT:", "+QUSIM:", "+CFUN:"].iter().any(|prefix| line.starts_with(prefix))
 }
 
+fn sim_removed_at() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Instant>> {
+    static REMOVED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    REMOVED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// URC mode: `+QSIMSTAT: 1,0` / `+CPIN: NOT INSERTED` (false) or `+QSIMSTAT: 1,1` / `+CPIN: READY` (true).
+pub(crate) fn note_sim_presence_urc(com_port: &str, present: bool) {
+    if !urc_mode() {
+        return;
+    }
+    let mut removed = sim_removed_at();
+    if present {
+        removed.remove(com_port);
+    } else {
+        removed.entry(com_port.to_string()).or_insert_with(Instant::now);
+    }
+}
+
+/// How long the module has reported its SIM slot empty (URC mode only).
+pub(crate) fn sim_removed_for(com_port: &str) -> Option<Duration> {
+    sim_removed_at().get(com_port).map(Instant::elapsed)
+}
+
+/// A SIM bank swapping cards reports the slot empty, then the next SIM within seconds; a reboot
+/// in between only delays it (local 12-13: CME 13 reboots of 32 ports, new SIMs 95 s later).
+pub(crate) const SIM_SWAP_WAIT: Duration = Duration::from_secs(60);
+
 type SmsReadRequests = (mpsc::UnboundedSender<String>, std::sync::Mutex<Option<mpsc::UnboundedReceiver<String>>>);
 
 fn sms_read_requests() -> &'static SmsReadRequests {
@@ -2419,15 +2446,17 @@ impl Modem {
     /// on the SIM for the next poll. Only one caller per modem runs this at a time.
     pub async fn take_stored_sms(&self) -> anyhow::Result<(Vec<ModemSMS>, Vec<String>)> {
         let _reading = self.sms_read_lock.lock().await;
-        let (mut sms_list, consumed) = self.read_sms(SmsType::All).await?;
-        if self.clear_stored_sms_pending.load(std::sync::atomic::Ordering::SeqCst) {
-            // Module memory can still hold SMS of the SIM that left, but the new SIM's welcome SMS
-            // arrive within a minute of it registering: deleting all of them (AT+CMGD=1,4) lost
-            // Three welcome SMS and the numbers in them (UK 2026-12-12). Only SMS older than the
-            // last read on this port can belong to the previous SIM.
-            let cutoff = last_sms_read(&self.com_port)
+        // Module memory can still hold SMS of the SIM that left, but the new SIM's welcome SMS
+        // arrive within a minute of it registering: deleting all of them (AT+CMGD=1,4) lost
+        // Three welcome SMS and the numbers in them (UK 2026-12-12). Only SMS older than the
+        // last read on this port can belong to the previous SIM.
+        let swap_cutoff = self.clear_stored_sms_pending.load(std::sync::atomic::Ordering::SeqCst).then(|| {
+            last_sms_read(&self.com_port)
                 .map(|at| at - chrono::Duration::minutes(2))
-                .unwrap_or_else(|| now_gmt8() - chrono::Duration::minutes(30));
+                .unwrap_or_else(|| now_gmt8() - chrono::Duration::minutes(30))
+        });
+        let (mut sms_list, consumed) = self.read_sms_dropping_before(SmsType::All, swap_cutoff).await?;
+        if let Some(cutoff) = swap_cutoff {
             let before = sms_list.len();
             sms_list.retain(|sms| sms.send || sms.timestamp >= cutoff);
             self.clear_stored_sms_pending.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2468,6 +2497,12 @@ impl Modem {
     /// other parts have not arrived yet are left in storage so the next poll can
     /// complete them, and SMS arriving after this listing are not wiped unread.
     pub async fn read_sms(&self, sms_type: SmsType) -> io::Result<(Vec<ModemSMS>, Vec<u32>)> {
+        self.read_sms_dropping_before(sms_type, None).await
+    }
+
+    /// `read_sms`, also deleting multipart fragments older than `drop_before` (the previous
+    /// SIM's: local 12-13, a Lebara 1/5 fragment was kept for the Chinese SIM that followed).
+    async fn read_sms_dropping_before(&self, sms_type: SmsType, drop_before: Option<chrono::NaiveDateTime>) -> io::Result<(Vec<ModemSMS>, Vec<u32>)> {
         let command = format!("AT+CMGL={}\r\n", sms_type.to_at_command_pdu());
         let response = match self.send_command_with_ok(&command).await {
             Ok(response) => response,
@@ -2489,7 +2524,17 @@ impl Modem {
         if trimmed != "OK" && !trimmed.is_empty() {
             log::debug!("[{}] AT+CMGL raw response: {}", sim_id, trimmed);
         }
-        let batch = parse_pdu_sms(&response, &sim_id);
+        let mut batch = parse_pdu_sms(&response, &sim_id);
+        if let Some(cutoff) = drop_before {
+            let (old, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut batch.incomplete).into_iter()
+                .partition(|item| item.timestamp < cutoff);
+            for item in &old {
+                log::info!("[{}] SIM swap: deleting {} fragment(s) of a multipart SMS from {} (ref {}) of the previous SIM",
+                    self.com_port, item.indices.len(), item.sender, item.reference);
+                batch.consumed_indices.extend(item.indices.iter().copied());
+            }
+            batch.incomplete = kept;
+        }
         // Part 1 of Three's 5-part welcome SMS holds the number; do not wait for parts that may never come.
         let early_welcome: Vec<ModemSMS> = batch.incomplete.iter()
             .filter_map(|item| {
@@ -2888,6 +2933,10 @@ impl Modem {
 
     /// Whether a CME 13/50 on this port should now be answered with a recovery reboot.
     pub(crate) async fn sim_failure_reboot_due(&self, cause: &io::Error) -> bool {
+        if sim_removed_for(&self.com_port).is_some_and(|removed| removed < SIM_SWAP_WAIT) {
+            log::debug!("[CPIN恢复] 端口 {} SIM slot reported empty (+QSIMSTAT); waiting for the next SIM instead of rebooting", self.com_port);
+            return false;
+        }
         let failing_for = Self::sim_failure_streak(&self.com_port, true);
         if sim_pacing().note_failure(&self.com_port) {
             return false;

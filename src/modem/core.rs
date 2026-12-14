@@ -149,6 +149,50 @@ fn note_sms_read(com_port: &str) {
     sms_reads().insert(com_port.to_string(), now_gmt8());
 }
 
+/// Whether this port's SMS storage was read since the program started.
+pub(crate) fn sms_read_before(com_port: &str) -> bool {
+    sms_reads().contains_key(com_port)
+}
+
+/// Per port: first and latest CMS 314/350 read failure since the last good read, restarts made.
+type SmsStoreFailures = std::collections::HashMap<String, (Instant, Instant, u32)>;
+
+fn sms_store_failures() -> std::sync::MutexGuard<'static, SmsStoreFailures> {
+    static FAILURES: std::sync::OnceLock<std::sync::Mutex<SmsStoreFailures>> = std::sync::OnceLock::new();
+    FAILURES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// SMS storage answering CMS 314/350 this long has not come back by itself: UK 12-14, two new
+/// Three SIMs kept their welcome SMS (and number) in module memory for 17 and 58 min.
+pub(crate) const SMS_STORE_STUCK: Duration = Duration::from_secs(180);
+
+fn note_sms_store(com_port: &str, ready: bool) {
+    let mut failures = sms_store_failures();
+    if ready {
+        failures.remove(com_port);
+    } else {
+        let now = Instant::now();
+        failures.entry(com_port.to_string()).or_insert((now, now, 0)).1 = now;
+    }
+}
+
+/// Ports whose SMS storage has refused every read for `SMS_STORE_STUCK` (longer after each of
+/// at most three restarts) and still did within the last two sweeps.
+pub(crate) fn stuck_sms_stores() -> Vec<(String, Duration)> {
+    sms_store_failures().iter()
+        .filter(|(_, (since, last, restarts))| {
+            *restarts < 3 && last.elapsed() < Duration::from_secs(150) && since.elapsed() >= SMS_STORE_STUCK * (restarts + 1)
+        })
+        .map(|(port, (since, _, _))| (port.clone(), since.elapsed()))
+        .collect()
+}
+
+pub(crate) fn note_sms_store_restart(com_port: &str) {
+    if let Some(entry) = sms_store_failures().get_mut(com_port) {
+        entry.2 += 1;
+    }
+}
+
 fn sim_trouble() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Instant>> {
     static TROUBLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> =
         std::sync::OnceLock::new();
@@ -223,9 +267,20 @@ fn sms_read_requests() -> &'static SmsReadRequests {
     })
 }
 
+fn sms_reports() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Instant>> {
+    static REPORTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    REPORTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Asks the SMS reader to read this port now (URC mode).
 pub(crate) fn request_sms_read(com_port: &str) {
+    sms_reports().insert(com_port.to_string(), Instant::now());
     let _ = sms_read_requests().0.send(com_port.to_string());
+}
+
+/// Whether the module reported a new SMS (or a ready SMS store) on this port within `window`.
+pub(crate) fn sms_reported_within(com_port: &str, window: Duration) -> bool {
+    sms_reports().get(com_port).is_some_and(|at| at.elapsed() < window)
 }
 
 /// The receiving end for the SMS reader; `None` after the first call.
@@ -1544,7 +1599,12 @@ impl Modem {
                 Ok(())
             }
             Err(e) => {
-                error!("Failed to set SMS storage: {}", e);
+                // The caller logs each not-ready retry already (UK 12-14: 21k duplicate lines).
+                if Self::sms_service_not_ready(&e) {
+                    log::debug!("Failed to set SMS storage: {}", e);
+                } else {
+                    error!("Failed to set SMS storage: {}", e);
+                }
                 Err(e)
             }
         }
@@ -2048,7 +2108,7 @@ impl Modem {
         }
 
         self.upload_incoming_sms(&sms_list).await;
-        Ok(sms_list.iter().filter(|sms| !sms.send).count())
+        Ok(sms_list.iter().filter(|sms| !sms.send && !crate::decode::is_partial_multipart(&sms.message)).count())
     }
 
     /// Uploads received messages (already stored in the `sms` table) to the enabled platforms
@@ -2074,7 +2134,7 @@ impl Modem {
         // again only earns 重复验证码 and a retry loop (UK: one code re-sent for 20 min).
         let mut fresh = Vec::new();
         for sms in sms_list {
-            if !sms.send && crate::phone_number::is_operator_notice_sms(&sms.message) {
+            if !sms.send && (crate::phone_number::is_operator_notice_sms(&sms.message) || crate::decode::is_partial_multipart(&sms.message)) {
                 continue;
             }
             if !sms.send && crate::db::Sms::was_uploaded(&sim_id, &sms.message).await.unwrap_or(false) {
@@ -2455,7 +2515,16 @@ impl Modem {
                 .map(|at| at - chrono::Duration::minutes(2))
                 .unwrap_or_else(|| now_gmt8() - chrono::Duration::minutes(30))
         });
-        let (mut sms_list, consumed) = self.read_sms_dropping_before(SmsType::All, swap_cutoff).await?;
+        let (mut sms_list, consumed) = match self.read_sms_dropping_before(SmsType::All, swap_cutoff).await {
+            Ok(read) => read,
+            Err(error) => {
+                if Self::sms_service_not_ready(&error) {
+                    note_sms_store(&self.com_port, false);
+                }
+                return Err(error.into());
+            }
+        };
+        note_sms_store(&self.com_port, true);
         if let Some(cutoff) = swap_cutoff {
             let before = sms_list.len();
             sms_list.retain(|sms| sms.send || sms.timestamp >= cutoff);
@@ -3765,7 +3834,8 @@ impl Modem {
             if !previous {
                 match self.send_command_exclusive("AT+CMUT=0\r\n", guard).await {
                     Ok(reply) if reply.contains("OK\r\n") => {}
-                    _ => log::warn!("[{}] microphone restore was not acknowledged for the ended voice call", self.com_port),
+                    // EC25 answers ERROR once the call is gone; mute ends with the call anyway.
+                    _ => log::debug!("[{}] microphone restore was not acknowledged for the ended voice call", self.com_port),
                 }
             }
             *saved = None;

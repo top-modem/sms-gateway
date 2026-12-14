@@ -2388,14 +2388,14 @@ impl ModemManager {
         self.read_sms_of_ports(None, sms_type, sse_manager, webhook_manager).await;
     }
 
-    /// Reads the SMS of the given ports (all active ports for `None`).
+    /// Reads the SMS of the given ports (all active ports for `None`); returns the ports whose read failed.
     pub async fn read_sms_of_ports(
         &self,
         ports: Option<&HashSet<String>>,
         sms_type: SmsType,
         sse_manager: Arc<SseManager>,
         webhook_manager: Option<webhook::WebhookManager>,
-    ) {
+    ) -> HashSet<String> {
         // Only active modems are read; ports that are recovering are not in `self.modems`,
         // so they must not hold back SMS reads on every other port.
         // Snapshot the active modems and release the map lock BEFORE any serial
@@ -2422,28 +2422,56 @@ impl ModemManager {
         };
 
         let sweep = ports.is_none() && super::core::urc_mode();
+        let sweep_window = Duration::from_secs(90);
         let sim_ids: Vec<_> = entries.iter().map(|(sim_id, _)| sim_id.clone()).collect();
         let mut futures = FuturesUnordered::new();
         for (sim_id, modem) in entries {
             let sse_manager = sse_manager.clone();
             let webhook_manager = webhook_manager.clone();
             futures.push(async move {
-                match modem
+                // SMS stored before the first read (program start) or reported but not read yet
+                // (read failed, or raced with this sweep) are no missing +CMTI.
+                let expect_cmti = sweep && super::core::sms_read_before(&modem.com_port)
+                    && !super::core::sms_reported_within(&modem.com_port, sweep_window);
+                let failed = match modem
                     .read_sms_async_insert(sms_type, sse_manager, webhook_manager)
                     .await
                 {
                     // Each SMS should have come with +CMTI and been read at once; the sweep only backs it up.
-                    Ok(found) if sweep && found > 0 => log::warn!(
-                        "[URC check] {} ({}): {} SMS found by the sweep, not read on +CMTI", modem.com_port, sim_id, found),
-                    Ok(_) => {}
-                    Err(e) => error!("Failed to read SMS for {}: {}", sim_id, e),
-                }
+                    Ok(found) if expect_cmti && found > 0 => {
+                        log::warn!("[URC check] {} ({}): {} SMS found by the sweep, not reported by +CMTI", modem.com_port, sim_id, found);
+                        None
+                    }
+                    Ok(_) => None,
+                    Err(e) => {
+                        error!("Failed to read SMS for {}: {}", sim_id, e);
+                        Some(modem.com_port.clone())
+                    }
+                };
                 modem.retry_welcome_sms_identity().await;
+                failed
             });
         }
 
-        while futures.next().await.is_some() {}
+        let mut failed = HashSet::new();
+        while let Some(port) = futures.next().await {
+            failed.extend(port);
+        }
         self.refresh_sim_cache(&sim_ids).await;
+        failed
+    }
+
+    /// Restarts modules whose SMS storage has answered CMS 314/350 for minutes (URC sweep).
+    pub async fn restart_stuck_sms_stores(self: Arc<Self>) {
+        for (port, stuck_for) in super::core::stuck_sms_stores() {
+            if self.get_modem_by_com_port(&port).await.is_none() {
+                continue;
+            }
+            if self.clone().restart_port_in_background(&port).await {
+                super::core::note_sms_store_restart(&port);
+                log::warn!("[auto-recover {}] SMS storage refused every read for {} s (CMS 314/350); restarting the module", port, stuck_for.as_secs());
+            }
+        }
     }
 
     /// Re-check all currently active modems for SIM insertion/removal.

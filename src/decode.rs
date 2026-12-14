@@ -30,6 +30,15 @@ pub struct IncompleteMultipart {
     pub indices: Vec<u32>,
 }
 
+/// Stands in for a lost part of a multipart SMS.
+const MISSING_PART: &str = "[...]";
+
+/// A multipart SMS stored with lost parts (30 min after its first part): too old and
+/// incomplete to be a code anyone still waits for (UK 12-14: Three welcome fragments).
+pub fn is_partial_multipart(message: &str) -> bool {
+    message.contains(MISSING_PART)
+}
+
 impl IncompleteMultipart {
     /// Build a best-effort message from the fragments received so far, used
     /// once the missing parts are considered lost.
@@ -37,7 +46,7 @@ impl IncompleteMultipart {
         let message = self
             .parts
             .into_iter()
-            .map(|part| part.unwrap_or_else(|| "[...]".to_string()))
+            .map(|part| part.unwrap_or_else(|| MISSING_PART.to_string()))
             .collect::<String>();
         ModemSMS {
             contact: self.sender,

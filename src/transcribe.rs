@@ -415,6 +415,9 @@ pub(crate) fn chinese_ivr_code(text: &str, expected_length: usize) -> Option<Res
             && digits.bytes().enumerate().all(|(index, digit)| digit == digits.as_bytes()[index % expected_length])
         {
             codes.insert(digits[..expected_length].to_string());
+        } else if digits.len() >= expected_length + 4 && digits[..expected_length].starts_with(&digits[expected_length + 1..]) {
+            // The repeat's "为" heard as a digit: "验证码为6197760619。 776" → 619776.
+            codes.insert(digits[..expected_length].to_string());
         }
     }
     if !found {
@@ -740,6 +743,7 @@ mod voice_otp_tests {
             ("S mac, 您的验证码为634385 ，您的验证码为634。", "634385"),
             ("您的验证码为781920。您的验证码为7819。", "781920"),
             ("2、您的验证码为742271。您的验证码为742271。", "742271"),
+            ("验证您的验证码为6197760619。 776。", "619776"),
         ] {
             assert_eq!(key_call_code(text, 6).unwrap(), code, "{text}");
         }
@@ -750,6 +754,7 @@ mod voice_otp_tests {
             "72，您的验证码为66，vivo code is three, three, three one, seven thousand 7782。您的业。",
             "哎，您的验证码为233，verification code is three, three, three, one, seven, five。您的验证码。",
             "您的验证码为135540。您的验证码为135541。",
+            "您的验证码为6197761234。",
         ] {
             assert!(key_call_code(text, 6).is_err(), "{text}");
         }

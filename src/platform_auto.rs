@@ -264,10 +264,17 @@ async fn remove_missing_numbers(
             let port = modem.as_ref().map(|modem| modem.com_port.clone()).unwrap_or_default();
             let lost = crate::modem::core::ims_lost_for(&sim_id).filter(|lost| *lost >= crate::modem::core::IMS_LOST_REMOVE);
             // A port in a call (or USSD) is reachable now; its code still needs the order.
-            let busy = match (&modem, lost) {
+            let mut busy = match (&modem, lost) {
                 (Some(modem), Some(_)) => !modem.is_idle().await,
                 _ => false,
             };
+            // SMS still arrive without IMS: removal released running orders and dropped their codes
+            // (UK 12-15 06:20 COM35 and COM74, Ticketmaster codes a minute later).
+            if lost.is_some() && !busy {
+                if let Some(phone) = cards.iter().find(|card| card.id == sim_id).and_then(|card| card.phone_number.as_deref()) {
+                    busy = !crate::db::FirefoxPlatformItem::waiting_items_for_phone(phone).await.unwrap_or_default().is_empty();
+                }
+            }
             if let Some(lost) = lost.filter(|_| !busy) {
                 reasons.push(format!("{} on {} has had no IMS for {} s", sim_id, port, lost.as_secs()));
             } else {

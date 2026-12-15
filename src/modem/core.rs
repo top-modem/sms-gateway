@@ -189,6 +189,8 @@ pub(crate) fn stuck_sms_stores() -> Vec<(String, Duration)> {
 
 pub(crate) fn note_sms_store_restart(com_port: &str) {
     if let Some(entry) = sms_store_failures().get_mut(com_port) {
+        // The next restart waits for a longer stretch of failures after this one (UK: 3 in 3 min).
+        entry.0 = Instant::now();
         entry.2 += 1;
     }
 }

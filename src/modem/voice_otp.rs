@@ -608,9 +608,13 @@ async fn run(
                             let otp = crate::transcribe::key_call_code(&joined, settings.otp_length);
                             mark(progress, answered, format_args!("code and repeat recognised together: {:?}", joined));
                             match otp {
-                                Ok(otp) => {
+                                Ok(otp) if crate::transcribe::joined_code_supported(&code_text, &repeat_text, &otp) => {
                                     progress.code_transcript = Some(joined);
                                     otp
+                                }
+                                Ok(otp) => {
+                                    mark(progress, answered, format_args!("joined code {} has digits neither recording heard; not used", otp));
+                                    return Err(error);
                                 }
                                 Err(_) => return Err(error),
                             }

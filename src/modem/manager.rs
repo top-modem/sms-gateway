@@ -2206,7 +2206,13 @@ impl ModemManager {
                 if let Some(modem) = modem {
                     match modem.read_sms_sync_insert(SmsType::All).await {
                         Ok(()) => info!("Initialized SMS data for new SIM: {}", sim_id),
-                        Err(e) => error!("Failed to initialize SMS data for {}: {}", sim_id, e),
+                        Err(e) => {
+                            error!("Failed to initialize SMS data for {}: {}", sim_id, e);
+                            // A swapped-in SIM is busy for a while (CMS 314); its first SMS waited for the sweep.
+                            if super::core::urc_mode() {
+                                super::core::request_sms_read(&modem.com_port);
+                            }
+                        }
                     }
                 }
             });
@@ -3515,10 +3521,21 @@ impl ModemManager {
             return Some("Restart already in progress".into());
         }
         let modem = self.get_modem_by_com_port(com_port).await?;
-        if modem.voice_otp_call_id.lock().await.is_some() {
+        // A lost NO CARRIER leaves the call id set; only a call the database still sees as running
+        // (a voice-code call lasts about a minute) may block the operator's restart.
+        const INBOUND_MAX_SECS: u64 = 300;
+        let live = |id: Option<String>, max_age: Option<u64>| async move {
+            match id {
+                Some(id) => crate::db::Call::is_live(&id, max_age).await.unwrap_or(true),
+                None => false,
+            }
+        };
+        if live(modem.voice_otp_call_id.lock().await.clone(), Some(INBOUND_MAX_SECS)).await {
             return Some("Voice OTP call in progress".into());
         }
-        if modem.inbound_call_id.lock().await.is_some() || modem.outbound_call_id.lock().await.is_some() {
+        if live(modem.inbound_call_id.lock().await.clone(), Some(INBOUND_MAX_SECS)).await
+            || live(modem.outbound_call_id.lock().await.clone(), None).await
+        {
             return Some("Call in progress".into());
         }
         if modem.is_esim_mode().await {

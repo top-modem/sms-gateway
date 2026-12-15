@@ -194,6 +194,21 @@ impl Call {
         Ok(phone.flatten())
     }
 
+    /// Whether the call is not marked ended and started less than `max_age_secs` ago (`None`: any age).
+    pub async fn is_live(id: &str, max_age_secs: Option<u64>) -> Result<bool> {
+        let pool = get_pool()?;
+        let live: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM calls WHERE id = ? AND status NOT IN ('ended', 'missed') \
+             AND (? IS NULL OR started_at >= datetime('now', '-' || ? || ' seconds'))",
+        )
+        .bind(id)
+        .bind(max_age_secs.map(|secs| secs as i64))
+        .bind(max_age_secs.map(|secs| secs as i64))
+        .fetch_optional(pool)
+        .await?;
+        Ok(live.is_some())
+    }
+
     pub async fn query_by_sim(sim_id: &str, limit: i64) -> Result<Vec<Self>> {
         let pool = get_pool()?;
         let calls = sqlx::query_as(

@@ -42,6 +42,9 @@ impl Default for VoiceOtpSettings {
 
 impl VoiceOtpSettings {
     pub(crate) const MAX_PORTS: usize = 128;
+    /// UK 12-15 COM124: a 6 s window cut the first reading after 4 digits and capped the repeat
+    /// window too; the digit lost between the recordings was guessed (821818, a wrong code).
+    pub(crate) const MIN_CODE_SECONDS: u64 = 10;
 
     /// `com_port` holds a comma-separated list such as `COM2,COM5`.
     pub(crate) fn ports(&self) -> impl Iterator<Item = &str> {
@@ -71,8 +74,11 @@ impl VoiceOtpSettings {
                 bail!("{} is listed more than once", port);
             }
         }
-        if !(3..=30).contains(&self.prompt_seconds) || !(3..=30).contains(&self.code_seconds) {
+        if !(3..=30).contains(&self.prompt_seconds) {
             bail!("Each recording window must be between 3 and 30 seconds");
+        }
+        if !(Self::MIN_CODE_SECONDS..=30).contains(&self.code_seconds) {
+            bail!("The code window must be between {} and 30 seconds", Self::MIN_CODE_SECONDS);
         }
         if !(4..=8).contains(&self.otp_length) {
             bail!("OTP length must be between 4 and 8 digits");
@@ -86,10 +92,13 @@ impl VoiceOtpSettings {
     }
 
     pub async fn load() -> Result<Self> {
-        let settings = match crate::db::AppSetting::get("voice_otp_local_settings").await? {
+        let mut settings: Self = match crate::db::AppSetting::get("voice_otp_local_settings").await? {
             Some(value) => serde_json::from_str(&value).context("Invalid saved voice OTP settings")?,
             None => Self::default(),
         };
+        // Settings saved before the minimum existed still run.
+        settings.code_seconds = settings.code_seconds.max(Self::MIN_CODE_SECONDS);
+        settings.deadline_seconds = settings.deadline_seconds.max(settings.prompt_seconds + settings.code_seconds + 10);
         settings.validate()?;
         Ok(settings)
     }
@@ -238,18 +247,32 @@ pub(crate) fn parse_voice_prompt(text: &str, otp_length: usize) -> Result<VoiceP
 /// The UK WhatsApp prompt "要接收WhatsApp验证码，请按七" often comes back with 按 heard as
 /// "2": "Whats inc 27", "验证码是27", "Whats internet 24". In a WhatsApp prompt without any
 /// 按/press, a lone two-digit number starting with 2 names the key in its second digit; all such
-/// numbers must agree.
+/// numbers must agree. Without one, a single digit said in both readings is the key (UK 12-15:
+/// "WhatsApp验证码，八荣耀接收whats app证码8", "Whats up in 4主要机身，whats app t4").
 fn misheard_whatsapp_key(text: &str) -> Option<char> {
-    static KEY: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
-        fancy_regex::Regex::new(r"(?<![0-9])2([0-9])(?![0-9])").expect("valid misheard key pattern")
+    static NUMBER: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"(?<![0-9零〇一二两三四五六七八九])([0-9]+|[零〇一二两三四五六七八九])(?![0-9零〇一二两三四五六七八九])")
+            .expect("valid misheard key pattern")
     });
-    if detect_voice_app(text).as_deref() != Some("WhatsApp") {
+    let lower = text.to_lowercase();
+    if detect_voice_app(text).as_deref() != Some("WhatsApp") && !lower.contains("app") && !lower.contains("wifi") {
         return None;
     }
-    let keys: std::collections::BTreeSet<char> = KEY.captures_iter(text)
-        .filter_map(|captures| captures.ok()?.get(1)?.as_str().chars().next())
-        .collect();
-    (keys.len() == 1).then(|| keys.into_iter().next().unwrap())
+    let mut keys = std::collections::BTreeSet::new();
+    let mut singles = Vec::new();
+    for number in NUMBER.captures_iter(&lower).filter_map(|captures| Some(captures.ok()?.get(1)?.as_str().to_string())) {
+        let digits: Vec<char> = number.chars().collect();
+        match digits.as_slice() {
+            ['2', key] if key.is_ascii_digit() => { keys.insert(*key); }
+            [single] => singles.extend(spoken_digit(&single.to_string())),
+            _ => {}
+        }
+    }
+    if !keys.is_empty() {
+        return (keys.len() == 1).then(|| keys.into_iter().next().unwrap());
+    }
+    let distinct: std::collections::BTreeSet<char> = singles.iter().copied().collect();
+    (distinct.len() == 1 && singles.len() >= 2).then(|| singles[0])
 }
 
 /// Aliyun hears "WhatsApp" in phone audio as "west up", "whats的", "wifi app" and the like;
@@ -433,6 +456,33 @@ pub(crate) fn chinese_ivr_code(text: &str, expected_length: usize) -> Option<Res
 /// The code of a "press a key, then hear the code" call (WhatsApp).
 pub(crate) fn key_call_code(text: &str, expected_length: usize) -> Result<String> {
     chinese_ivr_code(text, expected_length).unwrap_or_else(|| extract_voice_otp(text, expected_length))
+}
+
+/// Whether a code recognised from the code and repeat recordings joined together is backed by each
+/// recording alone: the first recording's last reading starts the code, and the repeat's cut-off head
+/// (before its own "您的验证码") holds a sound for every digit still missing. UK 12-15 COM124: "为8218"
+/// and "8、您的验证码为821" joined into 821818 although one digit was lost between the recordings.
+pub(crate) fn joined_code_supported(first: &str, repeat: &str, code: &str) -> bool {
+    static READING: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"验证码[为是][\s:：]*([0-9零〇一二两三四五六七八九][0-9零〇一二两三四五六七八九\s,，、-]*)?")
+            .expect("valid Chinese IVR reading pattern")
+    });
+    // Only the Chinese IVR reads "验证码为" before the code; other calls keep the joined reading.
+    let Some(last) = READING.captures_iter(first).flatten().last() else { return true };
+    let read: String = last.get(1).map_or("", |reading| reading.as_str()).chars()
+        .filter_map(|character| if character.is_ascii_digit() { Some(character) } else { spoken_digit(&character.to_string()) })
+        .collect();
+    // A full-length reading cut by the window end can garble its last digit ("127123" read as "127128").
+    let certain = if read.len() >= code.len() { &read[..code.len() - 1] } else { &read[..] };
+    if !code.starts_with(certain) {
+        return false;
+    }
+    let head_end = ["您的", "验证码"].iter().filter_map(|marker| repeat.find(marker)).min().unwrap_or(repeat.len());
+    // Lost digits come back as other syllables too ("是" for 4, "嗯" for 5).
+    let sounds = repeat[..head_end].chars()
+        .filter(|character| character.is_ascii_digit() || ('\u{4e00}'..='\u{9fff}').contains(character))
+        .count();
+    read.len() + sounds >= code.len()
 }
 
 fn spoken_digit_runs(text: &str) -> Result<Vec<String>> {
@@ -694,11 +744,16 @@ mod voice_otp_tests {
             ("WhatsApp验证码是27，荣耀今生whats app c27。", '7'),
             ("Whats internet 24，除了接收whats app mp。", '4'),
             ("What's apin ma水岸四主要接收wifi up in ma水岸4。", '4'),
+            ("WhatsApp验证码，八荣耀接收whats app证码8。", '8'),
+            ("Whats up in 4主要机身，whats app t4。", '4'),
+            ("Interact c29娱乐之声，wifi app c29。", '9'),
         ] {
             assert_eq!(parse_voice_prompt(prompt, 6).unwrap(), VoicePrompt::PressDigit(key), "{}", prompt);
         }
         assert!(misheard_whatsapp_key("Whats 27, whats 24").is_none());
         assert!(misheard_whatsapp_key("Your code 27").is_none());
+        assert!(misheard_whatsapp_key("Whats app 8用车。Whats app.").is_none());
+        assert!(misheard_whatsapp_key("Whats app 8，whats app 3。").is_none());
     }
 
     #[test]
@@ -761,6 +816,23 @@ mod voice_otp_tests {
         assert_eq!(key_call_code("Your WhatsApp code is 1 2 3 4 5 6.", 6).unwrap(), "123456");
         assert_eq!(english_number_words("您的验证码为233，verification code is three, three, one seven thousand 02"), 5);
         assert_eq!(english_number_words("您的验证码为135540。"), 0);
+    }
+
+    #[test]
+    fn joined_code_needs_a_sound_for_every_digit() {
+        for (first, repeat, code) in [
+            ("验证码，您的验证码为1402。", "六是您的验证码为14。", "140264"),
+            ("嗯，您的验证码为13199是您的验证码为131。", "讲讲是。", "131994"),
+            ("您的验证码为556啊您的验证码为55。", "9929。", "556929"),
+            ("2、您的验证码为127123，您的验证码为127128。", "3。", "127123"),
+            ("您的验证码为43007。", "5、您的验证码为43007。", "430075"),
+        ] {
+            assert!(joined_code_supported(first, repeat, code), "{first} + {repeat}");
+        }
+        // UK 12-15 COM124: one digit was lost between the recordings and 821818 was a wrong code.
+        assert!(!joined_code_supported("请按您的验证码为8218。", "8、您的验证码为821。", "821818"));
+        assert!(!joined_code_supported("验证码，您的验证码为449。", "87，您的验证码为四。", "449287"));
+        assert!(!joined_code_supported("您的验证码为4560。", "47，您的验证码为？", "456147"));
     }
 
     #[test]

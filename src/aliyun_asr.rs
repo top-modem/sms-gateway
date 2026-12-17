@@ -242,11 +242,11 @@ pub(crate) async fn transcribe(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Pri
     if vocabulary.is_none() {
         tokio::spawn(ensure_vocabulary());
     }
-    let text = match recognize_format(&settings, audio.clone(), format, vocabulary.as_deref()).await {
+    let text = match recognize_hedged(&settings, &audio, format, vocabulary.as_deref(), priority).await {
         Err(error) if vocabulary.is_some() => {
             log::warn!("Aliyun recognition with hotword list failed, retrying without it: {:#}", error);
             forget_vocabulary().await;
-            recognize_format(&settings, audio, format, None).await?
+            recognize_hedged(&settings, &audio, format, None, priority).await?
         }
         result => result?,
     };
@@ -343,6 +343,37 @@ async fn vocabulary_call(settings: &AliyunAsrSettings, action: &str, extra: &[(&
             value.get("Code").and_then(|v| v.as_str()).unwrap_or("unknown error"));
     }
     Ok(value)
+}
+
+/// UK evenings: most recognitions take 1-2 s, a few 5-10 s on the same audio (12-15 COM73: the
+/// key came after the IVR hung up). An urgent request still running after this gets a twin and
+/// the first answer wins.
+const URGENT_HEDGE_AFTER: Duration = Duration::from_secs(3);
+
+async fn recognize_hedged(settings: &AliyunAsrSettings, audio: &[u8], format: &str, vocabulary: Option<&str>, priority: Priority) -> Result<String> {
+    let first = recognize_format(settings, audio.to_vec(), format, vocabulary);
+    if priority != Priority::Urgent {
+        return first.await;
+    }
+    tokio::pin!(first);
+    tokio::select! {
+        result = &mut first => return result,
+        _ = tokio::time::sleep(URGENT_HEDGE_AFTER) => {}
+    }
+    log::info!("Aliyun recognition still running after {} ms; sending a second request", URGENT_HEDGE_AFTER.as_millis());
+    let second = recognize_format(settings, audio.to_vec(), format, vocabulary);
+    tokio::pin!(second);
+    let (result, first_won) = tokio::select! {
+        result = &mut first => (result, true),
+        result = &mut second => (result, false),
+    };
+    match result {
+        Ok(text) => Ok(text),
+        Err(error) => {
+            log::warn!("Aliyun {} request failed ({:#}); waiting for the other", if first_won { "first" } else { "second" }, error);
+            if first_won { second.await } else { first.await }
+        }
+    }
 }
 
 pub(crate) async fn recognize(settings: &AliyunAsrSettings, wav: Vec<u8>) -> Result<String> {

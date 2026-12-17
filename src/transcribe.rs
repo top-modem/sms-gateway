@@ -203,12 +203,17 @@ pub(crate) fn voice_prompt_readings(text: &str) -> Result<Vec<char>> {
     let lower = DOUBLED.replace_all(&lower, "按$1").into_owned();
     let matches = PRESS.captures_iter(&lower).collect::<std::result::Result<Vec<_>, _>>()?;
     let mut readings = Vec::new();
+    // A reading followed by another digit counts only when a clean reading names the same key
+    // (UK 12-16 COM87: "请按4，3 whats app证码请按4" was dropped as multi-digit).
+    let mut uncertain = Vec::new();
     for matched in &matches {
         let remainder = lower[matched.get(0).unwrap().end()..]
             .trim_start_matches(|character: char| character.is_whitespace() || character == ',');
         if ["or ", "and ", "或", "和"].iter().any(|prefix| remainder.starts_with(prefix)) {
             bail!("Prompt contains alternative or multiple digit choices");
         }
+        let token = matched.get(1).or_else(|| matched.get(2)).unwrap().as_str();
+        let digit = spoken_digit(token).context("invalid DTMF digit")?;
         if remainder.split_whitespace().next().is_some_and(|token| {
             let token = token.trim_matches(|character: char| character.is_ascii_punctuation()
                 || matches!(character, '，' | '。' | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』'));
@@ -216,10 +221,13 @@ pub(crate) fn voice_prompt_readings(text: &str) -> Result<Vec<char>> {
         })
             || remainder.chars().next().is_some_and(|character| spoken_digit(&character.to_string()).is_some())
         {
-            bail!("Press instruction contains more than one digit");
+            uncertain.push(digit);
+            continue;
         }
-        let token = matched.get(1).or_else(|| matched.get(2)).unwrap().as_str();
-        readings.push(spoken_digit(token).context("invalid DTMF digit")?);
+        readings.push(digit);
+    }
+    if !uncertain.is_empty() && (readings.is_empty() || uncertain.iter().any(|digit| !readings.contains(digit))) {
+        bail!("Press instruction contains more than one digit");
     }
     Ok(readings)
 }
@@ -260,8 +268,15 @@ fn misheard_whatsapp_key(text: &str) -> Option<char> {
     }
     let mut keys = std::collections::BTreeSet::new();
     let mut singles = Vec::new();
-    for number in NUMBER.captures_iter(&lower).filter_map(|captures| Some(captures.ok()?.get(1)?.as_str().to_string())) {
-        let digits: Vec<char> = number.chars().collect();
+    for number in NUMBER.captures_iter(&lower).filter_map(|captures| captures.ok()?.get(1)) {
+        // "请按20": 按 was heard, so its 2 is not a misheard 按 (UK 12-15/16: three calls pressed 0
+        // and the IVR hung up).
+        let before = lower[..number.start()]
+            .trim_end_matches(|character: char| character.is_whitespace() || matches!(character, ',' | '，' | '。' | '.'));
+        if before.ends_with('按') || before.ends_with('岸') || before.ends_with("提案") {
+            continue;
+        }
+        let digits: Vec<char> = number.as_str().chars().collect();
         match digits.as_slice() {
             ['2', key] if key.is_ascii_digit() => { keys.insert(*key); }
             [single] => singles.extend(spoken_digit(&single.to_string())),
@@ -754,6 +769,17 @@ mod voice_otp_tests {
         assert!(misheard_whatsapp_key("Your code 27").is_none());
         assert!(misheard_whatsapp_key("Whats app 8用车。Whats app.").is_none());
         assert!(misheard_whatsapp_key("Whats app 8，whats app 3。").is_none());
+        // UK 12-15/16: 按 heard, then "20"; pressing 0 made the IVR hang up.
+        for prompt in ["WhatsApp验证码，请按20 whats app证码，请按。", "WhatsApp验证码请按20万，就说。", "WhatsApp验证码请按20。"] {
+            assert!(parse_voice_prompt(prompt, 6).is_err(), "{}", prompt);
+        }
+    }
+
+    #[test]
+    fn uncertain_press_reading_counts_when_a_clean_one_agrees() {
+        assert_eq!(parse_voice_prompt("WhatsApp验证码请按4，3 whats app证码请按4。", 6).unwrap(), VoicePrompt::PressDigit('4'));
+        assert!(parse_voice_prompt("WhatsApp验证码请按4，3 whats app证码请按5。", 6).is_err());
+        assert!(parse_voice_prompt("WhatsApp验证码请按4，3。", 6).is_err());
     }
 
     #[test]

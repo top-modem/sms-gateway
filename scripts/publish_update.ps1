@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $repo = 'top-modem/sms-gateway'
 $assetName = 'sms-gateway-x86_64-pc-windows-msvc.exe'
 $keyPath = $env:SMS_GATEWAY_UPDATE_SIGNING_KEY
@@ -49,13 +50,25 @@ try {
         return
     }
 
-    $credentialLines = @("protocol=https", "host=github.com", '', '') | & git credential fill
-    if ($LASTEXITCODE -ne 0) { throw 'GitHub authentication failed.' }
+    $credIn = Join-Path $directory 'cred.in'
+    $credOut = Join-Path $directory 'cred.out'
+    $credErr = Join-Path $directory 'cred.err'
+    [System.IO.File]::WriteAllBytes($credIn, [System.Text.Encoding]::ASCII.GetBytes("protocol=https`nhost=github.com`n`n"))
+    $proc = Start-Process -FilePath 'git' -ArgumentList 'credential', 'fill' `
+        -RedirectStandardInput $credIn -RedirectStandardOutput $credOut -RedirectStandardError $credErr `
+        -NoNewWindow -Wait -PassThru
+    $credStdout = if (Test-Path -LiteralPath $credOut) { [System.IO.File]::ReadAllText($credOut) } else { '' }
+    $credStderr = if (Test-Path -LiteralPath $credErr) { [System.IO.File]::ReadAllText($credErr) } else { '' }
+    Remove-Item -LiteralPath $credIn, $credOut, $credErr -Force -ErrorAction SilentlyContinue
+    if ($proc.ExitCode -ne 0) {
+        if ($credStderr) { Write-Host $credStderr.Trim() }
+        throw 'GitHub authentication failed.'
+    }
     $username = $null
     $password = $null
-    foreach ($line in $credentialLines) {
-        if ($line -match '^username=(.*)$') { $username = $Matches[1] }
-        if ($line -match '^password=(.*)$') { $password = $Matches[1] }
+    foreach ($line in ($credStdout -split "`r?`n")) {
+        if ($line -match '^username=(.*)$') { $username = $Matches[1].Trim() }
+        if ($line -match '^password=(.*)$') { $password = $Matches[1].Trim() }
     }
     if (-not $username -or -not $password) { throw 'GitHub credentials are unavailable.' }
     $authorization = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${username}:${password}"))

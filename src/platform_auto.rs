@@ -188,6 +188,7 @@ pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
     let started = std::time::Instant::now();
     let mut skip_checks: HashMap<Platform, u32> = HashMap::new();
     let mut removal = RemovalState::default();
+    let mut count_checks: HashMap<Platform, CountCheck> = HashMap::new();
     loop {
         tokio::time::sleep(CHECK_INTERVAL).await;
         if !crate::service_control::is_running() {
@@ -211,6 +212,19 @@ pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
             // Runs after the upload so a moved SIM is uploaded again only after its delete went out.
             if let Err(error) = remove_missing_numbers(&mm, &client, &account, &mut removal).await {
                 log::warn!("[auto upload {}] removing numbers of pulled SIMs failed: {:#}", account.platform.id(), error);
+            }
+            let check = count_checks.entry(account.platform).or_default();
+            let now = std::time::Instant::now();
+            if started.elapsed() >= UPLOAD_STARTUP_DELAY + COUNT_CHECK_INTERVAL && check.next_at.is_none_or(|at| at <= now) {
+                check.next_at = Some(now + COUNT_CHECK_INTERVAL);
+                match reupload_lost_numbers(&client, &account, check).await {
+                    Ok(()) => check.failing = false,
+                    Err(error) if !check.failing => {
+                        log::warn!("[auto upload {}] cannot compare the platform's number count: {:#}", account.platform.id(), error);
+                        check.failing = true;
+                    }
+                    Err(_) => {}
+                }
             }
         }
     }
@@ -433,20 +447,110 @@ pub async fn remove_numbers_on_exit() {
     }
     let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(10)).build() else { return };
     let accounts = crate::platform::enabled_accounts().await;
-    futures::future::join_all(accounts.iter().map(|account| remove_all_numbers(&client, account))).await;
+    futures::future::join_all(accounts.iter().map(|account| remove_own_numbers(&client, account))).await;
 }
 
-async fn remove_all_numbers(client: &reqwest::Client, account: &Account) {
+/// Deletes only the numbers uploaded from here: PhoneDeleteAll also deletes every other device's
+/// numbers on the account (UK 12-17 16:07: both platforms lost all numbers of the running gateway).
+async fn remove_own_numbers(client: &reqwest::Client, account: &Account) {
     let tag = account.platform.id();
-    match tokio::time::timeout(Duration::from_secs(15), firefox_api::delete_phone_all(client, account)).await {
-        Ok(Ok(response)) if response.code == "1" => {
-            log::info!("[auto upload {}] removed all numbers from the platform on exit: {:?}", tag, response.data);
+    let (uploads, cards) = match (crate::db::platform_uploads(tag).await, SimCard::query_all().await) {
+        (Ok(uploads), Ok(cards)) => (uploads, cards),
+        (Err(error), _) | (_, Err(error)) => {
+            log::warn!("[auto upload {}] cannot list the uploaded numbers on exit: {:#}", tag, error);
+            return;
+        }
+    };
+    let numbers: Vec<(String, String)> = uploads.into_iter().filter_map(|(sim_id, country_id, _)| {
+        let phone: String = cards.iter().find(|card| card.id == sim_id)?.phone_number.as_deref()?
+            .chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
+        (!phone.is_empty()).then_some((country_id, phone))
+    }).collect();
+    if numbers.is_empty() {
+        return;
+    }
+    let entries: Vec<(&str, &str)> = numbers.iter().map(|(country_id, phone)| (country_id.as_str(), phone.as_str())).collect();
+    match tokio::time::timeout(Duration::from_secs(15), firefox_api::delete_phone_batch(client, account, &entries)).await {
+        Ok(Ok(results)) if results.iter().all(|result| result.code == "1") => {
+            log::info!("[auto upload {}] removed {} number(s) from the platform on exit", tag, entries.len());
             if let Err(error) = crate::db::clear_sim_platform(tag, None, None).await {
                 log::warn!("[auto upload {}] cannot clear the upload marks: {}", tag, error);
             }
         }
-        Ok(Ok(response)) => log::warn!("[auto upload {}] platform refused to remove numbers on exit: {:?}", tag, response.data),
-        Ok(Err(error)) => log::warn!("[auto upload {}] removing numbers on exit failed: {}", tag, error),
+        Ok(Ok(results)) => log::warn!("[auto upload {}] platform refused to remove numbers on exit: {:?}",
+            tag, results.iter().find(|result| result.code != "1").and_then(|result| result.data.clone())),
+        Ok(Err(error)) => log::warn!("[auto upload {}] removing numbers on exit failed: {:#}", tag, error),
         Err(_) => log::warn!("[auto upload {}] removing numbers on exit timed out", tag),
     }
+}
+
+const MACHINE_SETTING: &str = "platform_upload_machine";
+
+/// A database copied to another PC still lists the numbers the original PC uploaded; that copy
+/// must neither delete them on exit nor as "gone" SIMs, so it forgets them without calling a platform.
+pub async fn claim_uploads_for_this_machine() {
+    let Ok(machine) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) else { return };
+    let owner = AppSetting::get(MACHINE_SETTING).await.ok().flatten();
+    if let Some(owner) = owner.as_deref().filter(|owner| *owner != machine) {
+        log::warn!("[auto upload] this database comes from {}; its platform numbers stay on the platforms and are forgotten here", owner);
+        for platform in Platform::ALL {
+            if let Err(error) = crate::db::clear_sim_platform(platform.id(), None, None).await {
+                log::warn!("[auto upload {}] cannot clear the upload marks: {}", platform.id(), error);
+            }
+        }
+    }
+    if owner.as_deref() != Some(machine.as_str()) {
+        if let Err(error) = AppSetting::set(MACHINE_SETTING, Some(&machine)).await {
+            log::warn!("[auto upload] cannot save the machine name: {}", error);
+        }
+    }
+}
+
+/// How often the platform's number count is compared with the numbers uploaded from here.
+const COUNT_CHECK_INTERVAL: Duration = Duration::from_secs(120);
+/// After uploading a lost set again, the next re-upload of that country waits this long.
+const REUPLOAD_COOLDOWN: Duration = Duration::from_secs(1800);
+
+#[derive(Default)]
+struct CountCheck {
+    next_at: Option<std::time::Instant>,
+    low_streak: HashMap<String, u32>,
+    reuploaded_at: HashMap<String, std::time::Instant>,
+    failing: bool,
+}
+
+/// The platform can drop our numbers without telling us (UK 12-17 16:07: every UploadSms came back
+/// 手机号不存在或已释放 while the page still showed them uploaded). When it lists fewer than half of
+/// a country's uploaded numbers on two checks in a row, they are uploaded again.
+async fn reupload_lost_numbers(client: &reqwest::Client, account: &Account, check: &mut CountCheck) -> anyhow::Result<()> {
+    let platform = account.platform;
+    let mut ours: HashMap<String, u64> = HashMap::new();
+    for (_, country_id, _) in crate::db::platform_uploads(platform.id()).await? {
+        *ours.entry(country_id).or_insert(0) += 1;
+    }
+    check.low_streak.retain(|country, _| ours.contains_key(country));
+    if ours.is_empty() {
+        return Ok(());
+    }
+    let listed = firefox_api::get_count_country(client, account).await?;
+    for (country, uploaded) in ours {
+        let count = listed.get(&country.to_ascii_lowercase()).copied().unwrap_or(0);
+        // A few numbers the platform refused stay marked; only a wholesale loss counts.
+        if count * 2 >= uploaded {
+            check.low_streak.remove(&country);
+            continue;
+        }
+        let streak = check.low_streak.entry(country.clone()).or_insert(0);
+        *streak += 1;
+        if *streak < 2 || check.reuploaded_at.get(&country).is_some_and(|at| at.elapsed() < REUPLOAD_COOLDOWN) {
+            log::info!("[auto upload {}] the platform lists {} {} number(s), {} uploaded from here", platform.id(), count, country, uploaded);
+            continue;
+        }
+        log::warn!("[auto upload {}] the platform lists only {} {} number(s) but {} were uploaded from here; uploading them again",
+            platform.id(), count, country, uploaded);
+        crate::db::clear_sim_platform(platform.id(), None, Some(&country)).await?;
+        check.low_streak.remove(&country);
+        check.reuploaded_at.insert(country, std::time::Instant::now());
+    }
+    Ok(())
 }

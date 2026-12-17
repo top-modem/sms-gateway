@@ -536,6 +536,32 @@ pub async fn delete_phone_all(client: &reqwest::Client, account: &Account) -> Re
     do_post(client, account, &payload).await
 }
 
+/// Numbers the account holds on the platform per lower-case country id, over all its devices.
+pub async fn get_count_country(client: &reqwest::Client, account: &Account) -> Result<std::collections::HashMap<String, u64>> {
+    let value: serde_json::Value = do_get(client, account, &[("act", "GetCountCountry")]).await?;
+    let code = match value.get("code") {
+        Some(serde_json::Value::String(code)) => code.clone(),
+        Some(code) => code.to_string(),
+        None => String::new(),
+    };
+    if code != "1" {
+        bail!("GetCountCountry failed: {}", value.get("data").map(|data| data.to_string()).unwrap_or_default());
+    }
+    let mut counts = std::collections::HashMap::new();
+    for row in value.get("data").and_then(|data| data.as_array()).into_iter().flatten() {
+        let country = row.get("Country_ID").and_then(|v| v.as_str()).unwrap_or_default().trim().to_ascii_lowercase();
+        let count = match row.get("Count") {
+            Some(serde_json::Value::Number(count)) => count.as_u64(),
+            Some(serde_json::Value::String(count)) => count.trim().parse().ok(),
+            _ => None,
+        };
+        if let (false, Some(count)) = (country.is_empty(), count) {
+            *counts.entry(country).or_insert(0) += count;
+        }
+    }
+    Ok(counts)
+}
+
 // ─── 5. PhoneBatchResult ────────────────────────────────────────────────
 
 #[allow(dead_code)]

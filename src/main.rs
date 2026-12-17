@@ -228,6 +228,7 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
     tokio::spawn(firefox_poll_worker(modem_manager.clone()));
 
     platform_auto::remember_runtime();
+    platform_auto::claim_uploads_for_this_machine().await;
     tokio::spawn(platform_auto::auto_upload_worker(modem_manager.clone()));
     tokio::spawn(platform_auto::heartbeat_worker());
     tokio::spawn(api::start_ussd_auto_on_launch(modem_manager.clone()));

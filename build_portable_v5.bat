@@ -85,9 +85,10 @@ if not defined SMS_GATEWAY_UPDATE_PUBLIC_KEY (
 )
 
 set "SMS_GATEWAY_UPDATE_VERSION="
-for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "$metadata = cargo metadata --no-deps --format-version 1 ^| ConvertFrom-Json; if ($LASTEXITCODE -ne 0) { exit 1 }; $package = $metadata.packages ^| Where-Object { $_.name -eq 'sms-gateway' } ^| Select-Object -First 1; $version = [version]$package.version; if ($null -eq $version) { exit 1 }; '{0}.{1}.{2}' -f $version.Major, $version.Minor, [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()"`) do set "SMS_GATEWAY_UPDATE_VERSION=%%V"
-if not defined SMS_GATEWAY_UPDATE_VERSION (
-  echo Failed to generate update build version.
+for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "$t = Get-Content -Raw -LiteralPath '%ROOT%\Cargo.toml'; if ($t -match '(?m)^version\s*=\s*.(\d+\.\d+)\.') { $Matches[1] + '.' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }"`) do set "SMS_GATEWAY_UPDATE_VERSION=%%V"
+powershell -NoProfile -Command "if ('%SMS_GATEWAY_UPDATE_VERSION%' -notmatch '^\d+\.\d+\.\d+$') { exit 1 }"
+if errorlevel 1 (
+  echo Failed to generate valid update build version: [%SMS_GATEWAY_UPDATE_VERSION%]
   exit /b 1
 )
 echo Update build version: %SMS_GATEWAY_UPDATE_VERSION%

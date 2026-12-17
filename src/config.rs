@@ -84,6 +84,7 @@ pub struct Settings {
     pub urc_mode: Option<bool>,
     /// Seconds between full SMS sweeps in URC mode (default 60).
     pub urc_sms_sweep_secs: Option<u64>,
+    pub auto_update: Option<bool>,
     pub webhooks_max_concurrent: Option<usize>,
     pub webhooks: Option<Vec<WebhookConfig>>,
     pub sms_storage: Option<SmsStorage>,

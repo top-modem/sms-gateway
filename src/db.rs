@@ -1649,6 +1649,15 @@ impl FirefoxPlatformItem {
             .collect())
     }
 
+    pub async fn has_any_waiting_items() -> Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1) FROM firefox_platform_items WHERE updated_at >= datetime('now', '-60 seconds')",
+        )
+        .fetch_one(get_pool()?)
+        .await?;
+        Ok(count > 0)
+    }
+
     pub async fn query_statistics() -> Result<Vec<PlatformItemStat>> {
         let pool = get_pool()?;
         let stats = sqlx::query_as::<_, PlatformItemStat>(
@@ -4100,4 +4109,21 @@ pub async fn db_init() -> Result<()> {
 pub fn get_pool() -> Result<&'static SqlitePool> {
     POOL.get()
         .ok_or(anyhow::anyhow!("Database not initialized"))
+}
+
+pub fn database_file_path() -> std::path::PathBuf {
+    #[cfg(any(debug_assertions, target_os = "windows"))]
+    {
+        std::path::PathBuf::from("./data/data.db")
+    }
+    #[cfg(all(not(debug_assertions), not(target_os = "windows")))]
+    {
+        std::path::PathBuf::from("/var/lib/sms-gateway/data.db")
+    }
+}
+
+pub async fn close_pool() {
+    if let Some(pool) = POOL.get() {
+        pool.close().await;
+    }
 }

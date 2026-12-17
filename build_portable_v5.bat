@@ -8,6 +8,7 @@ set "FRONTEND=%ROOT%\frontend"
 set "DRY_RUN=0"
 set "FULL_OPT=0"
 set "NO_ZIP=0"
+set "NO_PUBLISH=0"
 set "PROFILE=fast-release"
 set "PROFILE_DIR=fast-release"
 
@@ -20,6 +21,7 @@ if /I "%~1"=="--full" (
   set "PROFILE_DIR=release"
 )
 if /I "%~1"=="--no-zip" set "NO_ZIP=1"
+if /I "%~1"=="--no-publish" set "NO_PUBLISH=1"
 shift
 goto parse_args
 :args_done
@@ -64,6 +66,7 @@ if "%DRY_RUN%"=="1" (
   echo CARGO_BUILD_JOBS=%CARGO_BUILD_JOBS%
   echo FULL_OPT=%FULL_OPT%
   echo NO_ZIP=%NO_ZIP%
+  echo NO_PUBLISH=%NO_PUBLISH%
   exit /b 0
 )
 
@@ -74,14 +77,29 @@ cd /d "%ROOT%" || (
 )
 if not exist "%ROOT%\target" mkdir "%ROOT%\target"
 
-echo [2/5] Build frontend + backend in parallel ^(profile=%PROFILE%, jobs=%CARGO_BUILD_JOBS%^)
+if not defined SMS_GATEWAY_UPDATE_PUBLIC_KEY if exist "%ROOT%\assets\update-public-key.hex" (
+  set /p "SMS_GATEWAY_UPDATE_PUBLIC_KEY=" < "%ROOT%\assets\update-public-key.hex"
+)
+if not defined SMS_GATEWAY_UPDATE_PUBLIC_KEY (
+  echo WARNING: No update public key configured. This build cannot verify automatic updates.
+)
+
+set "SMS_GATEWAY_UPDATE_VERSION="
+for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "$metadata = cargo metadata --no-deps --format-version 1 ^| ConvertFrom-Json; if ($LASTEXITCODE -ne 0) { exit 1 }; $package = $metadata.packages ^| Where-Object { $_.name -eq 'sms-gateway' } ^| Select-Object -First 1; $version = [version]$package.version; if ($null -eq $version) { exit 1 }; '{0}.{1}.{2}' -f $version.Major, $version.Minor, [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()"`) do set "SMS_GATEWAY_UPDATE_VERSION=%%V"
+if not defined SMS_GATEWAY_UPDATE_VERSION (
+  echo Failed to generate update build version.
+  exit /b 1
+)
+echo Update build version: %SMS_GATEWAY_UPDATE_VERSION%
+
+echo [2/5] Build frontend, then backend ^(profile=%PROFILE%, jobs=%CARGO_BUILD_JOBS%^)
 if "%FULL_OPT%"=="1" (
   echo Using full release LTO. For everyday rebuilds omit --full ^(uses fast-release^).
 ) else (
   echo Using fast-release ^(no fat LTO, incremental^). Pass --full for maximum optimisation.
 )
 
-rem Frontend and Rust share almost no work, so run them together.
+rem The backend embeds frontend/dist, so the frontend must finish first.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\parallel_build.ps1" -Root "%ROOT%" -Frontend "%FRONTEND%" -Profile "%PROFILE%" -Jobs "%CARGO_BUILD_JOBS%"
 if errorlevel 1 (
   echo Build failed. Logs: %ROOT%\target\build_frontend*.log and %ROOT%\target\build_backend*.log
@@ -184,7 +202,16 @@ if "%NO_ZIP%"=="1" (
   )
 )
 
-echo [5/5] Done
+if "%NO_PUBLISH%"=="1" (
+  echo [5/5] Skip publishing ^(--no-publish^)
+) else (
+  echo [5/5] Publish signed executable to GitHub
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\publish_update.ps1" -Executable "%EXE_SRC%" -Version "%SMS_GATEWAY_UPDATE_VERSION%"
+  if errorlevel 1 (
+    echo Local package was built, but publishing failed. Check GitHub releases for a draft or completed release.
+    exit /b 1
+  )
+)
 
 echo Portable folder:
 echo %NEWDIR%

@@ -217,6 +217,11 @@ pub async fn run_api(
 
     let api = Router::new()
         .route("/check", get(check))
+        .route("/update/status", get(get_update_status))
+        .route(
+            "/update/check",
+            post(trigger_update_check).with_state(modem_manager.clone()),
+        )
         .route("/service/status", get(get_service_status))
         .route("/service/start", post(start_service))
         .route("/service/stop", post(stop_service))
@@ -456,6 +461,7 @@ pub async fn run_api(
     let listener =
         tokio::net::TcpListener::bind(format!("{}:{}", server_host, server_port)).await?;
     debug!("listening on {}", listener.local_addr()?);
+    crate::update::signal_startup_ready();
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -523,6 +529,38 @@ async fn stop_service() -> impl IntoResponse {
             running: false,
         }),
     )
+}
+
+async fn get_update_status() -> impl IntoResponse {
+    (StatusCode::OK, Json(crate::update::current_status()))
+}
+
+async fn trigger_update_check(
+    State(modem_manager): State<ModemManagerRef>,
+) -> impl IntoResponse {
+    #[cfg(target_os = "windows")]
+    {
+        let launch_args: Vec<String> = std::env::args().skip(1).collect();
+        let started = crate::update::spawn_windows_auto_update(modem_manager, launch_args);
+        (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "started": started,
+                "status": crate::update::current_status(),
+            })),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = modem_manager;
+        (
+            StatusCode::OK,
+            Json(json!({
+                "started": false,
+                "status": crate::update::current_status(),
+            })),
+        )
+    }
 }
 
 async fn get_sms_paginated(Query(query): Query<SmsQuery>) -> Response {

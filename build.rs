@@ -33,6 +33,8 @@ fn emit_rerun_for_dir(path: &Path) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=SMS_GATEWAY_UPDATE_PUBLIC_KEY");
+    println!("cargo:rerun-if-env-changed=SMS_GATEWAY_UPDATE_VERSION");
     #[cfg(target_os = "windows")]
     compile_windows_resources();
 

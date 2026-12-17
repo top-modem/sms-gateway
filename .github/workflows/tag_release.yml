@@ -4,6 +4,10 @@ on:
   push:
     tags:
       - '*'
+      - '!portable-v*'
+
+permissions:
+  contents: write
 
 jobs:
   build:

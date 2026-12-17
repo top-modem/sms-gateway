@@ -196,6 +196,34 @@ time it happened.
 ./target/release/sms-gateway version
 ```
 
+### Windows automatic updates
+
+Windows portable builds check public GitHub releases at startup, download and
+verify the Ed25519 signature and SHA-256 checksum, wait until no calls, USSD,
+eSIM operations, or platform orders are active, snapshot the SQLite database,
+replace the executable, and restart automatically. If the new version fails to
+start, the helper automatically rolls back both the executable and database and
+skips that version on future launches. Set `auto_update = false` under
+`[settings]` to disable automatic updates. Existing installations need one
+manual upgrade to a build with the trusted key.
+
+The public key is embedded at build time as `SMS_GATEWAY_UPDATE_PUBLIC_KEY`;
+builds without it cannot verify updates. Replacing the signing key requires
+manually deploying a build that trusts the new public key.
+
+For `build_portable_v5.bat`, run `scripts/setup_update_signing.ps1` once. It
+creates `assets/update-public-key.hex` and an Ed25519 private key under
+`%USERPROFILE%\.sms-gateway\signing`. Back up that private key securely outside
+the repository; losing it requires manually deploying a new trusted public key.
+Never include the private key in a portable package or share it.
+
+After a successful build, the batch signs the update manifest and publishes the
+executable and manifest to `top-modem/sms-gateway` using Git's GitHub credentials.
+The portable ZIP, configuration, database and logs are not uploaded. Publishing
+fails if the GitHub credential lacks release-write permission. Use
+`build_portable_v5.bat --no-publish` for a local-only build. Each build has a
+distinct update version.
+
 ## ⚙️ Configuration
 
 The application is configured using a TOML file. By default, it looks for the config file at:

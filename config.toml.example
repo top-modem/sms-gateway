@@ -17,6 +17,9 @@ read_sms_frequency = 30          # How often to check for new SMS messages
 # urc_mode = true
 # urc_sms_sweep_secs = 60
 
+# Windows: automatically check, verify, and install signed GitHub releases when idle (default true).
+# auto_update = false
+
 # ffmpeg converts call recordings for Aliyun speech recognition (bundled tools/ffmpeg/ffmpeg.exe is found automatically).
 # ffmpeg_exe       = "/path/to/ffmpeg"
 # auto_answer_enabled = true                # Whether to auto-answer incoming calls (default true)

@@ -56,6 +56,12 @@ async fn main() {
             Command::Version => {
                 println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
             }
+            Command::ApplyUpdate(args) => {
+                if let Err(err) = update::apply_windows_update(&args) {
+                    eprintln!("Apply update failed: {:#}", err);
+                    std::process::exit(1);
+                }
+            }
         }
         return;
     }
@@ -153,6 +159,13 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
 
     let modem_manager = Arc::new(ModemManager::new(&config));
     modem::core::set_urc_mode(config.settings.urc_mode.unwrap_or(false));
+    #[cfg(target_os = "windows")]
+    if config.settings.auto_update.unwrap_or(true) {
+        let launch_args: Vec<String> = std::env::args().skip(1).collect();
+        update::spawn_windows_auto_update(modem_manager.clone(), launch_args);
+    } else {
+        update::set_disabled();
+    }
     if modem::core::urc_mode() {
         log::info!("URC mode: SMS are read on +CMTI, with a full sweep every {} s", config.settings.urc_sms_sweep_secs.unwrap_or(60));
     }
@@ -1170,6 +1183,9 @@ pub enum Command {
     Update,
     /// Show version information
     Version,
+    /// Internal helper invoked during Windows auto-update
+    #[structopt(name = "apply-update")]
+    ApplyUpdate(update::ApplyUpdateArgs),
 }
 
 fn log_init(log_path: &PathBuf, log_level: &LevelFilter) -> anyhow::Result<()> {

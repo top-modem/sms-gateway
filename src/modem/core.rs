@@ -2846,11 +2846,14 @@ impl Modem {
 
     /// No call, USSD or queued command: a slow SIM phonebook access cannot hold anything up.
     pub async fn is_idle(&self) -> bool {
-        !self.commands_pending()
-            && self.inbound_call_id.lock().await.is_none()
-            && self.outbound_call_id.lock().await.is_none()
-            && self.voice_otp_call_id.lock().await.is_none()
-            && self.ussd_reply_tx.lock().await.is_none()
+        !self.commands_pending() && !self.in_call_or_ussd().await
+    }
+
+    pub async fn in_call_or_ussd(&self) -> bool {
+        self.inbound_call_id.lock().await.is_some()
+            || self.outbound_call_id.lock().await.is_some()
+            || self.voice_otp_call_id.lock().await.is_some()
+            || self.ussd_reply_tx.lock().await.is_some()
     }
 
     /// `+QCFG: "ims",1,1`: the last value is whether IMS (VoLTE) is registered.

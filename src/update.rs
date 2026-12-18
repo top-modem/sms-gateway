@@ -738,22 +738,123 @@ async fn check_and_stage_windows_release() -> Result<Option<StagedUpdate>> {
 }
 
 #[cfg(target_os = "windows")]
-async fn gateway_busy_reason(modem_manager: &crate::modem::ModemManager) -> Option<&'static str> {
+async fn gateway_busy_reason(modem_manager: &crate::modem::ModemManager, strict: bool) -> Option<&'static str> {
     for modem in modem_manager.all_modems().await {
         if modem.is_esim_mode().await {
             return Some("eSIM operation in progress");
         }
-        if !modem.is_idle().await {
-            return Some("call, USSD, or modem command in progress");
+        if modem.in_call_or_ussd().await {
+            return Some("call or USSD in progress");
+        }
+        if strict && !modem.is_idle().await {
+            return Some("modem command in progress");
         }
     }
-    if crate::db::FirefoxPlatformItem::has_any_waiting_items()
-        .await
-        .unwrap_or(false)
+    if strict
+        && crate::db::FirefoxPlatformItem::has_any_waiting_items()
+            .await
+            .unwrap_or(false)
     {
         return Some("platform order waiting for SMS or voice call");
     }
     None
+}
+
+/// With 128 ports some command or order is nearly always pending (UK 12-18: a staged update waited
+/// until the gateway was closed, twice); after this long only calls, USSD and eSIM hold it back.
+#[cfg(target_os = "windows")]
+const STRICT_IDLE_WAIT: Duration = Duration::from_secs(600);
+
+/// Checks for a release before the modems start; a newer one is installed right away, so closing
+/// and reopening the gateway is enough to update it.
+#[cfg(target_os = "windows")]
+pub(crate) async fn update_at_startup(launch_args: Vec<String>) {
+    // Started by the update helper: it must reach the startup sentinel within 30 s.
+    if std::env::var_os(UPDATE_OK_ENV).is_some() {
+        return;
+    }
+    if UPDATE_IN_PROGRESS.swap(true, AtomicOrdering::SeqCst) {
+        return;
+    }
+    log::info!("Checking for a Windows update before starting the modems");
+    match tokio::time::timeout(Duration::from_secs(90), check_and_stage_windows_release()).await {
+        Ok(Ok(Some(staged))) => {
+            if let Err(error) = apply_staged_update(&staged, &launch_args).await {
+                log::warn!("Automatic update {} could not be applied: {:#}", staged.version, error);
+                set_status("error", Some(staged.version.clone()), Some(format!("{:#}", error)));
+            }
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => {
+            log::warn!("Automatic update check failed: {:#}", error);
+            set_status("error", None, Some(format!("{:#}", error)));
+        }
+        Err(_) => {
+            log::warn!("Automatic update check timed out; starting without it");
+            set_status("error", None, Some("update check timed out".into()));
+        }
+    }
+    UPDATE_IN_PROGRESS.store(false, AtomicOrdering::SeqCst);
+}
+
+/// Hands the staged release to the helper and exits; returns only on failure.
+#[cfg(target_os = "windows")]
+async fn apply_staged_update(staged: &StagedUpdate, launch_args: &[String]) -> Result<()> {
+    set_status(
+        "applying",
+        Some(staged.version.clone()),
+        Some(format!("Applying verified update {} and restarting", staged.version)),
+    );
+    crate::platform_auto::remove_numbers_on_exit().await;
+
+    let target_exe = std::env::current_exe().context("failed to locate current executable")?;
+    let backup_exe = backup_executable_path(&target_exe);
+    let work_dir = std::env::current_dir().context("failed to resolve working directory")?;
+    let db_path = work_dir.join(crate::db::database_file_path());
+    let db_backup = staged.staging_dir.join("db-backup.db");
+    if db_backup.exists() {
+        let _ = fs::remove_file(&db_backup);
+    }
+    let pool = crate::db::get_pool()?;
+    snapshot_database(pool, &db_backup).await?;
+
+    let mut helper = hidden_command(
+        staged
+            .staged_exe
+            .to_str()
+            .context("staged executable path is not valid Unicode")?,
+    );
+    helper
+        .arg("apply-update")
+        .arg("--version")
+        .arg(&staged.version)
+        .arg("--target-exe")
+        .arg(&target_exe)
+        .arg("--staged-exe")
+        .arg(&staged.staged_exe)
+        .arg("--backup-exe")
+        .arg(&backup_exe)
+        .arg("--db-path")
+        .arg(&db_path)
+        .arg("--db-backup")
+        .arg(&db_backup)
+        .arg("--staging-dir")
+        .arg(&staged.staging_dir)
+        .arg("--work-dir")
+        .arg(&work_dir);
+    if !launch_args.is_empty() {
+        helper.arg("--").args(launch_args);
+    }
+    helper
+        .spawn()
+        .context("failed to spawn update helper process")?;
+
+    crate::db::close_pool().await;
+    log::info!(
+        "Exiting gateway so helper can install update {} and restart",
+        staged.version
+    );
+    std::process::exit(0);
 }
 
 #[cfg(target_os = "windows")]
@@ -784,9 +885,15 @@ async fn run_windows_auto_update(
         return Ok(());
     };
 
-    // Wait for a quiet window where no calls, USSD, eSIM, or platform orders are active.
+    let waiting_since = std::time::Instant::now();
+    let mut last_reason = None;
     loop {
-        if let Some(reason) = gateway_busy_reason(&modem_manager).await {
+        let strict = waiting_since.elapsed() < STRICT_IDLE_WAIT;
+        if let Some(reason) = gateway_busy_reason(&modem_manager, strict).await {
+            if last_reason != Some(reason) {
+                log::info!("Update {} ready; waiting: {}", staged.version, reason);
+                last_reason = Some(reason);
+            }
             set_status(
                 "waiting_idle",
                 Some(staged.version.clone()),
@@ -799,7 +906,7 @@ async fn run_windows_auto_update(
         // Pause background workers and re-check to close the race with newly arriving work.
         let was_running = crate::service_control::stop();
         tokio::time::sleep(Duration::from_secs(2)).await;
-        if let Some(reason) = gateway_busy_reason(&modem_manager).await {
+        if let Some(reason) = gateway_busy_reason(&modem_manager, strict).await {
             if was_running {
                 crate::service_control::start();
             }
@@ -812,73 +919,11 @@ async fn run_windows_auto_update(
             continue;
         }
 
-        set_status(
-            "applying",
-            Some(staged.version.clone()),
-            Some(format!("Applying verified update {} and restarting", staged.version)),
-        );
-
-        let result: Result<()> = async {
-            crate::platform_auto::remove_numbers_on_exit().await;
-
-            let target_exe = std::env::current_exe().context("failed to locate current executable")?;
-            let backup_exe = backup_executable_path(&target_exe);
-            let work_dir = std::env::current_dir().context("failed to resolve working directory")?;
-            let db_path = work_dir.join(crate::db::database_file_path());
-            let db_backup = staged.staging_dir.join("db-backup.db");
-            if db_backup.exists() {
-                let _ = fs::remove_file(&db_backup);
-            }
-            let pool = crate::db::get_pool()?;
-            snapshot_database(pool, &db_backup).await?;
-
-            let mut helper = hidden_command(
-                staged
-                    .staged_exe
-                    .to_str()
-                    .context("staged executable path is not valid Unicode")?,
-            );
-            helper
-                .arg("apply-update")
-                .arg("--version")
-                .arg(&staged.version)
-                .arg("--target-exe")
-                .arg(&target_exe)
-                .arg("--staged-exe")
-                .arg(&staged.staged_exe)
-                .arg("--backup-exe")
-                .arg(&backup_exe)
-                .arg("--db-path")
-                .arg(&db_path)
-                .arg("--db-backup")
-                .arg(&db_backup)
-                .arg("--staging-dir")
-                .arg(&staged.staging_dir)
-                .arg("--work-dir")
-                .arg(&work_dir);
-            if !launch_args.is_empty() {
-                helper.arg("--").args(&launch_args);
-            }
-            helper
-                .spawn()
-                .context("failed to spawn update helper process")?;
-            Ok(())
+        let result = apply_staged_update(&staged, &launch_args).await;
+        if was_running {
+            crate::service_control::start();
         }
-        .await;
-
-        if let Err(err) = result {
-            if was_running {
-                crate::service_control::start();
-            }
-            return Err(err);
-        }
-
-        crate::db::close_pool().await;
-        log::info!(
-            "Exiting gateway so helper can install update {} and restart",
-            staged.version
-        );
-        std::process::exit(0);
+        return result;
     }
 }
 

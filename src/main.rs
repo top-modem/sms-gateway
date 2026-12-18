@@ -162,7 +162,7 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     if config.settings.auto_update.unwrap_or(true) {
         let launch_args: Vec<String> = std::env::args().skip(1).collect();
-        update::spawn_windows_auto_update(modem_manager.clone(), launch_args);
+        update::update_at_startup(launch_args).await;
     } else {
         update::set_disabled();
     }

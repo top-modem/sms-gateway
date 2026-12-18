@@ -1418,6 +1418,23 @@ impl FirefoxBatchUpload {
         Ok(())
     }
 
+    /// Distinct (country_id, phone) uploaded to `platform` at or after `since` (UTC).
+    pub async fn numbers_since(platform: &str, since: &str) -> Result<Vec<(String, String)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT country_id, phone_numbers FROM firefox_batch_uploads WHERE platform = ? AND created_at >= ?",
+        )
+        .bind(platform)
+        .bind(since)
+        .fetch_all(get_pool()?)
+        .await?;
+        let mut seen = std::collections::HashSet::new();
+        Ok(rows.into_iter()
+            .flat_map(|(country_id, phones)| phones.split(',').map(|phone| (country_id.clone(), phone.trim().to_string())).collect::<Vec<_>>())
+            .filter(|(_, phone)| !phone.is_empty())
+            .filter(|(_, phone)| seen.insert(phone.clone()))
+            .collect())
+    }
+
     #[allow(dead_code)]
     pub async fn delete_all() -> Result<()> {
         let pool = get_pool()?;

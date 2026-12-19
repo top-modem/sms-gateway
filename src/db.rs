@@ -1734,6 +1734,18 @@ pub async fn item_name(platform: &str, item_id: &str) -> Result<Option<String>> 
         .await?)
 }
 
+/// Services whose SMS always carry their name ("Your WhatsApp code: 123-456"): an SMS that does
+/// not name one is not its code. UK 12-19: Bilibili's bare "183039" arrived during a WhatsApp call,
+/// was prefixed "[whatsapp（WS/WA）]" and taken by WorldCode instead of the voice code 583481.
+fn item_names_itself(item_name: &str) -> bool {
+    // Not Facebook: its codes often come as "FB-12345".
+    const SELF_NAMING: &[&str] = &[
+        "whatsapp", "telegram", "openai", "chatgpt", "instagram", "viber", "google", "microsoft", "tiktok",
+    ];
+    let name = item_name.to_ascii_lowercase();
+    SELF_NAMING.iter().any(|brand| name.contains(brand))
+}
+
 /// A phone can wait for several items at once; upload under the one the SMS names, else the first.
 pub async fn pick_upload_item_for_message(platform: &str, item_ids: &[String], message: &str) -> Result<Option<String>> {
     if item_ids.len() <= 1 {
@@ -1744,6 +1756,13 @@ pub async fn pick_upload_item_for_message(platform: &str, item_ids: &[String], m
             return Ok(Some(item_id.clone()));
         }
     }
+    let mut unnamed = Vec::new();
+    for item_id in item_ids {
+        if !item_name(platform, item_id).await?.is_some_and(|name| item_names_itself(&name)) {
+            unnamed.push(item_id.clone());
+        }
+    }
+    let item_ids = if unnamed.is_empty() { item_ids } else { &unnamed[..] };
     // Named by nobody: the one item whose usual code length matches (Yahoo 6, Telegram 5).
     if let Some(length) = message_code_length(message) {
         let mut matching = Vec::new();
@@ -1904,6 +1923,10 @@ pub async fn build_upload_sms_content(platform: &str, item_id: &str, raw_content
     let raw_lower = raw_content.to_ascii_lowercase();
     let name_lower = item_name.to_ascii_lowercase();
     if raw_lower.contains(&name_lower) {
+        return Ok(raw_content.to_string());
+    }
+    if item_names_itself(&item_name) && !message_names_item(raw_content, &item_name) {
+        log::info!("[Upload SMS] {:?} does not name {}; uploading it without that prefix", raw_content, item_name);
         return Ok(raw_content.to_string());
     }
 
@@ -3487,6 +3510,19 @@ async fn upsert_port_machine_type_in_pool(
 #[cfg(test)]
 mod hardware_type_tests {
     use super::*;
+
+    #[test]
+    fn bare_codes_never_count_for_self_naming_services() {
+        for name in ["whatsapp（WS/WA）", "OpenAI / ChatGpt", "Telegram/TG（飞机）"] {
+            assert!(item_names_itself(name), "{name}");
+            assert!(!message_names_item("183039", name), "{name}");
+        }
+        assert!(message_names_item("Your WhatsApp code: 123-456", "whatsapp（WS/WA）"));
+        assert!(message_names_item("您的 OpenAI 验证代码是：543278", "OpenAI / ChatGpt"));
+        assert!(!item_names_itself("Facebook(脸书)"));
+        assert!(!item_names_itself("Bilibili (哔哩哔哩)"));
+        assert!(!item_names_itself("Yahoo（雅虎）"));
+    }
 
     #[test]
     fn flash_call_code_is_written_per_platform() {

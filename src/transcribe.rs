@@ -436,36 +436,52 @@ pub(crate) fn repeated_voice_otp(text: &str) -> Option<String> {
 /// fixed English clip "...verification code is three, three, three, one, seven, five" over the
 /// middle digits, and joining what was left of the reading gave a wrong code.
 pub(crate) fn chinese_ivr_code(text: &str, expected_length: usize) -> Option<Result<String>> {
+    let codes: std::collections::BTreeSet<String> = chinese_ivr_readings(text, expected_length)?.into_iter().collect();
+    Some(match codes.len() {
+        1 => Ok(codes.into_iter().next().unwrap()),
+        0 => Err(anyhow::anyhow!("No complete {}-digit reading after 验证码为", expected_length)),
+        _ => Err(anyhow::anyhow!("Readings after 验证码为 disagree: {:?}", codes)),
+    })
+}
+
+/// The two readings of a call differ in one digit (UK 12-18 COM121: 198037 / 158037) and the
+/// caller has hung up: a second recognition of the same audio settles it only when all its
+/// readings (at least two) agree on one of the two.
+pub(crate) fn settle_disagreement(first: &str, again: &str, expected_length: usize) -> Option<String> {
+    let candidates: std::collections::BTreeSet<String> = chinese_ivr_readings(first, expected_length)?.into_iter().collect();
+    if candidates.len() != 2 {
+        return None;
+    }
+    let readings = chinese_ivr_readings(again, expected_length)?;
+    let code = readings.first()?;
+    (readings.len() >= 2 && readings.iter().all(|reading| reading == code) && candidates.contains(code)).then(|| code.clone())
+}
+
+/// The complete readings after "验证码为" in order; `None` when the text has no such reading.
+fn chinese_ivr_readings(text: &str, expected_length: usize) -> Option<Vec<String>> {
     static READING: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
         fancy_regex::Regex::new(r"验证码[为是][\s:：]*([0-9零〇一二两三四五六七八九][0-9零〇一二两三四五六七八九\s,，、-]*)?")
             .expect("valid Chinese IVR reading pattern")
     });
     let mut found = false;
-    let mut codes = std::collections::BTreeSet::new();
+    let mut codes = Vec::new();
     for captures in READING.captures_iter(text).flatten() {
         found = true;
         let digits: String = captures.get(1).map_or("", |reading| reading.as_str()).chars()
             .filter_map(|character| if character.is_ascii_digit() { Some(character) } else { spoken_digit(&character.to_string()) })
             .collect();
         if digits.len() == expected_length {
-            codes.insert(digits);
+            codes.push(digits);
         } else if digits.len() > expected_length
             && digits.bytes().enumerate().all(|(index, digit)| digit == digits.as_bytes()[index % expected_length])
         {
-            codes.insert(digits[..expected_length].to_string());
+            codes.push(digits[..expected_length].to_string());
         } else if digits.len() >= expected_length + 4 && digits[..expected_length].starts_with(&digits[expected_length + 1..]) {
             // The repeat's "为" heard as a digit: "验证码为6197760619。 776" → 619776.
-            codes.insert(digits[..expected_length].to_string());
+            codes.push(digits[..expected_length].to_string());
         }
     }
-    if !found {
-        return None;
-    }
-    Some(match codes.len() {
-        1 => Ok(codes.into_iter().next().unwrap()),
-        0 => Err(anyhow::anyhow!("No complete {}-digit reading after 验证码为", expected_length)),
-        _ => Err(anyhow::anyhow!("Readings after 验证码为 disagree: {:?}", codes)),
-    })
+    found.then_some(codes)
 }
 
 /// The code of a "press a key, then hear the code" call (WhatsApp).
@@ -842,6 +858,17 @@ mod voice_otp_tests {
         assert_eq!(key_call_code("Your WhatsApp code is 1 2 3 4 5 6.", 6).unwrap(), "123456");
         assert_eq!(english_number_words("您的验证码为233，verification code is three, three, one seven thousand 02"), 5);
         assert_eq!(english_number_words("您的验证码为135540。"), 0);
+    }
+
+    #[test]
+    fn disagreeing_readings_are_settled_only_by_an_agreeing_second_recognition() {
+        let first = "验证您的验证码为198037，您的验证码为158037。";
+        assert_eq!(settle_disagreement(first, "您的验证码为158037，您的验证码为158037。", 6).as_deref(), Some("158037"));
+        // One reading only, a third code, or a split second recognition settle nothing.
+        assert_eq!(settle_disagreement(first, "您的验证码为158037。", 6), None);
+        assert_eq!(settle_disagreement(first, "您的验证码为138037，您的验证码为138037。", 6), None);
+        assert_eq!(settle_disagreement(first, "您的验证码为158037，您的验证码为198037。", 6), None);
+        assert_eq!(settle_disagreement("您的验证码为158037。", "您的验证码为158037，您的验证码为158037。", 6), None);
     }
 
     #[test]

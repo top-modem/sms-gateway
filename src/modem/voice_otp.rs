@@ -56,6 +56,8 @@ trait CallIo: Sync {
     fn download(&self, filename: &str) -> impl Future<Output = Result<Vec<u8>>> + Send;
     fn delete(&self, filename: &str) -> impl Future<Output = ()> + Send;
     fn transcribe(&self, audio: &[u8], priority: crate::aliyun_asr::Priority) -> impl Future<Output = Result<String>> + Send;
+    /// A second recognition of the same audio sent as WAV.
+    fn transcribe_wav(&self, audio: &[u8]) -> impl Future<Output = Result<String>> + Send;
     fn save_audio(&self, audio: &[u8], prompt: bool) -> impl Future<Output = Result<()>> + Send;
     fn progress(&self, progress: &VoiceOtpProgress) -> impl Future<Output = Result<()>> + Send;
     fn dtmf(&self, digit: char) -> impl Future<Output = Result<()>> + Send;
@@ -136,6 +138,14 @@ impl CallIo for LocalCall {
         let started = std::time::Instant::now();
         let text = crate::aliyun_asr::transcribe(audio, &self.config.ffmpeg_exe, priority).await?;
         log::info!("[Voice {}] Aliyun recognition took {} ms for {} bytes: {:?}",
+            self.modem.com_port, started.elapsed().as_millis(), audio.len(), text);
+        Ok(crate::transcribe::normalize_voice_brand(&text))
+    }
+
+    async fn transcribe_wav(&self, audio: &[u8]) -> Result<String> {
+        let started = std::time::Instant::now();
+        let text = crate::aliyun_asr::transcribe_wav(audio, &self.config.ffmpeg_exe, crate::aliyun_asr::Priority::Urgent).await?;
+        log::info!("[Voice {}] Aliyun WAV recognition took {} ms for {} bytes: {:?}",
             self.modem.com_port, started.elapsed().as_millis(), audio.len(), text);
         Ok(crate::transcribe::normalize_voice_brand(&text))
     }
@@ -552,7 +562,22 @@ async fn run(
                     }
                     otp
                 }
-                Err(error) if ended => return Err(error),
+                Err(error) if ended => {
+                    let again = if error.to_string().contains("disagree") {
+                        survives_hangup(io.transcribe_wav(&code_audio), cancel, deadline).await.ok()
+                    } else {
+                        None
+                    };
+                    let settled = again.as_deref()
+                        .and_then(|again| crate::transcribe::settle_disagreement(&code_text, again, settings.otp_length));
+                    if let Some(again) = &again {
+                        mark(progress, answered, format_args!("readings disagree; recognised again as WAV: {:?} -> {:?}", again, settled));
+                    }
+                    match settled {
+                        Some(otp) => otp,
+                        None => return Err(error),
+                    }
+                }
                 Err(error) => {
                     // UK: an English sentence over the first Chinese reading left no clear code;
                     // the IVR repeats the code about every 4 s, so the next reading is read alone.
@@ -1017,6 +1042,7 @@ mod tests {
         }
         async fn delete(&self, filename: &str) { self.note(format!("delete:{filename}")); }
         async fn transcribe(&self, _audio: &[u8], _priority: crate::aliyun_asr::Priority) -> Result<String> { self.note("transcribe".into()); self.transcripts.lock().unwrap().pop_front().context("missing fake transcript") }
+        async fn transcribe_wav(&self, _audio: &[u8]) -> Result<String> { self.note("transcribe_wav".into()); self.transcripts.lock().unwrap().pop_front().context("missing fake transcript") }
         async fn save_audio(&self, _audio: &[u8], _prompt: bool) -> Result<()> { Ok(()) }
         async fn progress(&self, _progress: &VoiceOtpProgress) -> Result<()> { Ok(()) }
         async fn dtmf(&self, digit: char) -> Result<()> {

@@ -217,6 +217,15 @@ async fn wait_for_urgent(max_wait: Duration) {
 
 /// Recognise a short (<60 s) recording with the Aliyun 一句话识别 RESTful API.
 pub(crate) async fn transcribe(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority) -> Result<String> {
+    transcribe_as(amr_bytes, ffmpeg_exe, priority, false).await
+}
+
+/// The same recognition from lossless WAV instead of Opus, for a second opinion on a recording.
+pub(crate) async fn transcribe_wav(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority) -> Result<String> {
+    transcribe_as(amr_bytes, ffmpeg_exe, priority, true).await
+}
+
+async fn transcribe_as(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority, wav: bool) -> Result<String> {
     let _urgent = match priority {
         Priority::Urgent => Some(UrgentGuard::enter()),
         Priority::Background => {
@@ -229,10 +238,15 @@ pub(crate) async fn transcribe(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Pri
         bail!("Aliyun ASR is not configured (AppKey and token or AccessKey required)");
     }
     let started = std::time::Instant::now();
-    let (audio, format) = match crate::transcribe::convert_to_opus(amr_bytes, ffmpeg_exe, settings.sample_rate).await {
+    let opus = if wav { Err(anyhow::anyhow!("WAV requested")) } else {
+        crate::transcribe::convert_to_opus(amr_bytes, ffmpeg_exe, settings.sample_rate).await
+    };
+    let (audio, format) = match opus {
         Ok(audio) => (audio, "opus"),
         Err(error) => {
-            log::warn!("Opus conversion failed, sending WAV instead: {:#}", error);
+            if !wav {
+                log::warn!("Opus conversion failed, sending WAV instead: {:#}", error);
+            }
             (crate::transcribe::convert_to_wav(amr_bytes, ffmpeg_exe, settings.sample_rate).await?, "wav")
         }
     };

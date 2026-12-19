@@ -176,7 +176,8 @@ pub struct ApplyUpdateArgs {
 }
 
 pub fn apply_windows_update(args: &ApplyUpdateArgs) -> Result<()> {
-    apply_windows_update_with_timeouts(args, Duration::from_secs(30), Duration::from_secs(30))
+    // The first start of a build that encrypts the database rewrites it before it can answer.
+    apply_windows_update_with_timeouts(args, Duration::from_secs(30), Duration::from_secs(120))
 }
 
 fn retry_until<T, F>(timeout: Duration, interval: Duration, mut op: F) -> Result<T>
@@ -332,11 +333,27 @@ fn verify_windows_asset(manifest: &SignedManifest, bytes: &[u8]) -> Result<()> {
 }
 
 async fn snapshot_database(pool: &sqlx::SqlitePool, destination: &Path) -> Result<()> {
+    snapshot_database_with_key(pool, destination, crate::db::database_key()).await
+}
+
+/// The copy of an encrypted database is encrypted with the same key.
+async fn snapshot_database_with_key(pool: &sqlx::SqlitePool, destination: &Path, key: Option<&str>) -> Result<()> {
     if destination.exists() {
         return Err(anyhow!("database backup already exists"));
     }
     let path = destination.to_str().context("database backup path is not valid Unicode")?;
-    sqlx::query("VACUUM INTO ?").bind(path).execute(pool).await.context("failed to snapshot database")?;
+    match key {
+        Some(key) => {
+            let mut conn = pool.acquire().await?;
+            sqlx::query("ATTACH DATABASE ?1 AS snapshot KEY ?2").bind(path).bind(key).execute(&mut *conn).await?;
+            let exported = sqlx::query("SELECT sqlcipher_export('snapshot')").execute(&mut *conn).await;
+            sqlx::query("DETACH DATABASE snapshot").execute(&mut *conn).await?;
+            exported.context("failed to snapshot database")?;
+        }
+        None => {
+            sqlx::query("VACUUM INTO ?").bind(path).execute(pool).await.context("failed to snapshot database")?;
+        }
+    }
     Ok(())
 }
 
@@ -491,6 +508,38 @@ mod signed_release_tests {
         assert_eq!(values, vec!["before"]);
         saved.close().await;
         pool.close().await;
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_database_snapshot_needs_the_key() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        let root = std::env::temp_dir().join(format!("sms-gateway-db-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("database.db");
+        let backup = root.join("backup.db");
+        let keyed = |path: &Path| SqliteConnectOptions::new().filename(path).create_if_missing(true).pragma("key", "'k1'");
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(keyed(&source)).await.unwrap();
+        sqlx::query("CREATE TABLE sample (value TEXT)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sample VALUES ('secret')").execute(&pool).await.unwrap();
+        snapshot_database_with_key(&pool, &backup, Some("k1")).await.unwrap();
+        pool.close().await;
+        assert_ne!(&fs::read(&backup).unwrap()[..16], b"SQLite format 3\0");
+        let saved = SqlitePoolOptions::new().max_connections(1).connect_with(keyed(&backup)).await.unwrap();
+        let values: Vec<String> = sqlx::query_scalar("SELECT value FROM sample").fetch_all(&saved).await.unwrap();
+        assert_eq!(values, vec!["secret"]);
+        saved.close().await;
+        let plain = SqlitePoolOptions::new().max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&backup)).await;
+        let readable = match plain {
+            Ok(plain) => {
+                let readable = sqlx::query("SELECT count(*) FROM sqlite_master").fetch_one(&plain).await.is_ok();
+                plain.close().await;
+                readable
+            }
+            Err(_) => false,
+        };
+        assert!(!readable);
         fs::remove_dir_all(root).unwrap();
     }
 

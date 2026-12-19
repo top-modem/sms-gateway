@@ -36,6 +36,8 @@ tokio-serial = "5.4"
 serialport = "4.5"
 toml = "0.8"
 sqlx = { version = "0.8", features = ["runtime-tokio", "chrono", "sqlite"] }
+# SQLCipher in place of plain SQLite, so the database file is encrypted.
+libsqlite3-sys = { version = "0.30", features = ["bundled-sqlcipher-vendored-openssl"] }
 structopt = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 axum = { version = "0.8", features = ["multipart"] }

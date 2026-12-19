@@ -84,6 +84,17 @@ if not defined SMS_GATEWAY_UPDATE_PUBLIC_KEY (
   echo WARNING: No update public key configured. This build cannot verify automatic updates.
 )
 
+rem Database encryption key: kept outside the public repository.
+if not defined SMS_GATEWAY_DB_KEY if exist "%USERPROFILE%\.sms-gateway\signing\db-key.txt" (
+  set /p "SMS_GATEWAY_DB_KEY=" < "%USERPROFILE%\.sms-gateway\signing\db-key.txt"
+)
+if not defined SMS_GATEWAY_DB_KEY (
+  echo Missing database key: put it in %USERPROFILE%\.sms-gateway\signing\db-key.txt
+  exit /b 1
+)
+rem SQLCipher builds its own OpenSSL, which needs a Windows Perl (Git's MSYS perl does not work).
+if exist "%USERPROFILE%\tools\strawberry-perl\perl\bin\perl.exe" set "PATH=%USERPROFILE%\tools\strawberry-perl\perl\bin;%PATH%"
+
 set "SMS_GATEWAY_UPDATE_VERSION="
 for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "$t = Get-Content -Raw -LiteralPath '%ROOT%\Cargo.toml'; if ($t -match '(?m)^version\s*=\s*.(\d+\.\d+)\.') { $Matches[1] + '.' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }"`) do set "SMS_GATEWAY_UPDATE_VERSION=%%V"
 powershell -NoProfile -Command "if ('%SMS_GATEWAY_UPDATE_VERSION%' -notmatch '^\d+\.\d+\.\d+$') { exit 1 }"

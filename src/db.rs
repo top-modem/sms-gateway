@@ -2,7 +2,6 @@
 use anyhow::Result;
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
-use sqlx::migrate::MigrateDatabase;
 use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
 use sqlx::Row;
 use sqlx::{migrate, Sqlite, Transaction};
@@ -3511,6 +3510,29 @@ async fn upsert_port_machine_type_in_pool(
 mod hardware_type_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn plain_database_is_encrypted_in_place() {
+        let root = std::env::temp_dir().join(format!("sms-gateway-encrypt-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("data.db");
+        let plain = SqlitePoolOptions::new().max_connections(1)
+            .connect_with(connect_options(&path, None).create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)).await.unwrap();
+        sqlx::query("CREATE TABLE sample (value TEXT)").execute(&plain).await.unwrap();
+        sqlx::query("INSERT INTO sample VALUES ('secret')").execute(&plain).await.unwrap();
+        plain.close().await;
+        assert!(is_plain_database(&path));
+
+        encrypt_plain_database(&path, "k'1").await.unwrap();
+        assert!(!is_plain_database(&path));
+        assert!(!std::fs::read(&path).unwrap().windows(6).any(|window| window == b"secret"));
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(connect_options(&path, Some("k'1"))).await.unwrap();
+        let values: Vec<String> = sqlx::query_scalar("SELECT value FROM sample").fetch_all(&pool).await.unwrap();
+        assert_eq!(values, vec!["secret"]);
+        pool.close().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn bare_codes_never_count_for_self_naming_services() {
         for name in ["whatsapp（WS/WA）", "OpenAI / ChatGpt", "Telegram/TG（飞机）"] {
@@ -4097,36 +4119,23 @@ pub async fn get_all_esim_profiles() -> Result<Vec<EsimProfileRow>> {
 }
 
 pub async fn db_init() -> Result<()> {
-    #[cfg(debug_assertions)]
-    let db_path = "sqlite://./data/data.db";
-    #[cfg(all(not(debug_assertions), target_os = "windows"))]
-    let db_path = "sqlite://./data/data.db";
-    #[cfg(not(debug_assertions))]
-    #[cfg(not(target_os = "windows"))]
-    let db_path = "sqlite:///var/lib/sms-gateway/data.db";
+    #[cfg(any(debug_assertions, target_os = "windows"))]
+    std::fs::create_dir_all("./data")?;
+    #[cfg(all(not(debug_assertions), not(target_os = "windows")))]
+    std::fs::create_dir_all("/var/lib/sms-gateway")?;
 
-    // Ensure directory exists before creating database
-    #[cfg(debug_assertions)]
-    {
-        std::fs::create_dir_all("./data")?;
+    let path = database_file_path();
+    if let Some(key) = database_key() {
+        if is_plain_database(&path) {
+            let started = std::time::Instant::now();
+            encrypt_plain_database(&path, key).await?;
+            log::info!("Database encrypted in {} ms", started.elapsed().as_millis());
+        }
     }
-    #[cfg(all(not(debug_assertions), target_os = "windows"))]
-    {
-        std::fs::create_dir_all("./data")?;
-    }
-    #[cfg(not(debug_assertions))]
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::fs::create_dir_all("/var/lib/sms-gateway")?;
-    }
-
-    if !sqlx::Sqlite::database_exists(db_path).await? {
-        sqlx::Sqlite::create_database(db_path).await?;
-    };
 
     let pool = SqlitePoolOptions::new()
         .max_connections(10)
-        .connect(db_path)
+        .connect_with(connect_options(&path, database_key()).create_if_missing(true))
         .await?;
 
     // Enable WAL mode for concurrent reads + writes, set busy timeout to 5s
@@ -4173,6 +4182,60 @@ pub fn database_file_path() -> std::path::PathBuf {
     {
         std::path::PathBuf::from("/var/lib/sms-gateway/data.db")
     }
+}
+
+/// SQLCipher key compiled in from SMS_GATEWAY_DB_KEY (kept out of the public repository);
+/// a build without it keeps a plain database.
+pub(crate) fn database_key() -> Option<&'static str> {
+    option_env!("SMS_GATEWAY_DB_KEY").map(str::trim).filter(|key| !key.is_empty())
+}
+
+fn connect_options(path: &std::path::Path, key: Option<&str>) -> sqlx::sqlite::SqliteConnectOptions {
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(path);
+    match key {
+        Some(key) => options.pragma("key", format!("'{}'", key.replace('\'', "''"))),
+        None => options,
+    }
+}
+
+/// An unencrypted SQLite file starts with this header; an SQLCipher file starts with random salt.
+fn is_plain_database(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 16];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut header)).is_ok() && &header == b"SQLite format 3\0"
+}
+
+/// Rewrites a plain database as an encrypted one in place; the plain file and its WAL are removed.
+async fn encrypt_plain_database(path: &std::path::Path, key: &str) -> Result<()> {
+    let encrypted = path.with_extension("db.encrypting");
+    if encrypted.exists() {
+        std::fs::remove_file(&encrypted)?;
+    }
+    let encrypted_str = encrypted.to_str().ok_or_else(|| anyhow::anyhow!("database path is not valid Unicode"))?;
+    // ATTACH creates the encrypted file only on a connection allowed to create files.
+    let plain = SqlitePoolOptions::new().max_connections(1).connect_with(connect_options(path, None).create_if_missing(true)).await?;
+    {
+        let mut conn = plain.acquire().await?;
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut *conn).await?;
+        sqlx::query("ATTACH DATABASE ?1 AS encrypted KEY ?2").bind(encrypted_str).bind(key).execute(&mut *conn).await?;
+        sqlx::query("SELECT sqlcipher_export('encrypted')").execute(&mut *conn).await?;
+        sqlx::query("DETACH DATABASE encrypted").execute(&mut *conn).await?;
+    }
+    plain.close().await;
+
+    let check = SqlitePoolOptions::new().max_connections(1).connect_with(connect_options(&encrypted, Some(key))).await?;
+    let tables: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master").fetch_one(&check).await?;
+    check.close().await;
+    if tables == 0 {
+        anyhow::bail!("encrypted copy of the database is empty");
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+    }
+    std::fs::rename(&encrypted, path)?;
+    Ok(())
 }
 
 pub async fn close_pool() {

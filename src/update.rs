@@ -49,9 +49,9 @@ static UPDATE_STATUS: LazyLock<RwLock<UpdateStatus>> = LazyLock::new(|| {
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 /// The panel port, bound before the startup update check; the API server takes it over.
-static PREBOUND_LISTENER: std::sync::Mutex<Option<std::net::TcpListener>> = std::sync::Mutex::new(None);
+static PREBOUND_LISTENER: std::sync::Mutex<Option<tokio::net::TcpListener>> = std::sync::Mutex::new(None);
 
-pub(crate) fn take_prebound_listener() -> Option<std::net::TcpListener> {
+pub(crate) fn take_prebound_listener() -> Option<tokio::net::TcpListener> {
     PREBOUND_LISTENER.lock().ok()?.take()
 }
 
@@ -70,18 +70,33 @@ const CHECKING_PAGE: &str = r#"<!doctype html><html lang="zh"><head><meta charse
 <script>async function poll(){try{const r=await fetch('/',{cache:'no-store'});if(!r.headers.get('x-startup')){location.reload();return}}catch(e){}setTimeout(poll,1000)}setTimeout(poll,1000)</script>
 </body></html>"#;
 
-async fn serve_checking_page(listener: tokio::net::TcpListener, stop: tokio::sync::oneshot::Receiver<()>) {
-    let app = axum::Router::new().fallback(|| async {
-        (
-            [
-                (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (axum::http::header::CACHE_CONTROL, "no-store"),
-                (axum::http::HeaderName::from_static("x-startup"), "checking"),
-            ],
-            CHECKING_PAGE,
-        )
-    });
-    let _ = axum::serve(listener, app).with_graceful_shutdown(async { let _ = stop.await; }).await;
+/// Answers every connection with the checking page until stopped, then hands the listener back.
+/// One listener throughout: a second handle to the socket never saw new connections on Windows
+/// (local test 12-20: the tab hung on "Loading...").
+async fn serve_checking_page(listener: tokio::net::TcpListener, mut stop: tokio::sync::oneshot::Receiver<()>) -> tokio::net::TcpListener {
+    loop {
+        tokio::select! {
+            _ = &mut stop => return listener,
+            accepted = listener.accept() => {
+                if let Ok((stream, _)) = accepted {
+                    tokio::spawn(answer_checking_page(stream));
+                }
+            }
+        }
+    }
+}
+
+async fn answer_checking_page(mut stream: tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut request = [0u8; 4096];
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut request)).await;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Startup: checking\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        CHECKING_PAGE.len(),
+        CHECKING_PAGE
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
 }
 
 pub fn current_status() -> UpdateStatus {
@@ -548,6 +563,30 @@ mod signed_release_tests {
     }
 
     #[tokio::test]
+    async fn checking_page_hands_its_listener_to_the_real_server() {
+        async fn get(address: std::net::SocketAddr) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await.unwrap().unwrap();
+            String::from_utf8_lossy(&response).into_owned()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let page = tokio::spawn(serve_checking_page(listener, stopped));
+        let first = get(address).await;
+        assert!(first.contains("X-Startup: checking") && first.contains("正在检查更新"), "{first}");
+        stop.send(()).unwrap();
+        let listener = page.await.unwrap();
+        let app = axum::Router::new().fallback(|| async { "panel" });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let second = get(address).await;
+        assert!(second.ends_with("panel") && !second.contains("X-Startup"), "{second}");
+    }
+
+    #[tokio::test]
     async fn encrypted_database_snapshot_needs_the_key() {
         use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
         let root = std::env::temp_dir().join(format!("sms-gateway-db-test-{}", uuid::Uuid::new_v4()));
@@ -862,18 +901,10 @@ pub(crate) async fn update_at_startup(server_address: &str, launch_args: Vec<Str
         return;
     }
     // UK 12-20: the browser opened before the panel listened and showed ERR_CONNECTION_REFUSED.
-    let page = match std::net::TcpListener::bind(server_address) {
+    let page = match tokio::net::TcpListener::bind(server_address).await {
         Ok(listener) => {
-            let page = listener.set_nonblocking(true).and_then(|()| listener.try_clone())
-                .and_then(tokio::net::TcpListener::from_std)
-                .map(|clone| {
-                    let (stop, stopped) = tokio::sync::oneshot::channel();
-                    (stop, tokio::spawn(serve_checking_page(clone, stopped)))
-                });
-            if let Ok(mut slot) = PREBOUND_LISTENER.lock() {
-                *slot = Some(listener);
-            }
-            page.ok()
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            Some((stop, tokio::spawn(serve_checking_page(listener, stopped))))
         }
         // Another instance holds the port: the API bind reports it; do not update under it.
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
@@ -902,7 +933,11 @@ pub(crate) async fn update_at_startup(server_address: &str, launch_args: Vec<Str
     }
     if let Some((stop, task)) = page {
         let _ = stop.send(());
-        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        if let Ok(listener) = task.await {
+            if let Ok(mut slot) = PREBOUND_LISTENER.lock() {
+                *slot = Some(listener);
+            }
+        }
     }
     UPDATE_IN_PROGRESS.store(false, AtomicOrdering::SeqCst);
 }

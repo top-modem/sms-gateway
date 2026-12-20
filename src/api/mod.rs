@@ -460,7 +460,7 @@ pub async fn run_api(
 
     // The startup update check already bound the port to show its progress page.
     let listener = match crate::update::take_prebound_listener() {
-        Some(listener) => tokio::net::TcpListener::from_std(listener)?,
+        Some(listener) => listener,
         None => tokio::net::TcpListener::bind(format!("{}:{}", server_host, server_port)).await?,
     };
     debug!("listening on {}", listener.local_addr()?);

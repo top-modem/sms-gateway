@@ -5,15 +5,37 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 const SETTING_KEY: &str = "aliyun_asr_settings";
-const REGIONS: [&str; 4] = ["cn-shanghai", "cn-beijing", "cn-shenzhen", "ap-southeast-1"];
+/// Shenzhen first; Shanghai and Beijing stand in while it is slow or failing.
+const REGIONS: [&str; 3] = ["cn-shenzhen", "cn-shanghai", "cn-beijing"];
+/// A recognition slower than this (or failed) pauses its region for `SLOW_REGION_PAUSE`.
+const SLOW_RECOGNITION: Duration = Duration::from_secs(4);
+const SLOW_REGION_PAUSE: Duration = Duration::from_secs(600);
+static REGION_PAUSED_UNTIL: std::sync::Mutex<[Option<std::time::Instant>; 3]> = std::sync::Mutex::new([None; 3]);
 
-/// CreateToken endpoint, API version and RegionId: mainland regions share Shanghai; Singapore is separate.
-fn token_service(region: &str) -> (&'static str, &'static str, &'static str) {
-    if region == "ap-southeast-1" {
-        ("https://nlsmeta.ap-southeast-1.aliyuncs.com/", "2019-07-17", "ap-southeast-1")
-    } else {
-        ("https://nls-meta.cn-shanghai.aliyuncs.com/", "2019-02-28", "cn-shanghai")
+/// Regions to use now: the unpaused ones in preference order, then the paused ones.
+fn region_order() -> [&'static str; 3] {
+    let now = std::time::Instant::now();
+    let paused = REGION_PAUSED_UNTIL.lock().map(|until| until.map(|at| at.is_some_and(|at| at > now))).unwrap_or([false; 3]);
+    let mut order = REGIONS;
+    order.sort_by_key(|region| REGIONS.iter().position(|r| r == region).map(|index| paused[index]).unwrap_or(true));
+    order
+}
+
+fn pause_region(region: &str, reason: &str) {
+    let Some(index) = REGIONS.iter().position(|r| *r == region) else { return };
+    let Ok(mut until) = REGION_PAUSED_UNTIL.lock() else { return };
+    let now = std::time::Instant::now();
+    if until[index].is_some_and(|at| at > now) {
+        return;
     }
+    until[index] = Some(now + SLOW_REGION_PAUSE);
+    drop(until);
+    log::warn!("Aliyun {} {}; using {} for the next {} min", region, reason, region_order()[0], SLOW_REGION_PAUSE.as_secs() / 60);
+}
+
+/// CreateToken endpoint, API version and RegionId: one token serves every mainland region.
+fn token_service() -> (&'static str, &'static str, &'static str) {
+    ("https://nls-meta.cn-shanghai.aliyuncs.com/", "2019-02-28", "cn-shanghai")
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -61,7 +83,7 @@ impl AliyunAsrSettings {
             Some(value) => serde_json::from_str(&value).context("Invalid saved Aliyun ASR settings")?,
             None => Self::default(),
         };
-        if settings.region.is_empty() { settings.region = REGIONS[0].into(); }
+        if !REGIONS.contains(&settings.region.as_str()) { settings.region = REGIONS[0].into(); }
         if settings.sample_rate == 0 { settings.sample_rate = 16000; }
         Ok(settings)
     }
@@ -72,11 +94,12 @@ impl AliyunAsrSettings {
     }
 
     pub fn public(&self) -> AliyunAsrPublic {
+        // The panel shows only whether recognition is configured, never the credentials.
         AliyunAsrPublic {
-            app_key: self.app_key.clone(),
-            region: self.region.clone(),
+            app_key: String::new(),
+            region: region_order()[0].to_string(),
             sample_rate: self.sample_rate,
-            access_key_id: self.access_key_id.clone(),
+            access_key_id: String::new(),
             has_token: !self.token.is_empty(),
             has_access_key_secret: !self.access_key_secret.is_empty(),
             ready: self.ready(),
@@ -93,7 +116,7 @@ impl AliyunAsrSettings {
             Ok(value.to_string())
         };
         if !REGIONS.contains(&update.region.as_str()) {
-            bail!("Region must be cn-shanghai, cn-beijing, cn-shenzhen or ap-southeast-1");
+            bail!("Region must be cn-shenzhen, cn-shanghai or cn-beijing");
         }
         if !matches!(update.sample_rate, 8000 | 16000) {
             bail!("Sample rate must be 8000 or 16000");
@@ -151,7 +174,7 @@ async fn access_token(settings: &AliyunAsrSettings) -> Result<String> {
     if let Some((token, expires)) = cache.as_ref() {
         if *expires - 300 > now { return Ok(token.clone()); }
     }
-    let (endpoint, version, region_id) = token_service(&settings.region);
+    let (endpoint, version, region_id) = token_service();
     let params: std::collections::BTreeMap<&str, String> = [
         ("AccessKeyId", settings.access_key_id.clone()),
         ("Action", "CreateToken".into()),
@@ -279,9 +302,7 @@ async fn ensure_vocabulary() {
     let Ok(mut last_failure) = LAST_FAILURE.try_lock() else { return };
     if last_failure.is_some_and(|at| at.elapsed() < Duration::from_secs(600)) { return; }
     let Ok(mut settings) = AliyunAsrSettings::load().await else { return };
-    if !settings.vocabulary_id.is_empty() || settings.access_key_id.is_empty()
-        || settings.access_key_secret.is_empty() || settings.region == "ap-southeast-1"
-    {
+    if !settings.vocabulary_id.is_empty() || settings.access_key_id.is_empty() || settings.access_key_secret.is_empty() {
         return;
     }
     match find_or_create_vocabulary(&settings).await {
@@ -365,17 +386,32 @@ async fn vocabulary_call(settings: &AliyunAsrSettings, action: &str, extra: &[(&
 const URGENT_HEDGE_AFTER: Duration = Duration::from_secs(3);
 
 async fn recognize_hedged(settings: &AliyunAsrSettings, audio: &[u8], format: &str, vocabulary: Option<&str>, priority: Priority) -> Result<String> {
-    let first = recognize_format(settings, audio.to_vec(), format, vocabulary);
+    let [primary, backup, _] = region_order();
+    let started = std::time::Instant::now();
+    let first = recognize_format(settings, primary, audio.to_vec(), format, vocabulary);
     if priority != Priority::Urgent {
-        return first.await;
+        let result = first.await;
+        if result.is_err() {
+            pause_region(primary, "failed");
+        } else if started.elapsed() > SLOW_RECOGNITION {
+            pause_region(primary, &format!("took {} ms", started.elapsed().as_millis()));
+        }
+        return result;
     }
     tokio::pin!(first);
     tokio::select! {
-        result = &mut first => return result,
+        result = &mut first => {
+            if result.is_ok() {
+                return result;
+            }
+            pause_region(primary, "failed");
+            return recognize_format(settings, backup, audio.to_vec(), format, vocabulary).await;
+        }
         _ = tokio::time::sleep(URGENT_HEDGE_AFTER) => {}
     }
-    log::info!("Aliyun recognition still running after {} ms; sending a second request", URGENT_HEDGE_AFTER.as_millis());
-    let second = recognize_format(settings, audio.to_vec(), format, vocabulary);
+    pause_region(primary, &format!("still running after {} ms", URGENT_HEDGE_AFTER.as_millis()));
+    log::info!("Aliyun recognition in {} still running after {} ms; sending a second request to {}", primary, URGENT_HEDGE_AFTER.as_millis(), backup);
+    let second = recognize_format(settings, backup, audio.to_vec(), format, vocabulary);
     tokio::pin!(second);
     let (result, first_won) = tokio::select! {
         result = &mut first => (result, true),
@@ -391,14 +427,14 @@ async fn recognize_hedged(settings: &AliyunAsrSettings, audio: &[u8], format: &s
 }
 
 pub(crate) async fn recognize(settings: &AliyunAsrSettings, wav: Vec<u8>) -> Result<String> {
-    recognize_format(settings, wav, "wav", None).await
+    recognize_format(settings, region_order()[0], wav, "wav", None).await
 }
 
-async fn recognize_format(settings: &AliyunAsrSettings, audio: Vec<u8>, format: &str, vocabulary: Option<&str>) -> Result<String> {
+async fn recognize_format(settings: &AliyunAsrSettings, region: &str, audio: Vec<u8>, format: &str, vocabulary: Option<&str>) -> Result<String> {
     let token = access_token(settings).await?;
     let mut url = format!(
         "https://nls-gateway-{}.aliyuncs.com/stream/v1/asr?appkey={}&format={}&sample_rate={}&enable_punctuation_prediction=true&enable_inverse_text_normalization=true",
-        settings.region, urlencoding::encode(&settings.app_key), format, settings.sample_rate);
+        region, urlencoding::encode(&settings.app_key), format, settings.sample_rate);
     if let Some(id) = vocabulary {
         url.push_str(&format!("&vocabulary_id={}", urlencoding::encode(id)));
     }
@@ -430,7 +466,7 @@ async fn recognize_format(settings: &AliyunAsrSettings, audio: Vec<u8>, format: 
         let message = body.get("message").and_then(|v| v.as_str()).unwrap_or("").replace(token.as_str(), "***");
         bail!("Aliyun ASR error {} (task_id {}): {}", status, task_id, message);
     }
-    log::debug!("Aliyun ASR ok: region={} task_id={} attempts={}", settings.region, task_id, attempt);
+    log::debug!("Aliyun ASR ok: region={} task_id={} attempts={}", region, task_id, attempt);
     Ok(body.get("result").and_then(|v| v.as_str()).unwrap_or("").trim().to_string())
 }
 
@@ -466,17 +502,12 @@ mod tests {
     }
 
     #[test]
-    fn singapore_token_request_matches_international_documented_signature() {
-        let (endpoint, version, region_id) = token_service("ap-southeast-1");
-        assert_eq!(endpoint, "https://nlsmeta.ap-southeast-1.aliyuncs.com/");
-        let params: std::collections::BTreeMap<&str, String> = [
-            ("AccessKeyId", "my_access_key_id"), ("Action", "CreateToken"), ("Format", "JSON"),
-            ("RegionId", region_id), ("SignatureMethod", "HMAC-SHA1"),
-            ("SignatureNonce", "b924c8c3-6d03-4c5d-ad36-d984d3116788"), ("SignatureVersion", "1.0"),
-            ("Timestamp", "2019-04-18T08:32:31Z"), ("Version", version),
-        ].into_iter().map(|(k, v)| (k, v.to_string())).collect();
-        assert_eq!(pop_signature("my_access_key_secret", &canonical_query(&params)), "4TdrOuLHXJU+5C6s927Wkq2h+wc=");
-        assert_eq!(token_service("cn-beijing").2, "cn-shanghai");
+    fn shenzhen_first_and_a_paused_region_moves_last() {
+        assert_eq!(region_order(), ["cn-shenzhen", "cn-shanghai", "cn-beijing"]);
+        pause_region("cn-shenzhen", "test");
+        assert_eq!(region_order(), ["cn-shanghai", "cn-beijing", "cn-shenzhen"]);
+        *REGION_PAUSED_UNTIL.lock().unwrap() = [None; 3];
+        assert_eq!(token_service().2, "cn-shanghai");
     }
 
     #[test]

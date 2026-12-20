@@ -2282,6 +2282,12 @@ impl Modem {
                                                     log::info!("[{}] Phone {} items {:?}; SMS matched item {:?}",
                                                         sim_id, phone_num, candidates, preferred_item_id);
                                                 }
+                                                if let Some(item_id) = preferred_item_id.as_deref() {
+                                                    if crate::db::sms_not_for_item(platform, item_id, &sms.message).await {
+                                                        log::info!("[{}] SMS {:?} does not name item {} on {}; not uploaded there", sim_id, sms.message, item_id, platform);
+                                                        continue;
+                                                    }
+                                                }
 
                                                 let upload_content = match preferred_item_id.as_deref() {
                                                     // A prefix would make the platform book e.g. a Ticketmaster code as Instagram.

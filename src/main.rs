@@ -744,7 +744,8 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                 Ok(Some(sms)) if crate::phone_number::is_operator_notice_sms(&sms.message) => {
                                     mark_task_processed = false;
                                 }
-                                Ok(Some(sms)) if db::message_names_other_item(tag, std::slice::from_ref(&item_id), &sms.message).await.unwrap_or(false) => {
+                                Ok(Some(sms)) if db::message_names_other_item(tag, std::slice::from_ref(&item_id), &sms.message).await.unwrap_or(false)
+                                    || db::sms_not_for_item(tag, &item_id, &sms.message).await => {
                                     // The latest SMS is for another service (e.g. an earlier Telegram order);
                                     // uploading it under this item would hand the code to the wrong order.
                                     mark_task_processed = false;
@@ -898,7 +899,7 @@ async fn firefox_poll_worker(modem_manager: ModemManagerRef) {
                                             if let Some(arr) = data.as_array() {
                                                 for result_item in arr {
                                                     if let Some(content) = result_item.get("Phone_SmsContent").and_then(|v| v.as_str()) {
-                                                        if !content.is_empty() {
+                                                        if !content.is_empty() && !db::sms_not_for_item(tag, &item_id, content).await {
                                                             let upload_content = db::build_upload_sms_content(tag, &item_id, content)
                                                                 .await
                                                                 .unwrap_or_else(|e| {

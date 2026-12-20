@@ -1906,6 +1906,15 @@ pub fn flash_call_content_for(platform: &str, stored: &str) -> String {
     format!("{}[{}]:{}", FLASH_CALL_SMS_PREFIX, spoken, digits)
 }
 
+/// Whether an SMS cannot be `item_id`'s code: the item's SMS always name it and this one does not.
+/// Uploading it at all (even unprefixed) let WorldCode book it (UK 12-20 COM51: Bilibili's "862583" as WhatsApp).
+pub async fn sms_not_for_item(platform: &str, item_id: &str, message: &str) -> bool {
+    if message.starts_with(FLASH_CALL_SMS_PREFIX) {
+        return false;
+    }
+    matches!(item_name(platform, item_id).await, Ok(Some(name)) if item_names_itself(&name) && !message_names_item(message, &name))
+}
+
 /// Build the SMS content to upload to the platform.
 /// If the raw message does not already contain the item name keyword,
 /// prefix it with `[Item_Name] ` so the platform accepts it.
@@ -4191,7 +4200,8 @@ pub(crate) fn database_key() -> Option<&'static str> {
 }
 
 fn connect_options(path: &std::path::Path, key: Option<&str>) -> sqlx::sqlite::SqliteConnectOptions {
-    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(path);
+    // Every page read past the default 2 MB cache is decrypted again (UK copy: 488 ms vs 25 ms per query set).
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(path).pragma("cache_size", "-32768");
     match key {
         Some(key) => options.pragma("key", format!("'{}'", key.replace('\'', "''"))),
         None => options,

@@ -224,6 +224,17 @@ async fn process_retry_queue() -> anyhow::Result<()> {
                 .flatten()
         };
 
+        if let Some(ref id) = item_id {
+            if db::sms_not_for_item(platform.id(), id, &item.message).await {
+                let reason = format!("SMS does not name item {}", id);
+                warn!("[Firefox Upload Retry] Item {} dropped: {}", item.id, reason);
+                if let Err(e) = FirefoxUploadRetryItem::mark_dead_letter(pool, &item.id, reason, None).await {
+                    error!("[Firefox Upload Retry] Failed to mark item {} as dead-letter: {}", item.id, e);
+                }
+                continue;
+            }
+        }
+
         let upload_content = match item_id {
             // UK: "[Instagram] Yahoo: …" was retried under an Instagram order.
             Some(ref id) if db::message_names_other_item(platform.id(), std::slice::from_ref(id), &item.message).await.unwrap_or(false) => item.message.clone(),

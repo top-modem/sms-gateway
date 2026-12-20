@@ -1417,13 +1417,12 @@ impl FirefoxBatchUpload {
         Ok(())
     }
 
-    /// Distinct (country_id, phone) uploaded to `platform` at or after `since` (UTC).
-    pub async fn numbers_since(platform: &str, since: &str) -> Result<Vec<(String, String)>> {
+    /// Every distinct (country_id, phone) ever uploaded to `platform`, most recent upload first.
+    pub async fn uploaded_numbers(platform: &str) -> Result<Vec<(String, String)>> {
         let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT country_id, phone_numbers FROM firefox_batch_uploads WHERE platform = ? AND created_at >= ?",
+            "SELECT country_id, phone_numbers FROM firefox_batch_uploads WHERE platform = ? ORDER BY created_at DESC, id DESC",
         )
         .bind(platform)
-        .bind(since)
         .fetch_all(get_pool()?)
         .await?;
         let mut seen = std::collections::HashSet::new();

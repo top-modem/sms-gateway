@@ -165,15 +165,77 @@ fn canonical_query(params: &std::collections::BTreeMap<&str, String>) -> String 
     params.iter().map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v))).collect::<Vec<_>>().join("&")
 }
 
+/// A token is refreshed this long before it expires, in the background, so no call waits for
+/// CreateToken (local test 12-20: 3.9-8.8 s, one reset; the panel test timed out at 5 s).
+const TOKEN_REFRESH_MARGIN: i64 = 3600;
+static TOKEN_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 async fn access_token(settings: &AliyunAsrSettings) -> Result<String> {
     if settings.access_key_id.is_empty() || settings.access_key_secret.is_empty() {
         return Ok(settings.token.clone());
     }
     let now = chrono::Utc::now().timestamp();
-    let mut cache = TOKEN_CACHE.lock().await;
-    if let Some((token, expires)) = cache.as_ref() {
-        if *expires - 300 > now { return Ok(token.clone()); }
+    if let Some((token, expires)) = TOKEN_CACHE.lock().await.clone() {
+        if expires - TOKEN_REFRESH_MARGIN > now {
+            return Ok(token);
+        }
+        if expires - 60 > now {
+            if !TOKEN_REFRESHING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let settings = settings.clone();
+                tokio::spawn(async move {
+                    let _ = refresh_token(&settings).await;
+                    TOKEN_REFRESHING.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            return Ok(token);
+        }
     }
+    refresh_token(settings).await
+}
+
+/// Keeps a fresh token ready from startup on.
+pub(crate) async fn keep_token_fresh() {
+    loop {
+        if let Ok(settings) = AliyunAsrSettings::load().await {
+            if settings.ready() {
+                if let Err(error) = access_token(&settings).await {
+                    log::warn!("Aliyun access token not available: {:#}", error);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(600)).await;
+    }
+}
+
+async fn refresh_token(settings: &AliyunAsrSettings) -> Result<String> {
+    let mut last_error = None;
+    for attempt in 1..=3 {
+        match create_token(settings).await {
+            Ok((token, expires)) => {
+                *TOKEN_CACHE.lock().await = Some((token.clone(), expires));
+                return Ok(token);
+            }
+            Err(error) => {
+                log::warn!("Aliyun CreateToken attempt {} failed: {:#}", attempt, error);
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Aliyun CreateToken failed")))
+}
+
+async fn create_token(settings: &AliyunAsrSettings) -> Result<(String, i64)> {
+    static TOKEN_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = match TOKEN_CLIENT.get() {
+        Some(client) => client.clone(),
+        None => {
+            let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(20))
+                .build()?;
+            TOKEN_CLIENT.get_or_init(|| client).clone()
+        }
+    };
     let (endpoint, version, region_id) = token_service();
     let params: std::collections::BTreeMap<&str, String> = [
         ("AccessKeyId", settings.access_key_id.clone()),
@@ -189,7 +251,7 @@ async fn access_token(settings: &AliyunAsrSettings) -> Result<String> {
     let query = canonical_query(&params);
     let url = format!("{}?{}&Signature={}",
         endpoint, query, urlencoding::encode(&pop_signature(&settings.access_key_secret, &query)));
-    let response = client()?.get(url).send().await.map_err(reqwest::Error::without_url)
+    let response = client.get(url).send().await.map_err(reqwest::Error::without_url)
         .context("Failed to request Aliyun access token")?;
     let status = response.status();
     let body: serde_json::Value = response.json().await.map_err(reqwest::Error::without_url)
@@ -200,8 +262,7 @@ async fn access_token(settings: &AliyunAsrSettings) -> Result<String> {
         bail!("Aliyun CreateToken failed (HTTP {}): {}", status,
             body.get("Code").and_then(|v| v.as_str()).unwrap_or("unknown error"));
     };
-    *cache = Some((token.to_string(), expires));
-    Ok(token.to_string())
+    Ok((token.to_string(), expires))
 }
 
 /// Prompt recognitions decide the key to press before the IVR hangs up (~15 s after answer);

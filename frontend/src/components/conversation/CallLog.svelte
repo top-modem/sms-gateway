@@ -18,10 +18,6 @@
   let selectedPorts = $state([]);
   let allPorts = $state([]);
   let portEnabled = $state(false);
-  let aliyun = $state({ ready: false });
-  let aliyunBusy = $state(false);
-  let aliyunMessage = $state('');
-  let aliyunError = $state('');
   let voiceReady = $state(false);
   let voiceBusy = $state(true);
   let voiceError = $state('');
@@ -93,25 +89,10 @@
       voiceSettings = response.data.settings;
       portEnabled = portsEnabled(voiceSettings, selectedPorts);
       voiceReady = response.data.ready === true;
-      aliyun = (await apiClient.getAliyunAsrSettings()).data;
     } catch (error) {
       voiceError = error?.data?.error ?? error?.message ?? $t('voice_error');
     } finally {
       voiceBusy = false;
-    }
-  }
-
-  async function testAliyun() {
-    aliyunBusy = true;
-    aliyunError = '';
-    aliyunMessage = '';
-    try {
-      await apiClient.testAliyunAsr();
-      aliyunMessage = $t('aliyun_test_ok');
-    } catch (error) {
-      aliyunError = error?.data?.error ?? error?.message ?? $t('voice_error');
-    } finally {
-      aliyunBusy = false;
     }
   }
 
@@ -301,29 +282,6 @@
     {#if voiceSaved}<p class="text-xs text-green-600 dark:text-green-400 mt-2" role="status">{$t('voice_saved')}</p>{/if}
     {#if voiceError}<p class="text-xs text-red-600 dark:text-red-400 mt-2 break-words" role="alert">{voiceError}</p>{/if}
   </form>
-
-  <div
-      role="group"
-      aria-label={$t('aliyun_title')}
-      class="px-4 py-3 border-b border-gray-200/70 dark:border-zinc-800 shrink-0"
-    >
-      <div class="flex items-center justify-between gap-3">
-        <div class="flex items-center gap-3 min-w-0 flex-wrap">
-          <h3 class="text-sm font-semibold text-gray-800 dark:text-gray-100">{$t('aliyun_title')}</h3>
-          <span class="text-xs {aliyun.ready ? 'text-green-600 dark:text-green-400' : 'text-amber-600 dark:text-amber-400'}">
-            {aliyun.ready ? $t('aliyun_ready') : $t('aliyun_not_ready')}
-          </span>
-        </div>
-        <div class="flex gap-2 shrink-0">
-          <button type="button" onclick={testAliyun} disabled={aliyunBusy || !aliyun.ready} aria-label={$t('aliyun_test')} title={$t('aliyun_test')}
-            class="w-9 h-9 rounded-md border border-gray-200 dark:border-zinc-700 text-gray-700 dark:text-gray-200 disabled:opacity-40 flex items-center justify-center">
-            <Icon icon={aliyunBusy ? 'carbon:renew' : 'carbon:connection-signal'} class="w-4 h-4" />
-          </button>
-        </div>
-      </div>
-      {#if aliyunMessage}<p class="text-xs text-green-600 dark:text-green-400 mt-2" role="status">{aliyunMessage}</p>{/if}
-      {#if aliyunError}<p class="text-xs text-red-600 dark:text-red-400 mt-2 break-words" role="alert">{aliyunError}</p>{/if}
-    </div>
 
   <!-- Make a call -->
   <div class="px-4 py-3 border-b border-gray-200/70 dark:border-zinc-800 shrink-0">

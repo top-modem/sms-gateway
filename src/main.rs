@@ -162,7 +162,8 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     if config.settings.auto_update.unwrap_or(true) {
         let launch_args: Vec<String> = std::env::args().skip(1).collect();
-        update::update_at_startup(launch_args).await;
+        let address = format!("{}:{}", config.settings.server_host, config.settings.server_port);
+        update::update_at_startup(&address, launch_args).await;
     } else {
         update::set_disabled();
     }
@@ -371,7 +372,10 @@ fn maybe_start_windows_tray() {
         }
     });
 
-    open_browser_with_fallback(&url);
+    // After an automatic update the tab opened by the first start reloads by itself.
+    if !update::launched_by_update_helper() {
+        open_browser_with_fallback(&url);
+    }
 }
 
 #[cfg(target_os = "windows")]

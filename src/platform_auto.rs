@@ -189,8 +189,7 @@ pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
     let mut skip_checks: HashMap<Platform, u32> = HashMap::new();
     let mut removal = RemovalState::default();
     let mut count_checks: HashMap<Platform, CountCheck> = HashMap::new();
-    let mut orphan_cleanup_pending = !COPIED_DATABASE.load(std::sync::atomic::Ordering::SeqCst)
-        && AppSetting::get(ORPHAN_CLEANUP_SETTING).await.ok().flatten().is_none();
+    let mut sweeps: HashMap<Platform, OrphanSweep> = HashMap::new();
     loop {
         tokio::time::sleep(CHECK_INTERVAL).await;
         if !crate::service_control::is_running() {
@@ -202,17 +201,16 @@ pub async fn auto_upload_worker(mm: Arc<ModemManager>) {
             continue;
         }
         let accounts = crate::platform::enabled_accounts().await;
-        if orphan_cleanup_pending && started.elapsed() >= UPLOAD_STARTUP_DELAY {
-            let mut done = true;
+        if started.elapsed() >= UPLOAD_STARTUP_DELAY && !COPIED_DATABASE.load(std::sync::atomic::Ordering::SeqCst) {
             for account in &accounts {
-                if let Err(error) = delete_orphaned_numbers(&mm, &client, account).await {
-                    log::warn!("[auto upload {}] cannot delete numbers left by earlier uploads: {:#}", account.platform.id(), error);
-                    done = false;
+                let sweep = sweeps.entry(account.platform).or_default();
+                if sweep.next_at.is_some_and(|at| at > std::time::Instant::now()) {
+                    continue;
                 }
-            }
-            if done {
-                orphan_cleanup_pending = false;
-                let _ = AppSetting::set(ORPHAN_CLEANUP_SETTING, Some("done")).await;
+                sweep.next_at = Some(std::time::Instant::now() + ORPHAN_SWEEP_INTERVAL);
+                if let Err(error) = delete_orphaned_numbers(&mm, &client, account, &mut sweep.deleted).await {
+                    log::warn!("[auto upload {}] cannot delete numbers left by earlier uploads: {:#}", account.platform.id(), error);
+                }
             }
         }
         for account in accounts {
@@ -470,34 +468,34 @@ pub async fn remove_numbers_on_exit() {
 /// numbers on the account (UK 12-17 16:07: both platforms lost all numbers of the running gateway).
 async fn remove_own_numbers(client: &reqwest::Client, account: &Account) {
     let tag = account.platform.id();
-    let (uploads, cards) = match (crate::db::platform_uploads(tag).await, SimCard::query_all().await) {
-        (Ok(uploads), Ok(cards)) => (uploads, cards),
-        (Err(error), _) | (_, Err(error)) => {
-            log::warn!("[auto upload {}] cannot list the uploaded numbers on exit: {:#}", tag, error);
-            return;
-        }
-    };
+    match tokio::time::timeout(Duration::from_secs(15), delete_own_numbers(client, account)).await {
+        Ok(Ok(0)) => {}
+        Ok(Ok(count)) => log::info!("[auto upload {}] removed {} number(s) from the platform on exit", tag, count),
+        Ok(Err(error)) => log::warn!("[auto upload {}] removing numbers on exit failed: {:#}", tag, error),
+        Err(_) => log::warn!("[auto upload {}] removing numbers on exit timed out", tag),
+    }
+}
+
+/// Deletes every number marked as uploaded to this platform with a per-number delete the platform
+/// confirms, then forgets the marks; returns how many were deleted.
+pub async fn delete_own_numbers(client: &reqwest::Client, account: &Account) -> anyhow::Result<usize> {
+    let tag = account.platform.id();
+    let uploads = crate::db::platform_uploads(tag).await?;
+    let cards = SimCard::query_all().await?;
     let numbers: Vec<(String, String)> = uploads.into_iter().filter_map(|(sim_id, country_id, _)| {
         let phone: String = cards.iter().find(|card| card.id == sim_id)?.phone_number.as_deref()?
             .chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
         (!phone.is_empty()).then_some((country_id, phone))
     }).collect();
-    if numbers.is_empty() {
-        return;
-    }
-    let entries: Vec<(&str, &str)> = numbers.iter().map(|(country_id, phone)| (country_id.as_str(), phone.as_str())).collect();
-    match tokio::time::timeout(Duration::from_secs(15), firefox_api::delete_phone_batch(client, account, &entries)).await {
-        Ok(Ok(results)) if results.iter().all(|result| result.code == "1") => {
-            log::info!("[auto upload {}] removed {} number(s) from the platform on exit", tag, entries.len());
-            if let Err(error) = crate::db::clear_sim_platform(tag, None, None).await {
-                log::warn!("[auto upload {}] cannot clear the upload marks: {}", tag, error);
-            }
+    if !numbers.is_empty() {
+        let entries: Vec<(&str, &str)> = numbers.iter().map(|(country_id, phone)| (country_id.as_str(), phone.as_str())).collect();
+        let results = firefox_api::delete_phone_batch(client, account, &entries).await?;
+        if let Some(rejected) = results.iter().find(|result| result.code != "1") {
+            anyhow::bail!("the platform refused to delete: {}", rejected.data.as_deref().unwrap_or("?"));
         }
-        Ok(Ok(results)) => log::warn!("[auto upload {}] platform refused to remove numbers on exit: {:?}",
-            tag, results.iter().find(|result| result.code != "1").and_then(|result| result.data.clone())),
-        Ok(Err(error)) => log::warn!("[auto upload {}] removing numbers on exit failed: {:#}", tag, error),
-        Err(_) => log::warn!("[auto upload {}] removing numbers on exit timed out", tag),
     }
+    crate::db::clear_sim_platform(tag, None, None).await?;
+    Ok(numbers.len())
 }
 
 const MACHINE_SETTING: &str = "platform_upload_machine";
@@ -589,13 +587,21 @@ async fn reupload_lost_numbers(mm: &ModemManager, client: &reqwest::Client, acco
     Ok(())
 }
 
-/// Uploads before this time are checked by the one-time cleanup below (UTC, as stored).
-const ORPHAN_CLEANUP_SINCE: &str = "2026-12-17 10:00:00";
-const ORPHAN_CLEANUP_SETTING: &str = "platform_orphan_cleanup_20261217";
+/// Uploads in this window are checked against the SIMs present now.
+const ORPHAN_SWEEP_WINDOW_HOURS: i64 = 48;
+const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(600);
 
-/// Deletes numbers uploaded since the count check went live whose upload marks it cleared: they
-/// stayed on WorldCode after their SIMs left (RedLine replaces a port's number itself).
-async fn delete_orphaned_numbers(mm: &ModemManager, client: &reqwest::Client, account: &Account) -> anyhow::Result<()> {
+#[derive(Default)]
+struct OrphanSweep {
+    next_at: Option<std::time::Instant>,
+    /// Numbers already deleted this run, so each sweep only sends new ones.
+    deleted: HashSet<String>,
+}
+
+/// Deletes numbers uploaded from here that no present SIM holds and nothing marks as uploaded:
+/// anything that lost a number's mark without a confirmed delete left it on the platform
+/// (UK 12-20 12:20: PhoneDeleteAll was only queued by WorldCode; two numbers per port remained).
+async fn delete_orphaned_numbers(mm: &ModemManager, client: &reqwest::Client, account: &Account, deleted: &mut HashSet<String>) -> anyhow::Result<()> {
     let platform = account.platform;
     let active: HashSet<String> = mm.get_sim_ids().await.into_iter().collect();
     let marked: HashSet<String> = crate::db::platform_uploads(platform.id()).await?.into_iter().map(|(sim_id, _, _)| sim_id).collect();
@@ -604,9 +610,11 @@ async fn delete_orphaned_numbers(mm: &ModemManager, client: &reqwest::Client, ac
         .filter_map(|card| card.phone_number)
         .map(|phone| phone.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect())
         .collect();
-    let orphans: Vec<(String, String)> = FirefoxBatchUpload::numbers_since(platform.id(), ORPHAN_CLEANUP_SINCE).await?
+    deleted.retain(|phone| !keep.contains(phone));
+    let since = (chrono::Utc::now() - chrono::Duration::hours(ORPHAN_SWEEP_WINDOW_HOURS)).format("%Y-%m-%d %H:%M:%S").to_string();
+    let orphans: Vec<(String, String)> = FirefoxBatchUpload::numbers_since(platform.id(), &since).await?
         .into_iter()
-        .filter(|(_, phone)| !keep.contains(phone))
+        .filter(|(_, phone)| !keep.contains(phone) && !deleted.contains(phone))
         .collect();
     if orphans.is_empty() {
         return Ok(());
@@ -616,6 +624,8 @@ async fn delete_orphaned_numbers(mm: &ModemManager, client: &reqwest::Client, ac
     if let Some(rejected) = results.iter().find(|result| result.code != "1") {
         anyhow::bail!("the platform refused to delete: {}", rejected.data.as_deref().unwrap_or("?"));
     }
-    log::info!("[auto upload {}] deleted {} number(s) left on the platform by earlier uploads", platform.id(), entries.len());
+    let count = entries.len();
+    deleted.extend(orphans.into_iter().map(|(_, phone)| phone));
+    log::info!("[auto upload {}] deleted {} number(s) left on the platform by earlier uploads", platform.id(), count);
     Ok(())
 }

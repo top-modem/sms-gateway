@@ -48,6 +48,42 @@ static UPDATE_STATUS: LazyLock<RwLock<UpdateStatus>> = LazyLock::new(|| {
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
+/// The panel port, bound before the startup update check; the API server takes it over.
+static PREBOUND_LISTENER: std::sync::Mutex<Option<std::net::TcpListener>> = std::sync::Mutex::new(None);
+
+pub(crate) fn take_prebound_listener() -> Option<std::net::TcpListener> {
+    PREBOUND_LISTENER.lock().ok()?.take()
+}
+
+/// The update helper starts the new version; the browser tab from the first start is still open.
+pub(crate) fn launched_by_update_helper() -> bool {
+    std::env::var_os(UPDATE_OK_ENV).is_some()
+}
+
+/// Shown while the startup update check runs; reloads into the panel once the real server answers.
+const CHECKING_PAGE: &str = r#"<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>小牛智卡</title>
+<style>body{font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;color:#334155}
+.s{width:36px;height:36px;border:4px solid #cbd5e1;border-top-color:#2563eb;border-radius:50%;animation:r 1s linear infinite;margin:0 auto 16px}
+@keyframes r{to{transform:rotate(360deg)}}</style></head>
+<body><div style="text-align:center"><div class="s"></div><div style="font-size:20px">正在检查更新…</div>
+<div style="font-size:13px;color:#94a3b8;margin-top:8px">完成后自动进入管理页面</div></div>
+<script>async function poll(){try{const r=await fetch('/',{cache:'no-store'});if(!r.headers.get('x-startup')){location.reload();return}}catch(e){}setTimeout(poll,1000)}setTimeout(poll,1000)</script>
+</body></html>"#;
+
+async fn serve_checking_page(listener: tokio::net::TcpListener, stop: tokio::sync::oneshot::Receiver<()>) {
+    let app = axum::Router::new().fallback(|| async {
+        (
+            [
+                (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (axum::http::header::CACHE_CONTROL, "no-store"),
+                (axum::http::HeaderName::from_static("x-startup"), "checking"),
+            ],
+            CHECKING_PAGE,
+        )
+    });
+    let _ = axum::serve(listener, app).with_graceful_shutdown(async { let _ = stop.await; }).await;
+}
+
 pub fn current_status() -> UpdateStatus {
     UPDATE_STATUS
         .read()
@@ -817,14 +853,35 @@ const STRICT_IDLE_WAIT: Duration = Duration::from_secs(600);
 /// Checks for a release before the modems start; a newer one is installed right away, so closing
 /// and reopening the gateway is enough to update it.
 #[cfg(target_os = "windows")]
-pub(crate) async fn update_at_startup(launch_args: Vec<String>) {
+pub(crate) async fn update_at_startup(server_address: &str, launch_args: Vec<String>) {
     // Started by the update helper: it must reach the startup sentinel within 30 s.
-    if std::env::var_os(UPDATE_OK_ENV).is_some() {
+    if launched_by_update_helper() {
         return;
     }
     if UPDATE_IN_PROGRESS.swap(true, AtomicOrdering::SeqCst) {
         return;
     }
+    // UK 12-20: the browser opened before the panel listened and showed ERR_CONNECTION_REFUSED.
+    let page = match std::net::TcpListener::bind(server_address) {
+        Ok(listener) => {
+            let page = listener.set_nonblocking(true).and_then(|()| listener.try_clone())
+                .and_then(tokio::net::TcpListener::from_std)
+                .map(|clone| {
+                    let (stop, stopped) = tokio::sync::oneshot::channel();
+                    (stop, tokio::spawn(serve_checking_page(clone, stopped)))
+                });
+            if let Ok(mut slot) = PREBOUND_LISTENER.lock() {
+                *slot = Some(listener);
+            }
+            page.ok()
+        }
+        // Another instance holds the port: the API bind reports it; do not update under it.
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            UPDATE_IN_PROGRESS.store(false, AtomicOrdering::SeqCst);
+            return;
+        }
+        Err(_) => None,
+    };
     log::info!("Checking for a Windows update before starting the modems");
     match tokio::time::timeout(Duration::from_secs(90), check_and_stage_windows_release()).await {
         Ok(Ok(Some(staged))) => {
@@ -842,6 +899,10 @@ pub(crate) async fn update_at_startup(launch_args: Vec<String>) {
             log::warn!("Automatic update check timed out; starting without it");
             set_status("error", None, Some("update check timed out".into()));
         }
+    }
+    if let Some((stop, task)) = page {
+        let _ = stop.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
     UPDATE_IN_PROGRESS.store(false, AtomicOrdering::SeqCst);
 }

@@ -458,8 +458,11 @@ pub async fn run_api(
         .nest_service("/api", api)
         .fallback(static_handler);
 
-    let listener =
-        tokio::net::TcpListener::bind(format!("{}:{}", server_host, server_port)).await?;
+    // The startup update check already bound the port to show its progress page.
+    let listener = match crate::update::take_prebound_listener() {
+        Some(listener) => tokio::net::TcpListener::from_std(listener)?,
+        None => tokio::net::TcpListener::bind(format!("{}:{}", server_host, server_port)).await?,
+    };
     debug!("listening on {}", listener.local_addr()?);
     crate::update::signal_startup_ready();
     axum::serve(listener, app).await?;
@@ -2913,6 +2916,10 @@ async fn set_platform_enabled(Path(id): Path<String>, Json(request): Json<SetPla
                 Ok(client) => client,
                 Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
             };
+            // WorldCode only queues PhoneDeleteAll (UK 12-20: numbers stayed); our own ones go first, confirmed.
+            if let Err(e) = crate::platform_auto::delete_own_numbers(&client, account).await {
+                log::warn!("[platform] deleting own numbers from {} failed: {:#}", platform.name(), e);
+            }
             match firefox_api::delete_phone_all(&client, account).await {
                 Ok(response) if response.code == "1" => removed = true,
                 Ok(response) => return (StatusCode::BAD_GATEWAY, Json(json!({
@@ -3340,6 +3347,9 @@ async fn firefox_delete_all(Json(request): Json<FirefoxDeleteAllRequest>) -> Res
     let mut errors = Vec::new();
     for account in &accounts {
         let platform = account.platform;
+        if let Err(e) = crate::platform_auto::delete_own_numbers(&client, account).await {
+            log::warn!("[platform] deleting own numbers from {} failed: {:#}", platform.name(), e);
+        }
         match firefox_api::delete_phone_all(&client, account).await {
             Ok(result) => {
                 if result.code == "1" {

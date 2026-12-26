@@ -960,13 +960,22 @@ impl ModemManager {
                 unanswered_since = None;
                 no_sim_probes = no_sim_probes.wrapping_add(1);
                 let since = *no_sim_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= NO_SIM_RESET_AFTER
-                    && no_sim_resets < NO_SIM_RESET_MAX
-                    && last_no_sim_reset.is_none_or(|at| at.elapsed() >= NO_SIM_RESET_EVERY)
+                // Full URC mode: the card-detect pin reported the slot empty, so reboots are rare (local
+                // 12-26: 116 reboots of 24 empty slots in 10 min); a pool that presented a SIM the module
+                // missed still gets one (UK 12-11).
+                let slot_reported_empty = super::core::full_urc_mode() && super::core::sim_removed_for(&com_port).is_some();
+                let (reset_after, reset_every, reset_max) = if slot_reported_empty {
+                    (Duration::from_secs(600), Duration::from_secs(600), 2)
+                } else {
+                    (NO_SIM_RESET_AFTER, NO_SIM_RESET_EVERY, NO_SIM_RESET_MAX)
+                };
+                if since.elapsed() >= reset_after
+                    && no_sim_resets < reset_max
+                    && last_no_sim_reset.is_none_or(|at| at.elapsed() >= reset_every)
                     && super::core::sim_pacing().take_reboot_slot()
                 {
                     log::warn!("[auto-recover {}] no SIM reported for {} s; sending AT+CFUN=1,1 so the module reads the SIM again ({}/{})",
-                        com_port, since.elapsed().as_secs(), no_sim_resets + 1, NO_SIM_RESET_MAX);
+                        com_port, since.elapsed().as_secs(), no_sim_resets + 1, reset_max);
                     let sent = {
                         let port_lock = self.port_open_lock(&com_port).await;
                         let _port_open_guard = port_lock.lock().await;
@@ -3224,7 +3233,9 @@ impl ModemManager {
                         *count
                     };
 
-                    let required_failures = SIM_PROBE_FAILURE_THRESHOLD;
+                    // Full URC mode: the module reported the removal and AT+CPIN? confirmed it.
+                    let reported_removed = super::core::full_urc_mode() && super::core::sim_removed_for(&com_port).is_some();
+                    let required_failures = if reported_removed { 1 } else { SIM_PROBE_FAILURE_THRESHOLD };
 
                     if failures >= required_failures {
                         info!(
@@ -5224,6 +5235,14 @@ impl ModemManager {
                     super::core::request_sms_read(&modem.com_port);
                 } else {
                     log::debug!("[URC {}] {}", sim_id, line);
+                }
+                continue;
+            }
+            if line.starts_with("+CREG:") || line.starts_with("+CEREG:") {
+                if let Some(status) = super::core::note_registration_report(&modem.com_port, &line) {
+                    let (area, cell) = status.location();
+                    log::info!("[URC {}] network registration on {}: {} ({}; area {}, cell {})", sim_id, modem.com_port,
+                        status.status_code(), line, area.unwrap_or("-"), cell.unwrap_or("-"));
                 }
                 continue;
             }

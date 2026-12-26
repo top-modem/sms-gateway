@@ -236,7 +236,60 @@ pub(crate) fn full_urc_mode() -> bool {
 
 /// Module and SIM state URCs that no command of ours gets as its reply.
 pub(crate) fn is_state_urc(line: &str) -> bool {
-    ["+CMTI:", "+CDSI:", "+QIND:", "+QSIMSTAT:", "+QUSIM:", "+CFUN:"].iter().any(|prefix| line.starts_with(prefix))
+    ["+CMTI:", "+CDSI:", "+QIND:", "+QSIMSTAT:", "+QUSIM:", "+CFUN:", "+CREG:", "+CEREG:"].iter().any(|prefix| line.starts_with(prefix))
+}
+
+#[derive(Default)]
+struct RegistrationReports {
+    creg: Option<NetworkRegistrationStatus>,
+    cereg: Option<NetworkRegistrationStatus>,
+    updated: Option<Instant>,
+}
+
+fn registration_reports() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, RegistrationReports>> {
+    static REPORTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, RegistrationReports>>> = std::sync::OnceLock::new();
+    REPORTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Full URC mode: the registration from `+CREG`/`+CEREG` reports is used for this long before
+/// AT+CEREG?/AT+CREG? are asked again in case a report was lost.
+const REGISTRATION_REFRESH: Duration = Duration::from_secs(300);
+
+/// LTE (CEREG) when registered there, else 2G/3G (CREG): a 2G-only SIM answers `+CEREG: 0,0`.
+fn combined_registration(creg: Option<&NetworkRegistrationStatus>, cereg: Option<&NetworkRegistrationStatus>) -> Option<NetworkRegistrationStatus> {
+    cereg.filter(|status| status.is_registered())
+        .or(creg.filter(|status| status.is_registered()))
+        .or(cereg)
+        .or(creg)
+        .cloned()
+}
+
+/// Stores a `+CREG:`/`+CEREG:` line of this port; returns the combined registration when its
+/// status changed.
+pub(crate) fn note_registration_report(com_port: &str, line: &str) -> Option<NetworkRegistrationStatus> {
+    let status = NetworkRegistrationStatus::from_line(line)?;
+    store_registration(com_port, line.starts_with("+CEREG:"), status)
+}
+
+fn store_registration(com_port: &str, eps: bool, status: NetworkRegistrationStatus) -> Option<NetworkRegistrationStatus> {
+    let mut reports = registration_reports();
+    let entry = reports.entry(com_port.to_string()).or_default();
+    let before = combined_registration(entry.creg.as_ref(), entry.cereg.as_ref()).map(|s| s.status_code().to_string());
+    if eps {
+        entry.cereg = Some(status);
+    } else {
+        entry.creg = Some(status);
+    }
+    entry.updated = Some(Instant::now());
+    let after = combined_registration(entry.creg.as_ref(), entry.cereg.as_ref());
+    (after.as_ref().map(|s| s.status_code()) != before.as_deref()).then_some(after).flatten()
+}
+
+fn reported_registration(com_port: &str) -> Option<NetworkRegistrationStatus> {
+    let reports = registration_reports();
+    let entry = reports.get(com_port)?;
+    entry.updated.filter(|at| at.elapsed() < REGISTRATION_REFRESH)?;
+    combined_registration(entry.creg.as_ref(), entry.cereg.as_ref())
 }
 
 fn sim_removed_at() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Instant>> {
@@ -276,7 +329,7 @@ pub(crate) fn sim_event_at(com_port: &str) -> Option<Instant> {
 }
 
 /// Full URC mode: a SIM is polled with AT+CPIN? only this often unless the module reports a change.
-pub(crate) const URC_SIM_FALLBACK: Duration = Duration::from_secs(60);
+pub(crate) const URC_SIM_FALLBACK: Duration = Duration::from_secs(30);
 /// A remote SIM bank drops a slot for a moment (`1,0` then `1,1`); a report lasting this long is a removal.
 pub(crate) const SIM_URC_DEBOUNCE: Duration = Duration::from_secs(10);
 
@@ -1626,7 +1679,13 @@ impl Modem {
 
         if urc_mode() {
             // New SMS as +CMTI to this port; SIM insert/remove as +QSIMSTAT. Not kept over a reboot.
-            for command in ["AT+CNMI=2,1,0,0,0\r\n", "AT+QSIMSTAT=1\r\n"] {
+            let mut commands = vec!["AT+CNMI=2,1,0,0,0\r\n", "AT+QSIMSTAT=1\r\n"];
+            if full_urc_mode() {
+                // Registration changes as +CREG (2G/3G) / +CEREG (LTE) with area and cell.
+                registration_reports().remove(&self.com_port);
+                commands.extend(["AT+CREG=2\r\n", "AT+CEREG=2\r\n"]);
+            }
+            for command in commands {
                 if let Err(error) = self.send_command_with_ok(command).await {
                     warn!("[{}] URC mode: {} failed: {}", self.com_port, command.trim(), error);
                 }
@@ -2898,18 +2957,37 @@ impl Modem {
     pub async fn check_network_registration(
         &self,
     ) -> io::Result<Option<NetworkRegistrationStatus>> {
-        // Try AT+CEREG? (EPS/LTE registration) first; fall back to AT+CREG? (CS)
-        if let Ok(Some(status)) = self
-            .get_modem_info(
-                "AT+CEREG?\r\n",
-                NetworkRegistrationStatus::from_cereg_response,
-            )
-            .await
-        {
-            return Ok(Some(status));
+        if full_urc_mode() {
+            if let Some(status) = reported_registration(&self.com_port) {
+                return Ok(Some(status));
+            }
         }
-        self.get_modem_info("AT+CREG?\r\n", NetworkRegistrationStatus::from_response)
-            .await
+        // AT+CEREG? (EPS/LTE) first; AT+CREG? (CS, 2G/3G) when LTE is not registered.
+        let cereg = self
+            .get_modem_info("AT+CEREG?\r\n", NetworkRegistrationStatus::from_cereg_response)
+            .await;
+        if let Ok(Some(status)) = &cereg {
+            if status.is_registered() {
+                if full_urc_mode() {
+                    store_registration(&self.com_port, true, status.clone());
+                }
+                return Ok(Some(status.clone()));
+            }
+        }
+        let creg = self.get_modem_info("AT+CREG?\r\n", NetworkRegistrationStatus::from_response).await;
+        if full_urc_mode() {
+            if let Ok(Some(status)) = &cereg {
+                store_registration(&self.com_port, true, status.clone());
+            }
+            if let Ok(Some(status)) = &creg {
+                store_registration(&self.com_port, false, status.clone());
+            }
+        }
+        match (cereg, creg) {
+            (Ok(cereg), Ok(creg)) => Ok(combined_registration(creg.as_ref(), cereg.as_ref())),
+            (Ok(Some(cereg)), Err(_)) => Ok(Some(cereg)),
+            (_, creg) => creg,
+        }
     }
 
     pub async fn check_operator(&self) -> io::Result<Option<OperatorInfo>> {

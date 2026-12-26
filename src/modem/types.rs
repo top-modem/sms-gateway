@@ -96,6 +96,30 @@ mod machine_type_tests {
     }
 }
 
+#[cfg(test)]
+mod registration_tests {
+    use super::NetworkRegistrationStatus;
+
+    fn parse(line: &str) -> (String, Option<String>, Option<String>) {
+        let status = NetworkRegistrationStatus::from_line(line).expect(line);
+        let (lac, ci) = status.location();
+        (status.status_code().to_string(), lac.map(str::to_string), ci.map(str::to_string))
+    }
+
+    #[test]
+    fn reads_answers_and_reports() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(parse("+CREG: 0,1"), ("1".into(), None, None));
+        assert_eq!(parse("+CREG: 2,5,\"1A2B\",\"01C2D3E4\",0"), ("5".into(), some("1A2B"), some("01C2D3E4")));
+        assert_eq!(parse("+CREG: 2,0"), ("0".into(), None, None));
+        assert_eq!(parse("+CREG: 1,\"1A2B\",\"01C2D3E4\",0"), ("1".into(), some("1A2B"), some("01C2D3E4")));
+        assert_eq!(parse("+CEREG: 1,\"0A1B\",\"01C2D3E4\",7"), ("1".into(), some("0A1B"), some("01C2D3E4")));
+        assert_eq!(parse("+CEREG: 2"), ("2".into(), None, None));
+        assert!(NetworkRegistrationStatus::from_line("+CREG: 1,\"1A2B\"").unwrap().is_registered());
+        assert!(!NetworkRegistrationStatus::from_line("+CEREG: 0,0").unwrap().is_registered());
+    }
+}
+
 #[derive(Debug)]
 pub struct ATCommand {
     pub command: String,
@@ -156,25 +180,27 @@ pub struct NetworkRegistrationStatus {
 }
 
 impl NetworkRegistrationStatus {
+    /// Answer `+CREG: <n>,<stat>[,<lac>,<ci>[,<act>]]` or report `+CREG: <stat>[,<lac>,<ci>[,<act>]]`
+    /// (also `+CEREG`); a report's second field is the quoted area code.
     fn parse_from_line(line: &str) -> Option<Self> {
-        let data = line.split(':').nth(1)?;
-        let parts: Vec<&str> = data.split(',').collect();
-        if parts.len() >= 2 {
-            Some(NetworkRegistrationStatus {
-                status: parts[1].trim().trim_matches('"').to_string(),
-                location_area_code: parts.get(2).map(|s| s.trim().trim_matches('"').to_string()),
-                cell_id: parts.get(3).map(|s| s.trim().trim_matches('"').to_string()),
-            })
-        } else if parts.len() == 1 {
-            // Some modems return +CREG: <stat> (single value, mode=0)
-            Some(NetworkRegistrationStatus {
-                status: parts[0].trim().trim_matches('"').to_string(),
-                location_area_code: None,
-                cell_id: None,
-            })
-        } else {
-            None
+        let data = line.split_once(':')?.1;
+        let parts: Vec<&str> = data.split(',').map(str::trim).collect();
+        let clean = |value: &&str| value.trim_matches('"').to_string();
+        let report = parts.len() == 1 || parts.get(1).is_some_and(|field| field.starts_with('"'));
+        let (status, rest) = if report { (parts.first()?, &parts[1..]) } else { (parts.get(1)?, &parts[2..]) };
+        if status.is_empty() {
+            return None;
         }
+        Some(NetworkRegistrationStatus {
+            status: clean(status),
+            location_area_code: rest.first().map(clean),
+            cell_id: rest.get(1).map(clean),
+        })
+    }
+
+    /// One `+CREG:` / `+CEREG:` line, answer or unsolicited report.
+    pub fn from_line(line: &str) -> Option<Self> {
+        Self::parse_from_line(line)
     }
 
     /// Parse AT+CREG? response (CS domain — 2G/3G)
@@ -199,6 +225,14 @@ impl NetworkRegistrationStatus {
 
     pub fn is_roaming(&self) -> bool {
         self.status.trim() == "5"
+    }
+
+    pub fn is_registered(&self) -> bool {
+        matches!(self.status.trim(), "1" | "5")
+    }
+
+    pub fn location(&self) -> (Option<&str>, Option<&str>) {
+        (self.location_area_code.as_deref(), self.cell_id.as_deref())
     }
 }
 

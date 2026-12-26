@@ -158,7 +158,7 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
     };
 
     let modem_manager = Arc::new(ModemManager::new(&config));
-    modem::core::set_urc_mode(config.settings.urc_mode.unwrap_or(false));
+    modem::core::set_urc_mode(config.settings.urc_mode);
     #[cfg(target_os = "windows")]
     if config.settings.auto_update.unwrap_or(true) {
         let launch_args: Vec<String> = std::env::args().skip(1).collect();
@@ -167,7 +167,10 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
     } else {
         update::set_disabled();
     }
-    if modem::core::urc_mode() {
+    if modem::core::full_urc_mode() {
+        log::info!("URC mode (full): SMS on +CMTI with a sweep every {} s; SIM state from +QSIMSTAT/+CPIN, AT+CPIN? only every {} s as a fallback",
+            config.settings.urc_sms_sweep_secs.unwrap_or(60), modem::core::URC_SIM_FALLBACK.as_secs());
+    } else if modem::core::urc_mode() {
         log::info!("URC mode: SMS are read on +CMTI, with a full sweep every {} s", config.settings.urc_sms_sweep_secs.unwrap_or(60));
     }
 

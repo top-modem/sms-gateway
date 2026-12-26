@@ -216,15 +216,22 @@ pub(crate) fn calls_need_ims(imsi: Option<&str>) -> bool {
     imsi.is_some_and(|imsi| imsi.starts_with("23420") || imsi.starts_with("23594"))
 }
 
-static URC_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static URC_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static FULL_URC_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `urc_mode` in config.toml: SMS are read on `+CMTI` / `+QIND: SMS DONE` as they arrive.
-pub(crate) fn set_urc_mode(enabled: bool) {
-    URC_MODE.store(enabled, std::sync::atomic::Ordering::SeqCst);
+/// `urc_mode` in config.toml: unset reads SMS on `+CMTI` / `+QIND: SMS DONE`; `true` also takes the
+/// SIM state from `+QSIMSTAT` / `+CPIN` and polls the SIM only as a fallback; `false` polls everything.
+pub(crate) fn set_urc_mode(setting: Option<bool>) {
+    URC_MODE.store(setting != Some(false), std::sync::atomic::Ordering::SeqCst);
+    FULL_URC_MODE.store(setting == Some(true), std::sync::atomic::Ordering::SeqCst);
 }
 
 pub(crate) fn urc_mode() -> bool {
     URC_MODE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn full_urc_mode() -> bool {
+    FULL_URC_MODE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Module and SIM state URCs that no command of ours gets as its reply.
@@ -237,18 +244,41 @@ fn sim_removed_at() -> std::sync::MutexGuard<'static, std::collections::HashMap<
     REMOVED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// URC mode: `+QSIMSTAT: 1,0` / `+CPIN: NOT INSERTED` (false) or `+QSIMSTAT: 1,1` / `+CPIN: READY` (true).
+/// URC mode: `+QSIMSTAT: 1,0` / `+CPIN: NOT INSERTED` / `+CPIN: NOT READY` (false) or
+/// `+QSIMSTAT: 1,1` / `+CPIN: READY` (true).
 pub(crate) fn note_sim_presence_urc(com_port: &str, present: bool) {
     if !urc_mode() {
         return;
     }
     let mut removed = sim_removed_at();
-    if present {
-        removed.remove(com_port);
+    let changed = if present {
+        removed.remove(com_port).is_some()
+    } else if removed.contains_key(com_port) {
+        false
     } else {
-        removed.entry(com_port.to_string()).or_insert_with(Instant::now);
+        removed.insert(com_port.to_string(), Instant::now());
+        true
+    };
+    drop(removed);
+    if changed {
+        sim_events().insert(com_port.to_string(), Instant::now());
     }
 }
+
+fn sim_events() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Instant>> {
+    static EVENTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    EVENTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// When the module last reported its SIM leaving or arriving on this port.
+pub(crate) fn sim_event_at(com_port: &str) -> Option<Instant> {
+    sim_events().get(com_port).copied()
+}
+
+/// Full URC mode: a SIM is polled with AT+CPIN? only this often unless the module reports a change.
+pub(crate) const URC_SIM_FALLBACK: Duration = Duration::from_secs(60);
+/// A remote SIM bank drops a slot for a moment (`1,0` then `1,1`); a report lasting this long is a removal.
+pub(crate) const SIM_URC_DEBOUNCE: Duration = Duration::from_secs(10);
 
 /// How long the module has reported its SIM slot empty (URC mode only).
 pub(crate) fn sim_removed_for(com_port: &str) -> Option<Duration> {
@@ -1082,6 +1112,69 @@ impl Modem {
         Self::quick_probe_state(com_port, baud_rate).await == QuickProbe::Present
     }
 
+    /// Full URC mode, port without a SIM: listens for the module's SIM reports instead of polling
+    /// AT+CPIN?. True after `+CPIN: READY`, or once `+QSIMSTAT: 1,1` has had 30 s to become READY.
+    pub async fn wait_for_sim_report(com_port: &str, baud_rate: u32, window: Duration) -> bool {
+        const READY_WAIT: Duration = Duration::from_secs(30);
+        let open_result = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking({
+                let port = com_port.to_string();
+                move || {
+                    tokio_serial::new(&port, baud_rate)
+                        .timeout(Duration::from_millis(300))
+                        .flow_control(tokio_serial::FlowControl::None)
+                        .open_native_async()
+                }
+            }),
+        )
+        .await;
+        let Ok(Ok(Ok(mut stream))) = open_result else { return false };
+        // Reporting is off again after every module reboot; it does not read the SIM.
+        if !matches!(tokio::time::timeout(Duration::from_secs(2), async {
+            stream.write_all(b"AT+QSIMSTAT=1\r\n").await?;
+            stream.flush().await
+        }).await, Ok(Ok(()))) {
+            return false;
+        }
+        let mut deadline = tokio::time::Instant::now() + window;
+        let mut inserted = false;
+        let mut pending = String::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return inserted;
+            }
+            match tokio::time::timeout(left, stream.read(&mut buf)).await {
+                Ok(Ok(0)) => return false,
+                Ok(Ok(n)) => pending.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::TimedOut => continue,
+                Ok(Err(_)) => return false,
+                Err(_) => return inserted,
+            }
+            while let Some(end) = pending.find('\n') {
+                let line: String = pending.drain(..=end).collect();
+                match line.trim() {
+                    "+CPIN: READY" => {
+                        note_sim_presence_urc(com_port, true);
+                        return true;
+                    }
+                    "+QSIMSTAT: 1,1" if !inserted => {
+                        note_sim_presence_urc(com_port, true);
+                        inserted = true;
+                        deadline = deadline.max(tokio::time::Instant::now() + READY_WAIT);
+                    }
+                    "+QSIMSTAT: 1,0" | "+CPIN: NOT INSERTED" | "+CPIN: NOT READY" => {
+                        note_sim_presence_urc(com_port, false);
+                        inserted = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub async fn quick_probe_state(com_port: &str, baud_rate: u32) -> QuickProbe {
         let Some(response) = Self::quick_probe_exchange(com_port, baud_rate, b"AT+CPIN?\r\n").await
         else {
@@ -1510,8 +1603,6 @@ impl Modem {
             }
         }
 
-        self.restore_automatic_network_mode().await;
-
         if let Err(e) = self.init_sim_info().await {
             log::warn!(
                 "Failed to initialize SIM info for device {}: {}",
@@ -1519,6 +1610,7 @@ impl Modem {
                 e
             );
         }
+        self.apply_network_mode().await;
 
         // Select storage only after the SIM has answered. Selecting earlier returns
         // +CMS ERROR: 314 (SIM busy); a following AT+CMGL then fails with +CMS ERROR: 350.
@@ -1535,16 +1627,25 @@ impl Modem {
         Ok(())
     }
 
-    /// The USSD lookup switches the module to GSM only and a port restart in the middle (SIM swap,
-    /// CME 13 recovery) closed the handle before it could switch back; the module keeps the mode.
-    /// UK Three has no 2G network: its SIMs never registered and no welcome SMS came (2026-12-11).
-    async fn restore_automatic_network_mode(&self) {
+    /// Three UK SIMs stay on LTE only (no 2G/3G network, calls only over VoLTE); every other SIM
+    /// gets automatic mode, so 2G-only SIMs register (UK modules were left on LTE only, mode 3).
+    /// Also undoes a GSM-only mode left by a USSD lookup interrupted by a port restart.
+    async fn apply_network_mode(&self) {
+        let Some(sim_id) = self.sim_id.read().await.clone() else { return };
+        let imsi = SimCard::find_by_conditions(Some(&sim_id), None, None, None).await
+            .ok()
+            .and_then(|cards| cards.into_iter().next())
+            .and_then(|card| card.imsi)
+            .filter(|imsi| !imsi.trim().is_empty());
+        let Some(imsi) = imsi else { return };
+        let wanted = if calls_need_ims(Some(&imsi)) { 3 } else { 0 };
         match self.nwscanmode().await {
-            Ok(mode @ (1 | 2)) => match self.set_nwscanmode(0).await {
-                Ok(()) => warn!("[{}] network scan mode was {} (left by an interrupted USSD lookup); set back to automatic", self.com_port, mode),
-                Err(error) => warn!("[{}] network scan mode is {} and could not be set to automatic: {}", self.com_port, mode, error),
+            Ok(mode) if mode != wanted => match self.set_nwscanmode(wanted).await {
+                Ok(()) => info!("[{}] network scan mode {} -> {} for IMSI {}", self.com_port, mode, wanted, imsi),
+                Err(error) => warn!("[{}] network scan mode is {} and could not be set to {}: {}", self.com_port, mode, wanted, error),
             },
-            _ => {}
+            Ok(_) => {}
+            Err(error) => warn!("[{}] cannot read the network scan mode: {}", self.com_port, error),
         }
     }
 

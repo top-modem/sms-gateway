@@ -79,8 +79,9 @@ pub struct Settings {
     pub username: Option<String>,
     pub password: Option<String>,
     pub read_sms_frequency: u64,
-    /// Read SMS when the module reports them (+CMTI, +QIND: SMS DONE) instead of every
-    /// `read_sms_frequency` seconds; a full sweep still runs every `urc_sms_sweep_secs`.
+    /// Unset: SMS are read when the module reports them (+CMTI, +QIND: SMS DONE), with a full sweep
+    /// every `urc_sms_sweep_secs`. `true`: the SIM state also comes from +QSIMSTAT / +CPIN and
+    /// AT+CPIN? is only a slow fallback. `false`: SMS are read every `read_sms_frequency` seconds.
     pub urc_mode: Option<bool>,
     /// Seconds between full SMS sweeps in URC mode (default 60).
     pub urc_sms_sweep_secs: Option<u64>,

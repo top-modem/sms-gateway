@@ -50,8 +50,9 @@
   let exportFileName = $state('');
   let exportFileInput = $state(null);
   let numberedSims = $derived(sims.filter(s => String(s.phone_number ?? '').trim()));
-  let allExportSelected = $derived(numberedSims.length > 0 && numberedSims.every(s => exportSelected.includes(s.sim_id)));
-  let exportCount = $derived(numberedSims.filter(s => exportSelected.includes(s.sim_id)).length);
+  let exportableSims = $derived(exportWithPhone ? numberedSims : sims.filter(s => digitsOnly(s.sim_id)));
+  let allExportSelected = $derived(exportableSims.length > 0 && exportableSims.every(s => exportSelected.includes(s.sim_id)));
+  let exportCount = $derived(exportableSims.filter(s => exportSelected.includes(s.sim_id)).length);
 
   // Status polling
   let statusTask = $state(null);
@@ -396,7 +397,7 @@
 
   // ── Export tab ───────────────────────────────────────────────────────────────────────
   function toggleExportAll(checked) {
-    exportSelected = checked ? numberedSims.map(s => s.sim_id) : [];
+    exportSelected = checked ? exportableSims.map(s => s.sim_id) : [];
   }
 
   function toggleExportSim(simId, checked) {
@@ -417,7 +418,7 @@
 
   function exportNumbers() {
     if (!exportWithPhone && !exportWithIccid) return;
-    const numbers = numberedSims
+    const numbers = exportableSims
       .filter(s => exportSelected.includes(s.sim_id))
       .map(s => [
         exportWithPhone ? String(s.phone_number).trim() : null,
@@ -948,7 +949,7 @@
         <!-- Export numbers -->
         {:else if activeTab === 'export'}
           <div class="bg-white dark:bg-zinc-900 rounded-xl border border-gray-200 dark:border-zinc-800 p-4 sm:p-6 shadow-sm space-y-4">
-            {#if numberedSims.length === 0}
+            {#if exportableSims.length === 0}
               <p class="text-gray-500 dark:text-gray-400">{$t('export_no_numbers')}</p>
             {:else}
               <div class="overflow-x-auto rounded-lg border border-gray-200 dark:border-zinc-800 max-h-[60vh] overflow-y-auto">
@@ -965,7 +966,7 @@
                     </tr>
                   </thead>
                   <tbody class="divide-y divide-gray-200 dark:divide-zinc-800">
-                    {#each numberedSims as sim (sim.sim_id)}
+                    {#each exportableSims as sim (sim.sim_id)}
                       <tr class="hover:bg-gray-50 dark:hover:bg-zinc-800/50">
                         <td class="px-3 py-2">
                           <input type="checkbox" class="accent-blue-600" aria-label={sim.com_port}

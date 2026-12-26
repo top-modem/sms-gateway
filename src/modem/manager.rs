@@ -157,6 +157,23 @@ const WEDGED_RESTART_AFTER: Duration = Duration::from_secs(120);
 const DEAD_MODULE_SILENCE: Duration = Duration::from_secs(180);
 const SIM_DEMOTION_COOLDOWN_SECS: u64 = 20;
 
+/// Full URC mode: an active SIM is probed after the module reports a SIM change, while its port is in
+/// trouble or reported empty, and otherwise only every `URC_SIM_FALLBACK`.
+fn sim_check_due(com_port: &str, troubled: bool) -> bool {
+    static LAST_CHECK: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
+    let mut last_check = LAST_CHECK.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let due = troubled
+        || super::core::sim_removed_for(com_port).is_some()
+        || last_check.get(com_port).is_none_or(|at| {
+            at.elapsed() >= super::core::URC_SIM_FALLBACK
+                || super::core::sim_event_at(com_port).is_some_and(|event| event > *at)
+        });
+    if due {
+        last_check.insert(com_port.to_string(), std::time::Instant::now());
+    }
+    due
+}
+
 #[cfg(test)]
 mod recovery_capacity_tests {
     use super::*;
@@ -870,6 +887,8 @@ impl ModemManager {
         let mut no_sim_since: Option<Instant> = None;
         let mut no_sim_resets: u8 = 0;
         let mut last_no_sim_reset: Option<Instant> = None;
+        let mut last_probe_at: Option<Instant> = None;
+        const URC_LISTEN_WINDOW: Duration = Duration::from_secs(15);
 
         loop {
             // If the port is no longer in the unavailable list, this worker is done.
@@ -884,6 +903,32 @@ impl ModemManager {
                 continue;
             }
 
+            // Full URC mode: an empty slot waits for the module to report a SIM; the windows are
+            // short so a manual restart waiting for the port lock is not held up long.
+            let reported_empty = no_sim_since.is_some()
+                || super::core::sim_removed_for(&com_port).is_some_and(|removed| removed < super::core::SIM_SWAP_WAIT);
+            if super::core::full_urc_mode()
+                && reported_empty
+                && !skip_next_probe
+                && last_probe_at.is_some_and(|at| at.elapsed() < super::core::URC_SIM_FALLBACK)
+            {
+                let started = Instant::now();
+                let reported = {
+                    let port_lock = self.port_open_lock(&com_port).await;
+                    let _port_open_guard = port_lock.lock().await;
+                    Modem::wait_for_sim_report(&com_port, baud_rate, URC_LISTEN_WINDOW).await
+                };
+                if reported {
+                    log::info!("Port {} reported a SIM (+CPIN/+QSIMSTAT); initialising now", com_port);
+                    skip_next_probe = true;
+                } else {
+                    if started.elapsed() < Duration::from_secs(1) {
+                        tokio::time::sleep(probe_interval).await;
+                    }
+                    continue;
+                }
+            }
+
             let generation = self.begin_port_probe_cycle(&com_port).await;
 
             // Quick probe: empty ports fail fast. Acquire the shared probe semaphore
@@ -891,6 +936,7 @@ impl ModemManager {
             let probe = if std::mem::take(&mut skip_next_probe) {
                 QuickProbe::Present
             } else {
+                last_probe_at = Some(Instant::now());
                 let port_lock = self.port_open_lock(&com_port).await;
                 let _port_open_guard = port_lock.lock().await;
                 let _permit = self.probe_semaphore.acquire().await;
@@ -2415,6 +2461,9 @@ impl ModemManager {
                 if ports.is_some_and(|ports| !ports.contains(port)) {
                     continue;
                 }
+                if ports.is_none() && super::core::full_urc_mode() && super::core::sim_removed_for(port).is_some() {
+                    continue;
+                }
                 if modem.is_esim_mode().await {
                     continue;
                 }
@@ -2511,6 +2560,16 @@ impl ModemManager {
                 }
             }
             v
+        };
+        let active_entries: Vec<(String, Arc<Modem>)> = if super::core::full_urc_mode() {
+            let unreadable = self.sim_unreadable_ports.read().await.clone();
+            let revalidating = self.identity_revalidating_ports.read().await.clone();
+            active_entries.into_iter()
+                .filter(|(_, modem)| sim_check_due(&modem.com_port,
+                    unreadable.contains(&modem.com_port) || revalidating.contains(&modem.com_port)))
+                .collect()
+        } else {
+            active_entries
         };
         let active_entries_len = active_entries.len();
 
@@ -2635,7 +2694,9 @@ impl ModemManager {
                         .unwrap_or(false)
                         || status_error
                             .as_deref()
-                            .is_some_and(Self::is_sim_absent_error);
+                            .is_some_and(Self::is_sim_absent_error)
+                        || (super::core::full_urc_mode() && super::core::sim_removed_for(&modem.com_port)
+                            .is_some_and(|removed| removed >= super::core::SIM_URC_DEBOUNCE));
 
                     // Many modems do not emit an explicit "NOT INSERTED" after a
                     // hot pull; AT+CPIN? just returns an empty/non-READY response
@@ -2889,6 +2950,8 @@ impl ModemManager {
                     .insert(modem.com_port.clone(), Instant::now());
                 mgr.sim_unreadable_ports.write().await.remove(&modem.com_port);
                 mgr.set_port_has_sim(&modem.com_port, true).await;
+                // The `1,1` is not reported after a module reboot until reporting is switched on again.
+                super::core::note_sim_presence_urc(&modem.com_port, true);
 
                 match tokio::time::timeout(Duration::from_secs(5), modem.get_sim_iccid()).await {
                     Ok(Ok(Some(current_iccid))) if current_iccid == iccid => {
@@ -5159,7 +5222,7 @@ impl ModemManager {
                 || line.starts_with("+CPIN:") || line.starts_with("+QSIMSTAT:") || line.starts_with("+CFUN:")
             {
                 match line.as_str() {
-                    "+QSIMSTAT: 1,0" | "+CPIN: NOT INSERTED" => super::core::note_sim_presence_urc(&modem.com_port, false),
+                    "+QSIMSTAT: 1,0" | "+CPIN: NOT INSERTED" | "+CPIN: NOT READY" => super::core::note_sim_presence_urc(&modem.com_port, false),
                     "+QSIMSTAT: 1,1" | "+CPIN: READY" => super::core::note_sim_presence_urc(&modem.com_port, true),
                     _ => {}
                 }

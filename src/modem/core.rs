@@ -292,6 +292,50 @@ fn reported_registration(com_port: &str) -> Option<NetworkRegistrationStatus> {
     combined_registration(entry.creg.as_ref(), entry.cereg.as_ref())
 }
 
+/// Full URC mode: signal and network type from `+QIND` reports are used for this long before
+/// AT+CSQ / AT+COPS? are asked again; reports only come on a change.
+const QIND_REFRESH: Duration = Duration::from_secs(300);
+
+fn signal_reports() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, (SignalQuality, Instant)>> {
+    static REPORTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (SignalQuality, Instant)>>> = std::sync::OnceLock::new();
+    REPORTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn access_reports() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, (String, Instant)>> {
+    static REPORTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (String, Instant)>>> = std::sync::OnceLock::new();
+    REPORTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `+QIND: "csq",<rssi>,<ber>`.
+pub(crate) fn note_signal_report(com_port: &str, line: &str) -> Option<SignalQuality> {
+    let signal = SignalQuality::from_qind(line)?;
+    signal_reports().insert(com_port.to_string(), (signal.clone(), Instant::now()));
+    Some(signal)
+}
+
+/// `+QIND: "act","LTE"`; returns the network type when it changed.
+pub(crate) fn note_access_report(com_port: &str, line: &str) -> Option<String> {
+    let act = line.split_once(',')?.1.trim().trim_matches('"').to_string();
+    let previous = access_reports().insert(com_port.to_string(), (act.clone(), Instant::now()));
+    (previous.map(|(before, _)| before).as_deref() != Some(act.as_str())).then_some(act)
+}
+
+/// The access technology name from the last fresh `+QIND: "act"` report (full URC mode).
+pub(crate) fn reported_access(com_port: &str) -> Option<String> {
+    access_reports().get(com_port).filter(|(_, at)| at.elapsed() < QIND_REFRESH).map(|(act, _)| act.clone())
+}
+
+/// The `+QIND: "act"` name as the AT+COPS? access technology (0 = GSM, 2 = 3G, 7 = LTE).
+fn access_technology_code(act: &str) -> Option<u8> {
+    match act.to_ascii_uppercase().as_str() {
+        "GSM" | "GPRS" => Some(0),
+        "EDGE" => Some(3),
+        "LTE" | "FDD LTE" | "TDD LTE" | "CAT-M" | "NB-IOT" => Some(7),
+        "" | "UNKNOWN" | "NONE" | "NOSERVICE" => None,
+        _ => Some(2),
+    }
+}
+
 fn sim_removed_at() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Instant>> {
     static REMOVED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> = std::sync::OnceLock::new();
     REMOVED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
@@ -1660,37 +1704,8 @@ impl Modem {
     }
 
     pub async fn init_modem(&self, sms_storage: Option<SmsStorage>) -> io::Result<()> {
-        let init_commands = vec![
-            ("ATE0\r\n", "Disable echo"),
-            ("AT+CMEE=1\r\n", "Enable error messages"),
-            ("AT+CMGF=0\r\n", "Set PDU mode"),
-            ("AT+CSCS=\"UCS2\"\r\n", "Set character encoding"),
-            ("AT+CLIP=1\r\n", "Enable caller ID (CLIP)"),
-        ];
-
-        for (cmd, description) in init_commands {
-            if let Err(e) = self.send_command_with_ok(cmd).await {
-                error!("Failed to {}: {}", description, e);
-                return Err(e);
-            }
-        }
-
         *self.sms_storage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = sms_storage;
-
-        if urc_mode() {
-            // New SMS as +CMTI to this port; SIM insert/remove as +QSIMSTAT. Not kept over a reboot.
-            let mut commands = vec!["AT+CNMI=2,1,0,0,0\r\n", "AT+QSIMSTAT=1\r\n"];
-            if full_urc_mode() {
-                // Registration changes as +CREG (2G/3G) / +CEREG (LTE) with area and cell.
-                registration_reports().remove(&self.com_port);
-                commands.extend(["AT+CREG=2\r\n", "AT+CEREG=2\r\n"]);
-            }
-            for command in commands {
-                if let Err(error) = self.send_command_with_ok(command).await {
-                    warn!("[{}] URC mode: {} failed: {}", self.com_port, command.trim(), error);
-                }
-            }
-        }
+        self.apply_session_settings().await?;
 
         if let Err(e) = self.init_sim_info().await {
             log::warn!(
@@ -1714,6 +1729,55 @@ impl Modem {
         }
 
         Ok(())
+    }
+
+    /// Settings the module forgets on every reboot.
+    async fn apply_session_settings(&self) -> io::Result<()> {
+        let init_commands = vec![
+            ("ATE0\r\n", "Disable echo"),
+            ("AT+CMEE=1\r\n", "Enable error messages"),
+            ("AT+CMGF=0\r\n", "Set PDU mode"),
+            ("AT+CSCS=\"UCS2\"\r\n", "Set character encoding"),
+            ("AT+CLIP=1\r\n", "Enable caller ID (CLIP)"),
+        ];
+
+        for (cmd, description) in init_commands {
+            if let Err(e) = self.send_command_with_ok(cmd).await {
+                error!("Failed to {}: {}", description, e);
+                return Err(e);
+            }
+        }
+
+        if urc_mode() {
+            // New SMS as +CMTI to this port; SIM insert/remove as +QSIMSTAT.
+            let mut commands = vec!["AT+CNMI=2,1,0,0,0\r\n", "AT+QSIMSTAT=1\r\n"];
+            if full_urc_mode() {
+                // Registration as +CREG (2G/3G) / +CEREG (LTE); signal and network type as +QIND.
+                registration_reports().remove(&self.com_port);
+                signal_reports().remove(&self.com_port);
+                access_reports().remove(&self.com_port);
+                commands.extend(["AT+CREG=2\r\n", "AT+CEREG=2\r\n", "AT+QINDCFG=\"csq\",1\r\n", "AT+QINDCFG=\"act\",1\r\n"]);
+            }
+            for command in commands {
+                if let Err(error) = self.send_command_with_ok(command).await {
+                    warn!("[{}] URC mode: {} failed: {}", self.com_port, command.trim(), error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// After the module rebooted by itself (`RDY`): its settings are back to defaults, so SMS would
+    /// come without +CMTI and SIM / network changes without reports.
+    pub(crate) async fn reapply_after_reboot(&self) {
+        if let Err(error) = self.apply_session_settings().await {
+            warn!("[{}] re-applying settings after the module restarted failed: {}", self.com_port, error);
+            return;
+        }
+        if let Err(error) = self.select_sms_storage().await {
+            warn!("[{}] SMS storage after the module restarted: {}", self.com_port, error);
+        }
+        info!("[{}] module restarted by itself; settings and reports re-applied", self.com_port);
     }
 
     /// Three UK SIMs stay on LTE only (no 2G/3G network, calls only over VoLTE); every other SIM
@@ -2950,8 +3014,16 @@ impl Modem {
     }
 
     pub async fn get_signal_quality(&self) -> io::Result<Option<SignalQuality>> {
-        self.get_modem_info("AT+CSQ\r\n", SignalQuality::from_response)
-            .await
+        if full_urc_mode() {
+            if let Some((signal, _)) = signal_reports().get(&self.com_port).filter(|(_, at)| at.elapsed() < QIND_REFRESH) {
+                return Ok(Some(signal.clone()));
+            }
+        }
+        let signal = self.get_modem_info("AT+CSQ\r\n", SignalQuality::from_response).await;
+        if let (true, Ok(Some(signal))) = (full_urc_mode(), &signal) {
+            signal_reports().insert(self.com_port.clone(), (signal.clone(), Instant::now()));
+        }
+        signal
     }
 
     pub async fn check_network_registration(
@@ -3717,8 +3789,14 @@ impl Modem {
         Ok(())
     }
 
-    /// Access technology of the serving cell from AT+COPS? (0/1/3 = GSM, 2 = 3G, 7 = 4G).
+    /// Access technology of the serving cell from AT+COPS? (0/1/3 = GSM, 2 = 3G, 7 = 4G); in full
+    /// URC mode from the last `+QIND: "act"` report.
     async fn serving_access_technology(&self) -> Option<u8> {
+        if full_urc_mode() {
+            if let Some((act, _)) = access_reports().get(&self.com_port).filter(|(_, at)| at.elapsed() < QIND_REFRESH) {
+                return access_technology_code(act);
+            }
+        }
         cops_access_technology(&self.send_command("AT+COPS?\r\n").await.ok()?)
     }
 
@@ -5425,6 +5503,18 @@ mod tests {
         assert_eq!(super::parse_cusd("+CUSD: 0,\"Balance: 5, number 07848998171\",15").unwrap(), "Balance: 5, number 07848998171");
         assert!(super::parse_cusd("+CUSD: 4").is_err());
         assert!(super::parse_cusd("+CUSD: 2").is_err());
+    }
+
+    #[test]
+    fn access_reports_map_to_cops_technology_and_report_changes() {
+        assert_eq!(super::access_technology_code("GSM"), Some(0));
+        assert_eq!(super::access_technology_code("EDGE"), Some(3));
+        assert_eq!(super::access_technology_code("HSDPA&HSUPA"), Some(2));
+        assert_eq!(super::access_technology_code("FDD LTE"), Some(7));
+        assert_eq!(super::access_technology_code("UNKNOWN"), None);
+        assert_eq!(super::note_access_report("COM_ACT_TEST", "+QIND: \"act\",\"LTE\"").as_deref(), Some("LTE"));
+        assert_eq!(super::note_access_report("COM_ACT_TEST", "+QIND: \"act\",\"LTE\""), None);
+        assert_eq!(super::note_access_report("COM_ACT_TEST", "+QIND: \"act\",\"GSM\"").as_deref(), Some("GSM"));
     }
 
     #[test]

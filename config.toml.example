@@ -15,8 +15,9 @@ read_sms_frequency = 30          # How often to check for new SMS messages
 # By default each SMS is read as soon as the module reports it (+CMTI); a full sweep of all
 # ports still runs every urc_sms_sweep_secs (default 60) in case a report is lost.
 # urc_mode = true: the SIM state also comes from +QSIMSTAT / +CPIN reports (removal, insertion) and
-#   the network registration from +CREG / +CEREG reports; AT+CPIN? is only sent every 30 s as a
-#   fallback, and empty slots wait for the module's report.
+#   the network registration from +CREG / +CEREG reports, signal and network type from +QIND "csq" /
+#   "act" reports; AT+CPIN? is only sent every 30 s as a fallback, and empty slots wait for the
+#   module's report. A module that restarts by itself (RDY) gets its settings re-applied.
 # urc_mode = false: poll SMS every read_sms_frequency seconds instead.
 # urc_mode = true
 # urc_sms_sweep_secs = 60

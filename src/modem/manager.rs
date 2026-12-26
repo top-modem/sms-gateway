@@ -3785,8 +3785,13 @@ impl ModemManager {
                 {
                     continue;
                 }
-                let network = modem.send_command("AT+QNWINFO\r\n").await.unwrap_or_default();
-                let network = network.lines().find(|line| line.starts_with("+QNWINFO:")).unwrap_or("").trim().to_string();
+                let network = match super::core::reported_access(&port) {
+                    Some(act) => act,
+                    None => {
+                        let network = modem.send_command("AT+QNWINFO\r\n").await.unwrap_or_default();
+                        network.lines().find(|line| line.starts_with("+QNWINFO:")).unwrap_or("").trim().to_string()
+                    }
+                };
                 log::warn!("[IMS {}] {} has no IMS for {} s ({}): calls cannot reach it; re-attaching ({}/{})",
                     port, sim_id, watch.since.elapsed().as_secs(), network,
                     watch.reattaches + 1, MAX_REATTACHES);
@@ -4783,6 +4788,8 @@ impl ModemManager {
         // When the current call first rang; a call never answered cannot ring for minutes.
         let mut active_call_since: Option<Instant> = None;
         let mut last_declined: Option<Instant> = None;
+        // The module rebooted by itself (RDY / +CFUN: 1); its settings are re-applied once the SIM is READY.
+        let mut restarted_at: Option<Instant> = None;
 
         info!("[URC {}] handler started", sim_id);
 
@@ -5246,12 +5253,32 @@ impl ModemManager {
                 }
                 continue;
             }
+            if line.starts_with("+QIND: \"csq\"") {
+                if let Some(signal) = super::core::note_signal_report(&modem.com_port, &line) {
+                    log::debug!("[URC {}] signal on {}: CSQ {}", sim_id, modem.com_port, signal.rssi());
+                }
+                continue;
+            }
+            if line.starts_with("+QIND: \"act\"") {
+                if let Some(act) = super::core::note_access_report(&modem.com_port, &line) {
+                    log::info!("[URC {}] network type on {}: {}", sim_id, modem.com_port, act);
+                }
+                continue;
+            }
             if matches!(line.as_str(), "RDY" | "POWERED DOWN" | "+QIND: PB DONE" | "+QUSIM: 1")
                 || line.starts_with("+CPIN:") || line.starts_with("+QSIMSTAT:") || line.starts_with("+CFUN:")
             {
                 match line.as_str() {
                     "+QSIMSTAT: 1,0" | "+CPIN: NOT INSERTED" | "+CPIN: NOT READY" => super::core::note_sim_presence_urc(&modem.com_port, false),
                     "+QSIMSTAT: 1,1" | "+CPIN: READY" => super::core::note_sim_presence_urc(&modem.com_port, true),
+                    _ => {}
+                }
+                match line.as_str() {
+                    "RDY" | "+CFUN: 1" => restarted_at = Some(Instant::now()),
+                    "+CPIN: READY" if restarted_at.take().is_some_and(|at| at.elapsed() < Duration::from_secs(120)) => {
+                        let modem = modem.clone();
+                        tokio::spawn(async move { modem.reapply_after_reboot().await });
+                    }
                     _ => {}
                 }
                 log::info!("[URC {}] module/SIM event on {}: {}", sim_id, modem.com_port, line);

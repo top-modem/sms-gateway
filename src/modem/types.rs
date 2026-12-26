@@ -118,6 +118,14 @@ mod registration_tests {
         assert!(NetworkRegistrationStatus::from_line("+CREG: 1,\"1A2B\"").unwrap().is_registered());
         assert!(!NetworkRegistrationStatus::from_line("+CEREG: 0,0").unwrap().is_registered());
     }
+
+    #[test]
+    fn reads_signal_reports() {
+        let signal = super::SignalQuality::from_qind("+QIND: \"csq\",23,99").unwrap();
+        assert_eq!(signal.rssi(), 23);
+        assert!(super::SignalQuality::from_qind("+QIND: \"act\",\"LTE\"").is_none());
+        assert!(super::SignalQuality::from_qind("+QIND: SMS DONE").is_none());
+    }
 }
 
 #[derive(Debug)]
@@ -148,6 +156,15 @@ pub struct SignalQuality {
 }
 
 impl SignalQuality {
+    /// `+QIND: "csq",<rssi>,<ber>` report.
+    pub fn from_qind(line: &str) -> Option<Self> {
+        let mut fields = line.trim().strip_prefix("+QIND:")?.split(',').map(str::trim);
+        if fields.next()? != "\"csq\"" {
+            return None;
+        }
+        Some(SignalQuality { rssi: fields.next()?.parse().ok()?, ber: fields.next()?.parse().ok()? })
+    }
+
     pub fn from_response(response: &str) -> Option<Self> {
         response
             .lines()

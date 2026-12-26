@@ -887,8 +887,9 @@ impl ModemManager {
         let mut no_sim_since: Option<Instant> = None;
         let mut no_sim_resets: u8 = 0;
         let mut last_no_sim_reset: Option<Instant> = None;
-        let mut last_probe_at: Option<Instant> = None;
-        const URC_LISTEN_WINDOW: Duration = Duration::from_secs(15);
+        // A SIM reported removed: listen first; probing the port its modem just closed fails.
+        let mut last_probe_at: Option<Instant> = (super::core::full_urc_mode()
+            && super::core::sim_removed_for(&com_port).is_some()).then(Instant::now);
 
         loop {
             // If the port is no longer in the unavailable list, this worker is done.
@@ -903,26 +904,31 @@ impl ModemManager {
                 continue;
             }
 
-            // Full URC mode: an empty slot waits for the module to report a SIM; the windows are
-            // short so a manual restart waiting for the port lock is not held up long.
+            // Full URC mode: an empty slot keeps its port open and waits for the module to report a
+            // SIM until the fallback probe is due. Reopening every few seconds lost reports: the
+            // closed handle is released late and the port stayed shut for seconds (local 12-26 COM1).
             let reported_empty = no_sim_since.is_some()
                 || super::core::sim_removed_for(&com_port).is_some_and(|removed| removed < super::core::SIM_SWAP_WAIT);
-            if super::core::full_urc_mode()
-                && reported_empty
-                && !skip_next_probe
-                && last_probe_at.is_some_and(|at| at.elapsed() < super::core::URC_SIM_FALLBACK)
-            {
-                let started = Instant::now();
-                let reported = {
+            let listen_for = last_probe_at
+                .map(|at| super::core::URC_SIM_FALLBACK.saturating_sub(at.elapsed()))
+                .filter(|left| *left >= Duration::from_secs(2));
+            if let Some(listen_for) = listen_for.filter(|_| super::core::full_urc_mode() && reported_empty && !skip_next_probe) {
+                // The lock covers the open only: a manual restart stops this worker, which closes the port.
+                let stream = {
                     let port_lock = self.port_open_lock(&com_port).await;
                     let _port_open_guard = port_lock.lock().await;
-                    Modem::wait_for_sim_report(&com_port, baud_rate, URC_LISTEN_WINDOW).await
+                    Modem::open_sim_listener(&com_port, baud_rate).await
                 };
+                let reported = match stream {
+                    Some(stream) => Modem::listen_for_sim(&com_port, stream, listen_for).await,
+                    None => false,
+                };
+                tokio::time::sleep(WINDOWS_PORT_REOPEN_SETTLE).await;
                 if reported {
                     log::info!("Port {} reported a SIM (+CPIN/+QSIMSTAT); initialising now", com_port);
                     skip_next_probe = true;
                 } else {
-                    if started.elapsed() < Duration::from_secs(1) {
+                    if last_probe_at.is_some_and(|at| at.elapsed() < super::core::URC_SIM_FALLBACK) {
                         tokio::time::sleep(probe_interval).await;
                     }
                     continue;
@@ -977,12 +983,15 @@ impl ModemManager {
                         continue;
                     }
                 }
-                // A full init now and then still catches a SIM the module did not notice.
-                if no_sim_probes % NO_SIM_FULL_INIT_EVERY != 1 {
+                // A full init now and then still catches a SIM the module did not notice. Not in full
+                // URC mode: the listener asks the slot, and those inits held the 3 init slots while a
+                // reinserted SIM waited (local 12-26 15:33: 20 empty ports queued ahead of COM1).
+                if super::core::full_urc_mode() || no_sim_probes % NO_SIM_FULL_INIT_EVERY != 1 {
                     tokio::time::sleep(probe_interval).await;
                     continue;
                 }
-            } else {
+            } else if probe == QuickProbe::Present || probe_miss_streak >= 1 {
+                // Kept over one unanswered probe: right after a handle closes, that is its late release.
                 no_sim_probes = 0;
                 no_sim_since = None;
             }

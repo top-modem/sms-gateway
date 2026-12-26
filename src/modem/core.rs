@@ -1112,46 +1112,73 @@ impl Modem {
         Self::quick_probe_state(com_port, baud_rate).await == QuickProbe::Present
     }
 
-    /// Full URC mode, port without a SIM: listens for the module's SIM reports instead of polling
-    /// AT+CPIN?. True after `+CPIN: READY`, or once `+QSIMSTAT: 1,1` has had 30 s to become READY.
-    pub async fn wait_for_sim_report(com_port: &str, baud_rate: u32, window: Duration) -> bool {
-        const READY_WAIT: Duration = Duration::from_secs(30);
-        let open_result = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::task::spawn_blocking({
-                let port = com_port.to_string();
-                move || {
-                    tokio_serial::new(&port, baud_rate)
-                        .timeout(Duration::from_millis(300))
-                        .flow_control(tokio_serial::FlowControl::None)
-                        .open_native_async()
-                }
-            }),
-        )
-        .await;
-        let Ok(Ok(Ok(mut stream))) = open_result else { return false };
-        // Reporting is off again after every module reboot; it does not read the SIM.
-        if !matches!(tokio::time::timeout(Duration::from_secs(2), async {
-            stream.write_all(b"AT+QSIMSTAT=1\r\n").await?;
+    /// Opens an empty slot's port for `listen_for_sim`. A handle closed a moment ago is released
+    /// late on Windows, so the open is retried for a few seconds.
+    pub async fn open_sim_listener(com_port: &str, baud_rate: u32) -> Option<SerialStream> {
+        for attempt in 0..6 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let opened = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking({
+                    let port = com_port.to_string();
+                    move || {
+                        tokio_serial::new(&port, baud_rate)
+                            .timeout(Duration::from_millis(300))
+                            .flow_control(tokio_serial::FlowControl::None)
+                            .open_native_async()
+                    }
+                }),
+            )
+            .await;
+            if let Ok(Ok(Ok(stream))) = opened {
+                return Some(stream);
+            }
+        }
+        None
+    }
+
+    async fn write_listener_command(stream: &mut SerialStream, command: &[u8]) -> bool {
+        matches!(tokio::time::timeout(Duration::from_secs(2), async {
+            stream.write_all(command).await?;
             stream.flush().await
-        }).await, Ok(Ok(()))) {
+        }).await, Ok(Ok(())))
+    }
+
+    /// Full URC mode, port without a SIM: waits for the module's SIM reports instead of polling
+    /// AT+CPIN?. True after `+CPIN: READY`, or once an inserted slot has had 30 s to become READY.
+    pub async fn listen_for_sim(com_port: &str, mut stream: SerialStream, window: Duration) -> bool {
+        const READY_WAIT: Duration = Duration::from_secs(30);
+        // READY may have been reported while the port was closed: ask once the slot shows a card.
+        const CPIN_AFTER: Duration = Duration::from_secs(3);
+        // Reporting is off after every module reboot; the query reads the card-detect pin, not the SIM.
+        if !Self::write_listener_command(&mut stream, b"AT+QSIMSTAT=1;+QSIMSTAT?\r\n").await {
             return false;
         }
         let mut deadline = tokio::time::Instant::now() + window;
+        let mut cpin_at: Option<tokio::time::Instant> = None;
         let mut inserted = false;
         let mut pending = String::new();
         let mut buf = [0u8; 256];
         loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 return inserted;
             }
-            match tokio::time::timeout(left, stream.read(&mut buf)).await {
+            if cpin_at.is_some_and(|at| at <= now) {
+                cpin_at = None;
+                if !Self::write_listener_command(&mut stream, b"AT+CPIN?\r\n").await {
+                    return inserted;
+                }
+            }
+            let until = cpin_at.map_or(deadline, |at| at.min(deadline));
+            match tokio::time::timeout(until.saturating_duration_since(now), stream.read(&mut buf)).await {
                 Ok(Ok(0)) => return false,
                 Ok(Ok(n)) => pending.push_str(&String::from_utf8_lossy(&buf[..n])),
                 Ok(Err(error)) if error.kind() == io::ErrorKind::TimedOut => continue,
                 Ok(Err(_)) => return false,
-                Err(_) => return inserted,
+                Err(_) => continue,
             }
             while let Some(end) = pending.find('\n') {
                 let line: String = pending.drain(..=end).collect();
@@ -1163,11 +1190,14 @@ impl Modem {
                     "+QSIMSTAT: 1,1" if !inserted => {
                         note_sim_presence_urc(com_port, true);
                         inserted = true;
-                        deadline = deadline.max(tokio::time::Instant::now() + READY_WAIT);
+                        let now = tokio::time::Instant::now();
+                        deadline = deadline.max(now + READY_WAIT);
+                        cpin_at = Some(now + CPIN_AFTER);
                     }
                     "+QSIMSTAT: 1,0" | "+CPIN: NOT INSERTED" | "+CPIN: NOT READY" => {
                         note_sim_presence_urc(com_port, false);
                         inserted = false;
+                        cpin_at = None;
                     }
                     _ => {}
                 }

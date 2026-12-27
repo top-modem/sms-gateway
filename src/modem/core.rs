@@ -73,8 +73,10 @@ impl SimPacing {
     /// waiting ~3 min (UK 2026-12-11) although AT+CFUN=1,1 recovers them at once.
     const OUTAGE_MAX: Duration = Duration::from_secs(60);
     const OUTAGE_REARM: Duration = Duration::from_secs(600);
-    /// The pool firmware recovers CME 13 modules with AT+CFUN=1,1 (44 at once, all READY).
-    const REBOOTS_PER_MINUTE: usize = 20;
+    /// The pool firmware recovers CME 13 modules with AT+CFUN=1,1: 44 at once, all READY; UK
+    /// 12-26 17:43 all 128 restarted at once were READY within 6 min, while 20 a minute kept a
+    /// start with every SIM in CME 13 down for minutes.
+    const REBOOTS_PER_MINUTE: usize = 64;
 
     /// Records a SIM failure; true while failures look like a SIM bank / network outage.
     pub(crate) fn note_failure(&self, com_port: &str) -> bool {
@@ -374,8 +376,6 @@ pub(crate) fn sim_event_at(com_port: &str) -> Option<Instant> {
 
 /// Full URC mode: a SIM is polled with AT+CPIN? only this often unless the module reports a change.
 pub(crate) const URC_SIM_FALLBACK: Duration = Duration::from_secs(30);
-/// A remote SIM bank drops a slot for a moment (`1,0` then `1,1`); a report lasting this long is a removal.
-pub(crate) const SIM_URC_DEBOUNCE: Duration = Duration::from_secs(10);
 
 /// How long the module has reported its SIM slot empty (URC mode only).
 pub(crate) fn sim_removed_for(com_port: &str) -> Option<Duration> {

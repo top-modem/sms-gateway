@@ -887,9 +887,7 @@ impl ModemManager {
         let mut no_sim_since: Option<Instant> = None;
         let mut no_sim_resets: u8 = 0;
         let mut last_no_sim_reset: Option<Instant> = None;
-        // A SIM reported removed: listen first; probing the port its modem just closed fails.
-        let mut last_probe_at: Option<Instant> = (super::core::full_urc_mode()
-            && super::core::sim_removed_for(&com_port).is_some()).then(Instant::now);
+        let mut last_probe_at: Option<Instant> = None;
 
         loop {
             // If the port is no longer in the unavailable list, this worker is done.
@@ -904,11 +902,12 @@ impl ModemManager {
                 continue;
             }
 
-            // Full URC mode: an empty slot keeps its port open and waits for the module to report a
-            // SIM until the fallback probe is due. Reopening every few seconds lost reports: the
+            // Full URC mode: a slot AT+CPIN? found empty keeps its port open and waits for the module to
+            // report a SIM until the fallback probe is due. Reopening every few seconds lost reports: the
             // closed handle is released late and the port stayed shut for seconds (local 12-26 COM1).
-            let reported_empty = no_sim_since.is_some()
-                || super::core::sim_removed_for(&com_port).is_some_and(|removed| removed < super::core::SIM_SWAP_WAIT);
+            // Not for CME 13 after a `1,0` report: a pool rotation, which needs the recovery reboot and
+            // never reports READY before it (UK 12-27: listening kept ports down 201 s instead of 70 s).
+            let reported_empty = no_sim_since.is_some();
             let listen_for = last_probe_at
                 .map(|at| super::core::URC_SIM_FALLBACK.saturating_sub(at.elapsed()))
                 .filter(|left| *left >= Duration::from_secs(2));
@@ -2579,6 +2578,7 @@ impl ModemManager {
             }
             v
         };
+        let total_active = active_entries.len();
         let active_entries: Vec<(String, Arc<Modem>)> = if super::core::full_urc_mode() {
             let unreadable = self.sim_unreadable_ports.read().await.clone();
             let revalidating = self.identity_revalidating_ports.read().await.clone();
@@ -2712,9 +2712,7 @@ impl ModemManager {
                         .unwrap_or(false)
                         || status_error
                             .as_deref()
-                            .is_some_and(Self::is_sim_absent_error)
-                        || (super::core::full_urc_mode() && super::core::sim_removed_for(&modem.com_port)
-                            .is_some_and(|removed| removed >= super::core::SIM_URC_DEBOUNCE));
+                            .is_some_and(Self::is_sim_absent_error);
 
                     // Many modems do not emit an explicit "NOT INSERTED" after a
                     // hot pull; AT+CPIN? just returns an empty/non-READY response
@@ -3096,8 +3094,9 @@ impl ModemManager {
         }
         let mut demotions: Vec<(String, String, Arc<Modem>)> = Vec::new();
         log::info!(
-            "Rechecking {} active modem(s) for SIM presence",
-            active_entries_len
+            "Rechecking {} of {} active modem(s) for SIM presence",
+            active_entries_len,
+            total_active
         );
         while let Some(result) = demotion_futs.next().await {
             match result {
@@ -3233,7 +3232,8 @@ impl ModemManager {
                         *count
                     };
 
-                    // Full URC mode: the module reported the removal and AT+CPIN? confirmed it.
+                    // Full URC mode: the module reported the removal and AT+CPIN? said not inserted. A pool
+                    // rotation also reports `1,0` but answers CME 13: that never reaches here (UK 12-27).
                     let reported_removed = super::core::full_urc_mode() && super::core::sim_removed_for(&com_port).is_some();
                     let required_failures = if reported_removed { 1 } else { SIM_PROBE_FAILURE_THRESHOLD };
 
@@ -5261,7 +5261,12 @@ impl ModemManager {
             }
             if line.starts_with("+QIND: \"act\"") {
                 if let Some(act) = super::core::note_access_report(&modem.com_port, &line) {
-                    log::info!("[URC {}] network type on {}: {}", sim_id, modem.com_port, act);
+                    // UNKNOWN comes with every pool SIM rotation (UK 12-27: 5,400 of 17,000 lines).
+                    if act == "UNKNOWN" {
+                        log::debug!("[URC {}] network type on {}: {}", sim_id, modem.com_port, act);
+                    } else {
+                        log::info!("[URC {}] network type on {}: {}", sim_id, modem.com_port, act);
+                    }
                 }
                 continue;
             }

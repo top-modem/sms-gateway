@@ -959,22 +959,16 @@ impl ModemManager {
                 unanswered_since = None;
                 no_sim_probes = no_sim_probes.wrapping_add(1);
                 let since = *no_sim_since.get_or_insert_with(Instant::now);
-                // Full URC mode: the card-detect pin reported the slot empty, so reboots are rare (local
-                // 12-26: 116 reboots of 24 empty slots in 10 min); a pool that presented a SIM the module
-                // missed still gets one (UK 12-11).
-                let slot_reported_empty = super::core::full_urc_mode() && super::core::sim_removed_for(&com_port).is_some();
-                let (reset_after, reset_every, reset_max) = if slot_reported_empty {
-                    (Duration::from_secs(600), Duration::from_secs(600), 2)
-                } else {
-                    (NO_SIM_RESET_AFTER, NO_SIM_RESET_EVERY, NO_SIM_RESET_MAX)
-                };
-                if since.elapsed() >= reset_after
-                    && no_sim_resets < reset_max
-                    && last_no_sim_reset.is_none_or(|at| at.elapsed() >= reset_every)
+                // Also when the slot reported `1,0`: after a pool rotation and its recovery reboot many
+                // modules answer CME 10 until one more reboot; holding those back 10 min kept 75 UK ports
+                // on "SIM removed" for 10+ min (12-27/28, also after every start).
+                if since.elapsed() >= NO_SIM_RESET_AFTER
+                    && no_sim_resets < NO_SIM_RESET_MAX
+                    && last_no_sim_reset.is_none_or(|at| at.elapsed() >= NO_SIM_RESET_EVERY)
                     && super::core::sim_pacing().take_reboot_slot()
                 {
                     log::warn!("[auto-recover {}] no SIM reported for {} s; sending AT+CFUN=1,1 so the module reads the SIM again ({}/{})",
-                        com_port, since.elapsed().as_secs(), no_sim_resets + 1, reset_max);
+                        com_port, since.elapsed().as_secs(), no_sim_resets + 1, NO_SIM_RESET_MAX);
                     let sent = {
                         let port_lock = self.port_open_lock(&com_port).await;
                         let _port_open_guard = port_lock.lock().await;
@@ -2898,7 +2892,8 @@ impl ModemManager {
                             .map(|t| t.elapsed() < Duration::from_secs(180))
                             .unwrap_or(false);
                         if recently_ready {
-                            log::warn!(
+                            // Every CME 13 port repeats this every few seconds (UK 12-27/28: 102,000 lines).
+                            log::debug!(
                                 "Suppressing non-explicit SIM-absent sample on {} (was {}, status={:?}, status_err={:?}, imsi_err={:?}): port was READY within the last 180s; keeping active.",
                                 modem.com_port,
                                 iccid,

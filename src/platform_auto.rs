@@ -280,7 +280,7 @@ async fn remove_missing_numbers(
         || (!active.contains(sim_id) && uploads.iter().any(|(uploaded, _, _)| uploaded == sim_id));
     state.missing_since.retain(|key, _| still_missing(key));
     state.no_sim_since.retain(|key, _| still_missing(key));
-    let cards = SimCard::query_all().await?;
+    let cards = SimCard::query_by_ids(&uploads.iter().map(|(sim_id, _, _)| sim_id.clone()).collect::<Vec<_>>()).await?;
     // RedLine replaces the number on a Phone_ComName when another number is uploaded with it.
     let uploaded_ports: HashMap<String, String> = uploads.iter()
         .filter_map(|(sim_id, _, port)| port.clone().map(|port| (sim_id.clone(), port)))
@@ -389,7 +389,7 @@ async fn upload_ready_numbers(
     account: &Account,
     settings: &AutoUploadSettings,
 ) -> anyhow::Result<()> {
-    let cards = SimCard::query_all().await?;
+    let cards = SimCard::query_by_ids(&mm.get_sim_ids().await).await?;
     let uploaded: HashSet<String> = crate::db::all_sim_platforms().await?
         .into_iter()
         .filter(|(_, platform)| platform == account.platform.id())
@@ -484,7 +484,7 @@ async fn remove_own_numbers(client: &reqwest::Client, account: &Account) {
 pub async fn delete_own_numbers(client: &reqwest::Client, account: &Account) -> anyhow::Result<usize> {
     let tag = account.platform.id();
     let uploads = crate::db::platform_uploads(tag).await?;
-    let cards = SimCard::query_all().await?;
+    let cards = SimCard::query_by_ids(&uploads.iter().map(|(sim_id, _, _)| sim_id.clone()).collect::<Vec<_>>()).await?;
     let numbers: Vec<(String, String)> = uploads.into_iter().filter_map(|(sim_id, country_id, _)| {
         let phone: String = cards.iter().find(|card| card.id == sim_id)?.phone_number.as_deref()?
             .chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
@@ -575,7 +575,7 @@ async fn reupload_lost_numbers(mm: &ModemManager, client: &reqwest::Client, acco
             continue;
         }
         let active: HashSet<String> = mm.get_sim_ids().await.into_iter().collect();
-        let cards: Vec<SimCard> = SimCard::query_all().await?.into_iter()
+        let cards: Vec<SimCard> = SimCard::query_by_ids(&active.iter().cloned().collect::<Vec<_>>()).await?.into_iter()
             .filter(|card| active.contains(&card.id)
                 && uploads.iter().any(|(sim_id, country_id, _)| *sim_id == card.id && *country_id == country))
             .collect();
@@ -611,7 +611,7 @@ async fn delete_orphaned_numbers(mm: &ModemManager, client: &reqwest::Client, ac
     let platform = account.platform;
     let active: HashSet<String> = mm.get_sim_ids().await.into_iter().collect();
     let marked: HashSet<String> = crate::db::platform_uploads(platform.id()).await?.into_iter().map(|(sim_id, _, _)| sim_id).collect();
-    let keep: HashSet<String> = SimCard::query_all().await?.into_iter()
+    let keep: HashSet<String> = SimCard::query_by_ids(&active.union(&marked).cloned().collect::<Vec<_>>()).await?.into_iter()
         .filter(|card| active.contains(&card.id) || marked.contains(&card.id))
         .filter_map(|card| card.phone_number)
         .map(|phone| phone.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect())

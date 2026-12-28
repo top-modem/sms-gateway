@@ -1822,7 +1822,8 @@ impl Modem {
                 Ok(()) => return Ok(()),
                 Err(error) if Self::sms_service_not_ready(&error) && attempt < 5 => {
                     note_sim_trouble(&self.com_port);
-                    log::warn!(
+                    // Normal for a few seconds after every SIM change (UK 12-27/28: 51,000 lines).
+                    log::debug!(
                         "[{}] SMS storage is not ready ({}); retry {}/5",
                         self.com_port,
                         error,
@@ -2375,8 +2376,8 @@ impl Modem {
             log::warn!("Skipping SMS upload: SIM ID is empty on device {}", self.name);
             return;
         }
-        let card = match SimCard::query_all().await {
-            Ok(cards) => cards.into_iter().find(|c| c.id == sim_id),
+        let card = match SimCard::find_by_id(&sim_id).await {
+            Ok(card) => card,
             Err(e) => {
                 log::warn!("[{}] Skipping SMS upload: failed to query sim_cards: {}", sim_id, e);
                 return;
@@ -3971,6 +3972,8 @@ impl Modem {
             if let Err(e) = self.set_nwscanmode(mode).await {
                 warn!("[USSD {}] restore nwscanmode {} attempt {}/3 failed: {}", self.com_port, mode, attempt, e);
             } else {
+                // Read at once it still gave the old mode (UK 12-27: 3,666 times, right the next attempt).
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 match self.nwscanmode().await {
                     Ok(current) if current == mode => return true,
                     Ok(current) => warn!("[USSD {}] nwscanmode is still {} after setting {} (attempt {}/3)", self.com_port, current, mode, attempt),

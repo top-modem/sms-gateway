@@ -1183,7 +1183,8 @@ impl SimCard {
         Self::bulk_insert(std::slice::from_ref(self)).await
     }
 
-    /// 8. 查询全部
+    /// 8. 查询全部. The table keeps every SIM a pool ever presented (UK 12-28: 77,000 rows,
+    /// 2.3 s per read): use `find_by_id` / `query_by_ids` / `query_listed` wherever possible.
     pub async fn query_all() -> Result<Vec<Self>> {
         let pool = get_pool()?;
         let sim_cards = sqlx::query_as::<_, SimCard>(
@@ -1192,6 +1193,50 @@ impl SimCard {
         .fetch_all(pool)
         .await?;
         Ok(sim_cards)
+    }
+
+    pub async fn find_by_id(id: &str) -> Result<Option<Self>> {
+        Ok(Self::find_by_conditions(Some(id), None, None, None).await?.into_iter().next())
+    }
+
+    pub async fn query_by_ids(ids: &[String]) -> Result<Vec<Self>> {
+        let mut cards = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            cards.extend(Self::get_by_ids(&refs).await?.into_values());
+        }
+        Ok(cards)
+    }
+
+    /// ICCIDs whose number is one of `phones`.
+    pub async fn ids_for_phones(phones: &[&str]) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for chunk in phones.chunks(500) {
+            let mut query = QueryBuilder::new("SELECT id FROM sim_cards WHERE phone_number IN (");
+            let mut separated = query.separated(", ");
+            for phone in chunk {
+                separated.push_bind(*phone);
+            }
+            separated.push_unseparated(")");
+            ids.extend(query.build_query_scalar::<String>().fetch_all(get_pool()?).await?);
+        }
+        Ok(ids)
+    }
+
+    /// The cards the panel lists: SIMs with messages, calls or platform marks, plus `ids` (the SIMs in ports).
+    pub async fn query_listed(ids: &[String]) -> Result<Vec<Self>> {
+        let mut cards: Vec<Self> = sqlx::query_as(
+            "SELECT id, imsi, phone_number, phone_number_source, operator_name, alias, country_code, created_at, updated_at FROM sim_cards
+             WHERE id IN (SELECT sim_id FROM sms UNION SELECT sim_id FROM calls UNION SELECT sim_id FROM sim_platforms)
+                OR COALESCE(alias, '') != ''
+             ORDER BY created_at",
+        )
+        .fetch_all(get_pool()?)
+        .await?;
+        let listed: HashSet<String> = cards.iter().map(|card| card.id.clone()).collect();
+        let missing: Vec<String> = ids.iter().filter(|id| !listed.contains(*id)).cloned().collect();
+        cards.extend(Self::query_by_ids(&missing).await?);
+        Ok(cards)
     }
 
     /// 工具方法：获取有效别名（非数据库操作）

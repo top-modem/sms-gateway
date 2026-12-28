@@ -412,7 +412,9 @@ async fn run(
             let prompt = progress.prompt_transcript.as_deref().unwrap_or("");
             // Once the IVR hung up, both readings are in the prompt; without a known length the
             // reading the other contains is the code (UK: 60 s waits ended in "No clear press instruction").
-            let code = crate::transcribe::code_for_lengths(prompt, &code_lengths_for(prompt, &progress.code_lengths))
+            let lengths = code_lengths_for(prompt, &progress.code_lengths);
+            let code = crate::transcribe::code_for_lengths(prompt, &lengths)
+                .or_else(|| crate::transcribe::trimmed_reading(prompt, &lengths))
                 .or_else(|| remote_ended.then(|| crate::transcribe::agreed_reading(prompt)).flatten());
             match code {
                 Some(code) => Ok(VoicePrompt::DirectOtp(code)),
@@ -464,7 +466,8 @@ async fn run(
             let both = format!("{} {}", progress.prompt_transcript.as_deref().unwrap_or(""), code_text);
             let otp = crate::transcribe::is_vinted_ivr(&both).then(|| crate::transcribe::vinted_code(&both)).flatten()
                 .or_else(|| crate::transcribe::repeated_voice_otp(&both))
-                .or_else(|| crate::transcribe::code_for_lengths(&both, &code_lengths_for(&both, &progress.code_lengths))).map(Ok)
+                .or_else(|| crate::transcribe::code_for_lengths(&both, &code_lengths_for(&both, &progress.code_lengths)))
+                .or_else(|| crate::transcribe::trimmed_reading(&both, &code_lengths_for(&both, &progress.code_lengths))).map(Ok)
                 .unwrap_or_else(|| crate::transcribe::extract_voice_otp(&code_text, settings.otp_length))
                 .or_else(|_| crate::transcribe::extract_voice_otp(&both, settings.otp_length))
                 .or_else(|error| if code_text.is_empty() { Err(error) } else { spoken_code(&code_text, settings.otp_length) })

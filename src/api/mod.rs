@@ -248,7 +248,7 @@ pub async fn run_api(
         .route("/contacts/{id}", delete(delete_contact_by_id))
         .route("/conversation", get(get_conversation))
         .route("/conversations/{id}/unread", post(get_conversation_unread))
-        .route("/sim-cards", get(get_all_sim_cards)) // 保留用于管理
+        .route("/sim-cards", get(get_all_sim_cards).with_state(modem_manager.clone())) // 保留用于管理
         .route("/sims/stats", get(get_sim_sms_stats))
         .route(
             "/sims/force-register",
@@ -2577,8 +2577,14 @@ async fn get_sim_sms_stats() -> Response {
     }
 }
 
-async fn get_all_sim_cards() -> Response {
-    match SimCard::query_all().await {
+async fn get_all_sim_cards(State(modem_manager): State<ModemManagerRef>) -> Response {
+    // Every SIM a pool ever presented is kept (UK: 77,000); the panel needs those in or last seen
+    // in a port and those with messages, calls or platform marks.
+    let mut ids = modem_manager.get_sim_ids().await;
+    for snapshot in modem_manager.get_port_runtime_snapshots().await {
+        ids.extend(snapshot.active_sim_id.into_iter().chain(snapshot.last_sim_id));
+    }
+    match SimCard::query_listed(&ids).await {
         Ok(sim_cards) => (StatusCode::OK, Json(sim_cards)).into_response(),
         Err(e) => {
             error!("Failed to get SIM cards: {}", e);
@@ -2646,9 +2652,9 @@ async fn update_sim_alias(
     State(modem_manager): State<ModemManagerRef>,
     Json(request): Json<UpdateAliasRequest>,
 ) -> Response {
-    match SimCard::query_all().await {
-        Ok(sim_cards) => {
-            if let Some(mut sim_card) = sim_cards.into_iter().find(|s| s.id == sim_id) {
+    match SimCard::find_by_id(&sim_id).await {
+        Ok(found) => {
+            if let Some(mut sim_card) = found {
                 match sim_card.update_alias(request.alias.clone()).await {
                     Ok(_) => {
                         // Update cache
@@ -2678,9 +2684,9 @@ async fn update_sim_phone(
     State(modem_manager): State<ModemManagerRef>,
     Json(request): Json<UpdatePhoneRequest>,
 ) -> Response {
-    match SimCard::query_all().await {
-        Ok(sim_cards) => {
-            if let Some(mut sim_card) = sim_cards.into_iter().find(|s| s.id == sim_id) {
+    match SimCard::find_by_id(&sim_id).await {
+        Ok(found) => {
+            if let Some(mut sim_card) = found {
                 match sim_card
                     .update_phone_number(request.phone_number.clone())
                     .await
@@ -2769,9 +2775,9 @@ async fn set_sim_phone_number(
     }
 
     // 2. Persist the number in the database and refresh the in-memory cache.
-    match SimCard::query_all().await {
-        Ok(sim_cards) => {
-            if let Some(mut sim_card) = sim_cards.into_iter().find(|s| s.id == sim_id) {
+    match SimCard::find_by_id(&sim_id).await {
+        Ok(found) => {
+            if let Some(mut sim_card) = found {
                 match sim_card.update_phone_number(Some(normalized.to_string())).await {
                     Ok(_) => {
                         modem_manager.update_sim_cache(sim_card.clone()).await;
@@ -3059,7 +3065,7 @@ async fn firefox_upload(
     };
 
     // Resolve phone numbers for the selected SIMs.
-    let sim_cards = match SimCard::query_all().await {
+    let sim_cards = match SimCard::query_by_ids(&request.sim_ids).await {
         Ok(cards) => cards,
         Err(e) => {
             return (
@@ -3213,11 +3219,8 @@ struct DeleteBatchEntry {
 
 /// SIM ids whose number is one of `phones`.
 async fn sim_ids_for_phones<'a>(phones: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let wanted: HashSet<&str> = phones.into_iter().collect();
-    SimCard::query_all().await.unwrap_or_default().into_iter()
-        .filter(|card| card.phone_number.as_deref().is_some_and(|phone| wanted.contains(phone)))
-        .map(|card| card.id)
-        .collect()
+    let wanted: Vec<&str> = phones.into_iter().collect();
+    SimCard::ids_for_phones(&wanted).await.unwrap_or_default()
 }
 
 async fn firefox_delete_batch(Json(request): Json<FirefoxDeleteBatchRequest>) -> Response {
@@ -3625,7 +3628,7 @@ async fn firefox_money_stats(State(modem_manager): State<ModemManagerRef>) -> Re
         }
     }
 
-    let sim_cards = match SimCard::query_all().await {
+    let sim_cards = match SimCard::query_by_ids(&modem_manager.get_sim_ids().await).await {
         Ok(cards) => cards,
         Err(e) => {
             return (

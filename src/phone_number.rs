@@ -794,10 +794,10 @@ fn extract_com_index(port: &str) -> u32 {
 }
 
 async fn find_sim_id_by_iccid(iccid: &str) -> Option<String> {
-    SimCard::query_all()
+    SimCard::find_by_id(iccid.trim())
         .await
         .ok()
-        .and_then(|cards| cards.into_iter().find(|c| c.id.trim() == iccid.trim()))
+        .flatten()
         .map(|c| c.id)
 }
 
@@ -811,11 +811,7 @@ async fn write_phone_number(
     phone: &str,
 ) -> anyhow::Result<()> {
     mm.set_sim_phone_number(sim_id, phone).await?;
-    if let Some(mut sim_card) = SimCard::query_all()
-        .await?
-        .into_iter()
-        .find(|s| s.id == sim_id)
-    {
+    if let Some(mut sim_card) = SimCard::find_by_id(sim_id).await? {
         sim_card
             .update_phone_number(Some(phone.to_string()))
             .await?;

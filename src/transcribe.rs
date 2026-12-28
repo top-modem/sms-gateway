@@ -400,6 +400,26 @@ pub(crate) fn code_for_lengths(text: &str, lengths: &[usize]) -> Option<String> 
     (candidates.len() == 1).then(|| candidates.into_iter().next().unwrap())
 }
 
+/// No reading has an awaited length: recognition added digits after one reading and dropped one
+/// from the other (UK 12-28 WeChat "验证码是87752112。…验证码是77521", code 877521; 8 of 57 WeChat
+/// codes were lost as 5 or 8 digits). The code is a longer reading's first digits that hold the other.
+pub(crate) fn trimmed_reading(text: &str, lengths: &[usize]) -> Option<String> {
+    let runs = spoken_digit_runs(text).ok()?;
+    let mut codes = std::collections::BTreeSet::new();
+    for &length in lengths {
+        for long in runs.iter().filter(|run| run.len() > length) {
+            let head = &long[..length];
+            let backed = runs.iter().any(|other| {
+                other.len() + 1 >= length && other.len() <= length && head.contains(other.as_str())
+            });
+            if backed {
+                codes.insert(head.to_string());
+            }
+        }
+    }
+    (codes.len() == 1).then(|| codes.into_iter().next().unwrap())
+}
+
 /// Without a known code length: the reading the other reading contains, as recognition tends to
 /// add digits to one of them ("three, one, eight, five, I repeat, three, one, eight, five, seven"
 /// → 3185), or the only 4–8 digit number when the IVR read it once.
@@ -757,6 +777,21 @@ mod voice_otp_tests {
         ] {
             assert_eq!(agreed_reading(text).as_deref(), Some(code), "{}", text);
         }
+    }
+
+    #[test]
+    fn wechat_reading_with_extra_digits_is_cut_to_the_awaited_length() {
+        for (text, code) in [
+            ("你好，你的认证码是87752112。你好，你的认证码是77521。", "877521"),
+            ("你好，你的验证码是7394417。你好，你的验证码是73944。", "739441"),
+            ("一千你好，你的验证码是48762711。你好的，验证码是487627。", "487627"),
+        ] {
+            assert_eq!(code_for_lengths(text, &[6]).or_else(|| trimmed_reading(text, &[6])).as_deref(), Some(code), "{}", text);
+        }
+        assert_eq!(trimmed_reading("验证码是8716152。验证码是87161", &[6]).as_deref(), Some("871615"));
+        // Readings that differ inside the code, or a single reading, settle nothing.
+        assert_eq!(trimmed_reading("验证码是8716152。验证码是87261", &[6]), None);
+        assert_eq!(trimmed_reading("验证码是87752112。", &[6]), None);
     }
 
     #[test]

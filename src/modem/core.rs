@@ -1098,7 +1098,7 @@ impl Modem {
     const SERIAL_OPEN_TIMEOUT_SECS: u64 = 20;
 
     async fn create_serial_connection(com_port: &str, baud_rate: u32) -> io::Result<SerialStream> {
-        let port_name = com_port.to_string();
+        let port_name = crate::config::resolve_serial_path(com_port);
         let port_name_for_err = port_name.clone();
         let open_task = tokio::task::spawn_blocking(move || {
             tokio_serial::new(&port_name, baud_rate)
@@ -1148,7 +1148,7 @@ impl Modem {
         let open_result = tokio::time::timeout(
             OPEN_TIMEOUT,
             tokio::task::spawn_blocking({
-                let port = com_port.to_string();
+                let port = crate::config::resolve_serial_path(com_port);
                 move || {
                     tokio_serial::new(&port, baud_rate)
                         .timeout(READ_TIMEOUT)
@@ -1234,7 +1234,7 @@ impl Modem {
             let opened = tokio::time::timeout(
                 Duration::from_secs(2),
                 tokio::task::spawn_blocking({
-                    let port = com_port.to_string();
+                    let port = crate::config::resolve_serial_path(com_port);
                     move || {
                         tokio_serial::new(&port, baud_rate)
                             .timeout(Duration::from_millis(300))
@@ -2095,7 +2095,7 @@ impl Modem {
         let open_result = tokio::time::timeout(
             Duration::from_secs(2),
             tokio::task::spawn_blocking({
-                let port = com_port.to_string();
+                let port = crate::config::resolve_serial_path(com_port);
                 move || {
                     tokio_serial::new(&port, baud_rate)
                         .timeout(Duration::from_millis(300))

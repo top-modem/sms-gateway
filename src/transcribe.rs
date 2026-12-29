@@ -149,6 +149,18 @@ pub(crate) fn resolve_local_file(configured: Option<&str>, bundled: &[&str]) -> 
             }
         }
     }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for relative in bundled {
+            if !relative.contains('/') && !relative.contains('\\') {
+                if let Some(found) = std::env::split_paths(&paths)
+                    .map(|directory| directory.join(relative))
+                    .find(|candidate| candidate.is_file())
+                {
+                    return Some(found.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
     None
 }
 

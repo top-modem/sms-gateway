@@ -38,4 +38,18 @@ pub fn play_sms_upload_success_sound() {
             .stderr(std::process::Stdio::null())
             .spawn();
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        let wav_path = Path::new("sound").join("sms.wav");
+        if !wav_path.exists() {
+            return;
+        }
+        let _ = std::process::Command::new("aplay")
+            .arg("-q")
+            .arg(&wav_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
 }

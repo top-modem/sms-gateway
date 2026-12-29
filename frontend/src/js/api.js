@@ -579,37 +579,37 @@ class ApiClient {
 
     /** Enter eSIM-management mode on a port (acquires the machine-wide lock). */
     async esimEnter(com) {
-        return FetchApi.post(`/api/esim/${com}/session/enter`);
+        return FetchApi.post(`/api/esim/${encodeURIComponent(com)}/session/enter`);
     }
 
     /** Exit eSIM-management mode and release the lock. */
     async esimExit(com) {
-        return FetchApi.post(`/api/esim/${com}/session/exit`);
+        return FetchApi.post(`/api/esim/${encodeURIComponent(com)}/session/exit`);
     }
 
     /** Abnormal-state recovery (ath0). */
     async esimReset(com) {
-        return FetchApi.post(`/api/esim/${com}/reset`);
+        return FetchApi.post(`/api/esim/${encodeURIComponent(com)}/reset`);
     }
 
     /** Read eUICC chip info (EID, default SM-DP+). */
     async esimChip(com) {
-        return FetchApi.get(`/api/esim/${com}/chip`);
+        return FetchApi.get(`/api/esim/${encodeURIComponent(com)}/chip`);
     }
 
     /** List installed profiles. */
     async esimProfiles(com) {
-        return FetchApi.get(`/api/esim/${com}/profiles`);
+        return FetchApi.get(`/api/esim/${encodeURIComponent(com)}/profiles`);
     }
 
     /** Cached EID + profile inventory (no eSIM session needed). */
     async esimInventory(com) {
-        return FetchApi.get(`/api/esim/${com}/inventory`);
+        return FetchApi.get(`/api/esim/${encodeURIComponent(com)}/inventory`);
     }
 
     /** Read EID + profiles from the card (enters/exits eSIM mode when needed). */
     async esimRefreshInventory(com) {
-        return FetchApi.post(`/api/esim/${com}/inventory/refresh`);
+        return FetchApi.post(`/api/esim/${encodeURIComponent(com)}/inventory/refresh`);
     }
 
     /** Save the configured phone number of a profile (stored by ICCID). */
@@ -623,36 +623,36 @@ class ApiClient {
      * @param {{activation_code?:string, confirmation_code?:string, phone_number?:string, enable?:boolean}} body
      */
     async esimDownload(com, body) {
-        return FetchApi.post(`/api/esim/${com}/profiles/download`, body);
+        return FetchApi.post(`/api/esim/${encodeURIComponent(com)}/profiles/download`, body);
     }
 
     async esimEnable(com, iccid, refreshFlag = true) {
-        return FetchApi.post(`/api/esim/${com}/profiles/enable`, { iccid, refresh_flag: refreshFlag });
+        return FetchApi.post(`/api/esim/${encodeURIComponent(com)}/profiles/enable`, { iccid, refresh_flag: refreshFlag });
     }
 
     async esimDisable(com, iccid, refreshFlag = true) {
-        return FetchApi.post(`/api/esim/${com}/profiles/disable`, { iccid, refresh_flag: refreshFlag });
+        return FetchApi.post(`/api/esim/${encodeURIComponent(com)}/profiles/disable`, { iccid, refresh_flag: refreshFlag });
     }
 
     async esimDelete(com, iccid) {
-        return FetchApi.post(`/api/esim/${com}/profiles/delete`, { iccid });
+        return FetchApi.post(`/api/esim/${encodeURIComponent(com)}/profiles/delete`, { iccid });
     }
 
     async esimNickname(com, iccid, nickname) {
-        return FetchApi.post(`/api/esim/${com}/profiles/nickname`, { iccid, nickname });
+        return FetchApi.post(`/api/esim/${encodeURIComponent(com)}/profiles/nickname`, { iccid, nickname });
     }
 
     async esimNotifications(com) {
-        return FetchApi.get(`/api/esim/${com}/notifications`);
+        return FetchApi.get(`/api/esim/${encodeURIComponent(com)}/notifications`);
     }
 
     async esimNotificationProcess(com, seq, remove = false) {
-        return FetchApi.post(`/api/esim/${com}/notifications/process`, { seq, remove });
+        return FetchApi.post(`/api/esim/${encodeURIComponent(com)}/notifications/process`, { seq, remove });
     }
 
     /** One-shot enter → download → enable → notify → exit flow. */
     async esimProvision(com, body) {
-        return FetchApi.post(`/api/esim/${com}/provision`, body);
+        return FetchApi.post(`/api/esim/${encodeURIComponent(com)}/provision`, body);
     }
 
     /** Scan the server's eSIM source folder for QR/text activation codes. */

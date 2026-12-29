@@ -13,6 +13,20 @@ use uuid::Uuid;
 const MAX_BATCH_SIZE: usize = 500;
 
 static POOL: OnceLock<SqlitePool> = OnceLock::new();
+static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Set the base directory for `data.db` (defaults to `./data` when unset).
+pub fn set_data_dir(dir: impl Into<std::path::PathBuf>) {
+    let _ = DATA_DIR.set(dir.into());
+}
+
+/// Active data directory containing `data.db` (defaults to `./data`).
+pub fn data_dir() -> std::path::PathBuf {
+    DATA_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::path::PathBuf::from("./data"))
+}
 
 /// Represents a single SMS message
 #[derive(Debug, FromRow, Deserialize, Serialize, Default)]
@@ -4231,10 +4245,8 @@ pub async fn get_all_esim_profiles() -> Result<Vec<EsimProfileRow>> {
 }
 
 pub async fn db_init() -> Result<()> {
-    #[cfg(any(debug_assertions, target_os = "windows"))]
-    std::fs::create_dir_all("./data")?;
-    #[cfg(all(not(debug_assertions), not(target_os = "windows")))]
-    std::fs::create_dir_all("/var/lib/sms-gateway")?;
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir)?;
 
     let path = database_file_path();
     if let Some(key) = database_key() {
@@ -4282,14 +4294,7 @@ pub fn get_pool() -> Result<&'static SqlitePool> {
 }
 
 pub fn database_file_path() -> std::path::PathBuf {
-    #[cfg(any(debug_assertions, target_os = "windows"))]
-    {
-        std::path::PathBuf::from("./data/data.db")
-    }
-    #[cfg(all(not(debug_assertions), not(target_os = "windows")))]
-    {
-        std::path::PathBuf::from("/var/lib/sms-gateway/data.db")
-    }
+    data_dir().join("data.db")
 }
 
 /// SQLCipher key compiled in from SMS_GATEWAY_DB_KEY (kept out of the public repository);

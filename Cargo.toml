@@ -74,7 +74,7 @@ windows = { version = "0.58", features = ["Foundation", "Foundation_Collections"
 wiremock = "0.5"
 serial_test = "2.0"
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 embed-resource = "2.4"
 

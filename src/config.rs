@@ -3,9 +3,49 @@ use chrono::{NaiveTime, Weekday};
 use config::{Config, File};
 use fancy_regex::Regex;
 use serde::Deserialize;
-use std::{collections::HashMap, fmt, path::Path, str::FromStr};
+use std::{
+    collections::HashMap,
+    fmt,
+    path::Path,
+    str::FromStr,
+    sync::{OnceLock, RwLock},
+};
 
 const MAX_WINDOWS_COM_PORT: u16 = 128;
+
+static DEVICE_PATH_MAP: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+
+fn device_path_map() -> &'static RwLock<HashMap<String, String>> {
+    DEVICE_PATH_MAP.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Record logical `com_port` -> OS serial `device_path` mappings for runtime opening.
+pub fn register_device_paths(devices: &[Device]) {
+    let mut map = device_path_map()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    map.clear();
+    for dev in devices {
+        if let Some(ref path) = dev.device_path {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                map.insert(dev.com_port.trim().to_ascii_uppercase(), trimmed.to_string());
+            }
+        }
+    }
+}
+
+/// Resolve a logical port identifier (e.g. `COM1`) to its OS serial device path
+/// (e.g. `/dev/ttyCH9344USB0` or `/dev/serial/by-path/...` on Linux, `COM1` on Windows).
+pub fn resolve_serial_path(com_port: &str) -> String {
+    let key = com_port.trim().to_ascii_uppercase();
+    let map = device_path_map()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    map.get(&key)
+        .cloned()
+        .unwrap_or_else(|| com_port.to_string())
+}
 
 pub const MMS_SEND_MODE_DIRECT: &str = "modem_direct_attachment_upload";
 pub const MMS_SEND_MODE_HOST_STAGED: &str = "host_staged_attachment_upload";
@@ -63,6 +103,78 @@ mod mms_send_mode_tests {
             MMS_SEND_MODE_HOST_STAGED
         );
     }
+
+    #[test]
+    fn ch9344_indices_map_one_to_one_with_windows_com_numbers() {
+        assert_eq!(parse_ch9344_index("ttyCH9344USB0"), Some(0));
+        assert_eq!(parse_ch9344_index("ttyCH9344USB27"), Some(27));
+        assert_eq!(parse_ch9344_index("ttyCH9344USB31"), Some(31));
+        assert_eq!(parse_ch9344_index("ttyUSB0"), None);
+
+        let devices = devices_from_ch9344_indices(vec![27, 0, 31, 0]);
+        assert_eq!(devices.len(), 3);
+        assert_eq!(devices[0].com_port, "COM1");
+        assert_eq!(devices[0].device_path.as_deref(), Some("/dev/ttyCH9344USB0"));
+        assert_eq!(devices[1].com_port, "COM28");
+        assert_eq!(devices[1].device_path.as_deref(), Some("/dev/ttyCH9344USB27"));
+        assert_eq!(devices[2].com_port, "COM32");
+        assert_eq!(devices[2].device_path.as_deref(), Some("/dev/ttyCH9344USB31"));
+    }
+
+    #[test]
+    fn by_path_discovery_sorts_naturally_and_filters_quectel_interfaces() {
+        let entries = vec![
+            (
+                "platform-xhci-hcd.0-usb-0:1.10:1.0-port0".into(),
+                "/dev/serial/by-path/platform-xhci-hcd.0-usb-0:1.10:1.0-port0".into(),
+            ),
+            (
+                "platform-xhci-hcd.0-usb-0:1.10:1.2-port0".into(),
+                "/dev/serial/by-path/platform-xhci-hcd.0-usb-0:1.10:1.2-port0".into(),
+            ),
+            (
+                "platform-xhci-hcd.0-usb-0:1.10:1.3-port0".into(),
+                "/dev/serial/by-path/platform-xhci-hcd.0-usb-0:1.10:1.3-port0".into(),
+            ),
+            (
+                "platform-xhci-hcd.0-usb-0:1.2:1.0-port0".into(),
+                "/dev/serial/by-path/platform-xhci-hcd.0-usb-0:1.2:1.0-port0".into(),
+            ),
+        ];
+        let selected = filter_and_sort_by_path_entries(entries, None);
+        assert_eq!(
+            selected,
+            vec![
+                "/dev/serial/by-path/platform-xhci-hcd.0-usb-0:1.2:1.0-port0",
+                "/dev/serial/by-path/platform-xhci-hcd.0-usb-0:1.10:1.2-port0",
+            ]
+        );
+        assert_eq!(parse_usb_interface_number("if02"), Some(2));
+        assert_eq!(parse_usb_interface_number(":1.3"), Some(3));
+        assert_eq!(parse_usb_interface_number("2"), Some(2));
+    }
+
+    #[test]
+    fn serial_path_registry_resolves_mapped_and_unmapped_ports() {
+        register_device_paths(&[
+            Device {
+                com_port: "COM1".into(),
+                device_path: Some("/dev/ttyCH9344USB0".into()),
+                baud_rate: 115_200,
+                sms_storage: None,
+            },
+            Device {
+                com_port: "COM2".into(),
+                device_path: None,
+                baud_rate: 115_200,
+                sms_storage: None,
+            },
+        ]);
+        assert_eq!(resolve_serial_path("COM1"), "/dev/ttyCH9344USB0");
+        assert_eq!(resolve_serial_path("com1"), "/dev/ttyCH9344USB0");
+        assert_eq!(resolve_serial_path("COM2"), "COM2");
+        assert_eq!(resolve_serial_path("COM99"), "COM99");
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +222,16 @@ pub struct Settings {
     pub windows_com_port_start: Option<u16>,
     /// Optional Windows COM auto-expansion range end, e.g. 64 for COM64.
     pub windows_com_port_end: Option<u16>,
+    /// Linux: optional USB interface selector for multi-interface modems (e.g. "2" or "if02").
+    /// Defaults to interface 2 (Quectel AT command port) when a USB device exposes multiple serial ports.
+    pub linux_usb_interface: Option<String>,
+    /// Linux (Raspberry Pi 5 modem pool): optional UART controlling the CH9344 AT-port switch board
+    /// (e.g. "/dev/ttyAMA0" at 9600 baud). When set, sends '1' on startup and waits for CH9344 ports.
+    pub linux_at_switch_uart: Option<String>,
+    /// Linux: expected number of /dev/ttyCH9344USB* ports to wait for after enabling the AT switch (default 32).
+    pub linux_at_switch_expected_ports: Option<usize>,
+    /// Linux: maximum seconds to wait for /dev/ttyCH9344USB* ports after enabling the AT switch (default 15).
+    pub linux_at_switch_wait_secs: Option<u64>,
     /// Enable the eSIM management feature (default false).
     pub esim_enabled: Option<bool>,
     /// Path to the lpac executable used for eUICC/profile operations.
@@ -138,6 +260,10 @@ pub struct Settings {
 #[derive(Debug, Deserialize, Clone)]
 pub struct Device {
     pub com_port: String,
+    /// Optional underlying OS serial path (e.g. `/dev/ttyCH9344USB0` or `/dev/serial/by-path/...`
+    /// on Linux) when `com_port` is a logical alias like `COM1`.
+    #[serde(default)]
+    pub device_path: Option<String>,
     pub baud_rate: u32,
     pub sms_storage: Option<SmsStorage>,
 }
@@ -285,6 +411,9 @@ impl AppConfig {
         // Validate the configuration
         test_config(&app_config)?;
 
+        // Populate global logical-port -> OS serial path registry
+        register_device_paths(&app_config.devices);
+
         Ok(app_config)
     }
 }
@@ -302,11 +431,264 @@ fn parse_windows_com_number(port_name: &str) -> Option<u16> {
     }
 }
 
-fn build_devices_from_system_ports(settings: &Settings) -> Result<Vec<Device>> {
-    let _ = settings;
+/// Natural numeric ordering so `1-1.2` sorts before `1-1.10` and `ttyUSB2` before `ttyUSB10`.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = a.bytes().peekable();
+    let mut ib = b.bytes().peekable();
 
+    loop {
+        match (ia.peek().copied(), ib.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+                let mut na: u128 = 0;
+                let mut la: usize = 0;
+                while let Some(&d) = ia.peek() {
+                    if !d.is_ascii_digit() {
+                        break;
+                    }
+                    na = na.saturating_mul(10).saturating_add((d - b'0') as u128);
+                    la += 1;
+                    ia.next();
+                }
+                let mut nb: u128 = 0;
+                let mut lb: usize = 0;
+                while let Some(&d) = ib.peek() {
+                    if !d.is_ascii_digit() {
+                        break;
+                    }
+                    nb = nb.saturating_mul(10).saturating_add((d - b'0') as u128);
+                    lb += 1;
+                    ib.next();
+                }
+                match na.cmp(&nb) {
+                    std::cmp::Ordering::Equal => match la.cmp(&lb) {
+                        std::cmp::Ordering::Equal => continue,
+                        other => return other,
+                    },
+                    other => return other,
+                }
+            }
+            (Some(ca), Some(cb)) => {
+                ia.next();
+                ib.next();
+                match ca.cmp(&cb) {
+                    std::cmp::Ordering::Equal => continue,
+                    other => return other,
+                }
+            }
+        }
+    }
+}
+
+/// Parse an optional interface selector like `"2"`, `"02"`, `"if02"`, or `":1.2"` into an interface number.
+fn parse_usb_interface_number(spec: &str) -> Option<u32> {
+    let s = spec.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("if") {
+        return rest.parse::<u32>().ok();
+    }
+    if let Some((_, iface)) = s.rsplit_once('.') {
+        if let Ok(n) = iface.parse::<u32>() {
+            return Some(n);
+        }
+    }
+    s.parse::<u32>().ok()
+}
+
+/// Split a Linux `/dev/serial/by-path/` entry name into `(usb_device_key, interface_number)`.
+/// Example: `platform-xhci-hcd.0-usb-0:1.2.3:1.2-port0` -> `("platform-xhci-hcd.0-usb-0:1.2.3", Some(2))`.
+fn split_by_path_usb_interface(name: &str) -> (String, Option<u32>) {
+    let trimmed = name.split("-port").next().unwrap_or(name);
+    if let Some((prefix, cfg_iface)) = trimmed.rsplit_once(':') {
+        if let Some((cfg, iface)) = cfg_iface.split_once('.') {
+            if cfg.chars().all(|c| c.is_ascii_digit()) && iface.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(iface_num) = iface.parse::<u32>() {
+                    return (prefix.to_string(), Some(iface_num));
+                }
+            }
+        }
+    }
+    if let Some((prefix, iface)) = trimmed.rsplit_once("-if") {
+        if let Ok(iface_num) = iface.parse::<u32>() {
+            return (prefix.to_string(), Some(iface_num));
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+/// Filter `/dev/serial/by-path` entries so single-interface adapters are always kept,
+/// while multi-interface modems (e.g. Quectel EC20/EC25 with DM/NMEA/AT/Modem interfaces)
+/// yield only their AT command interface (`preferred_iface`, default `2`).
+fn filter_and_sort_by_path_entries(
+    entries: Vec<(String, String)>,
+    preferred_iface: Option<u32>,
+) -> Vec<String> {
+    let target_iface = preferred_iface.unwrap_or(2);
+    let mut grouped: HashMap<String, Vec<(Option<u32>, String, String)>> = HashMap::new();
+    for (name, full_path) in entries {
+        let (device_key, iface_num) = split_by_path_usb_interface(&name);
+        grouped
+            .entry(device_key)
+            .or_default()
+            .push((iface_num, name, full_path));
+    }
+
+    let mut chosen: Vec<(String, String)> = Vec::new();
+    for (_key, mut items) in grouped {
+        items.sort_by(|a, b| natural_cmp(&a.1, &b.1));
+        if items.len() == 1 {
+            let (_, name, path) = items.remove(0);
+            chosen.push((name, path));
+        } else if let Some(pos) = items.iter().position(|(iface, _, _)| *iface == Some(target_iface)) {
+            let (_, name, path) = items.remove(pos);
+            chosen.push((name, path));
+        } else {
+            // Fallback: pick the last interface if target_iface isn't present.
+            let (_, name, path) = items.pop().unwrap();
+            chosen.push((name, path));
+        }
+    }
+
+    chosen.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+    chosen.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Parse a Pi 5 modem pool CH9344 device filename (`ttyCH9344USB<N>`) into its 0-based index `N`.
+fn parse_ch9344_index(file_name: &str) -> Option<u16> {
+    let suffix = file_name.strip_prefix("ttyCH9344USB")?;
+    let idx = suffix.parse::<u16>().ok()?;
+    if idx < MAX_WINDOWS_COM_PORT {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+/// Convert 0-based `/dev/ttyCH9344USB<N>` indices into strictly aligned `COM<N+1>` devices
+/// matching Windows COM numbering (`COM1` <-> `ttyCH9344USB0`, `COM32` <-> `ttyCH9344USB31`).
+fn devices_from_ch9344_indices(mut indices: Vec<u16>) -> Vec<Device> {
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+        .into_iter()
+        .filter(|&idx| idx < MAX_WINDOWS_COM_PORT)
+        .map(|idx| Device {
+            com_port: format!("COM{}", idx + 1),
+            device_path: Some(format!("/dev/ttyCH9344USB{}", idx)),
+            baud_rate: 115_200,
+            sms_storage: None,
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn scan_ch9344_indices_in_dev() -> Vec<u16> {
+    let Ok(rd) = std::fs::read_dir("/dev") else {
+        return Vec::new();
+    };
+    let mut indices = Vec::new();
+    for entry in rd.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if let Some(idx) = parse_ch9344_index(name) {
+                indices.push(idx);
+            }
+        }
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
+/// Toggle the Raspberry Pi 5 modem-pool AT-port switch board via UART (e.g. `/dev/ttyAMA0`, 9600 8N1).
+/// Sending `'1'` enables all 32 `/dev/ttyCH9344USB0..31` ports; `'0'` disables them.
+#[cfg(target_os = "linux")]
+pub fn switch_linux_at_ports(uart_path: &str, enable: bool) -> Result<()> {
+    use std::io::Write;
+    let mut port = serialport::new(uart_path, 9600)
+        .data_bits(serialport::DataBits::Eight)
+        .stop_bits(serialport::StopBits::One)
+        .parity(serialport::Parity::None)
+        .flow_control(serialport::FlowControl::None)
+        .timeout(std::time::Duration::from_secs(2))
+        .open()
+        .with_context(|| format!("Failed to open AT switch UART {}", uart_path))?;
+    let cmd = if enable { b"1" } else { b"0" };
+    port.write_all(cmd)
+        .with_context(|| format!("Failed to write AT switch command to {}", uart_path))?;
+    let _ = port.flush();
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn maybe_enable_linux_at_switch(settings: &Settings) {
+    let Some(uart) = settings
+        .linux_at_switch_uart
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+
+    let expected = settings.linux_at_switch_expected_ports.unwrap_or(32).max(1);
+    let existing = scan_ch9344_indices_in_dev().len();
+    if existing >= expected {
+        log::info!(
+            "Linux AT switch ({}): {} CH9344 ports already present (expected >= {}), skipping switch pulse",
+            uart,
+            existing,
+            expected
+        );
+        return;
+    }
+
+    if !Path::new(uart).exists() {
+        log::warn!(
+            "Linux AT switch UART {} does not exist; continuing with normal serial discovery",
+            uart
+        );
+        return;
+    }
+
+    log::info!(
+        "Enabling Pi modem-pool AT ports via {} (9600 baud, waiting up to {}s for {} CH9344 ports)...",
+        uart,
+        settings.linux_at_switch_wait_secs.unwrap_or(15),
+        expected
+    );
+    if let Err(err) = switch_linux_at_ports(uart, true) {
+        log::warn!("Failed to toggle AT switch UART {}: {:#}", uart, err);
+        return;
+    }
+
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(settings.linux_at_switch_wait_secs.unwrap_or(15));
+    loop {
+        let count = scan_ch9344_indices_in_dev().len();
+        if count >= expected {
+            log::info!("Linux AT switch: {} CH9344 ports enumerated", count);
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            log::warn!(
+                "Linux AT switch wait timed out with {}/{} CH9344 ports present",
+                count,
+                expected
+            );
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+fn build_devices_from_system_ports(settings: &Settings) -> Result<Vec<Device>> {
     #[cfg(windows)]
     {
+        let _ = settings;
         let mut com_numbers: Vec<u16> = serialport::available_ports()
             .context("Failed to enumerate system serial ports")?
             .iter()
@@ -320,6 +702,7 @@ fn build_devices_from_system_ports(settings: &Settings) -> Result<Vec<Device>> {
             .into_iter()
             .map(|num| Device {
                 com_port: format!("COM{}", num),
+                device_path: None,
                 baud_rate: 115_200,
                 sms_storage: None,
             })
@@ -328,48 +711,150 @@ fn build_devices_from_system_ports(settings: &Settings) -> Result<Vec<Device>> {
         return Ok(devices);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
+        maybe_enable_linux_at_switch(settings);
+
+        // 1. Prefer Raspberry Pi 5 modem-pool CH9344 serial ports (/dev/ttyCH9344USB0..31 -> COM1..COM32).
+        let ch9344_indices = scan_ch9344_indices_in_dev();
+        if !ch9344_indices.is_empty() {
+            let devices = devices_from_ch9344_indices(ch9344_indices);
+            log::info!(
+                "Linux serial discovery: mapped {} CH9344 ports ({}..{})",
+                devices.len(),
+                devices.first().map(|d| d.com_port.as_str()).unwrap_or(""),
+                devices.last().map(|d| d.com_port.as_str()).unwrap_or("")
+            );
+            return Ok(devices);
+        }
+
+        // 2. Scan /dev/serial/by-path/* for deterministic physical USB hub topology ordering.
+        let preferred_iface = settings
+            .linux_usb_interface
+            .as_deref()
+            .and_then(parse_usb_interface_number);
+        let by_path_dir = Path::new("/dev/serial/by-path");
+        if by_path_dir.is_dir() {
+            let mut entries = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(by_path_dir) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    entries.push((name, entry.path().to_string_lossy().into_owned()));
+                }
+            }
+            let selected = filter_and_sort_by_path_entries(entries, preferred_iface);
+            if !selected.is_empty() {
+                let devices: Vec<Device> = selected
+                    .into_iter()
+                    .take(MAX_WINDOWS_COM_PORT as usize)
+                    .enumerate()
+                    .map(|(i, path)| Device {
+                        com_port: format!("COM{}", i + 1),
+                        device_path: Some(path),
+                        baud_rate: 115_200,
+                        sms_storage: None,
+                    })
+                    .collect();
+                log::info!(
+                    "Linux serial discovery: mapped {} /dev/serial/by-path ports to COM1..COM{}",
+                    devices.len(),
+                    devices.len()
+                );
+                return Ok(devices);
+            }
+        }
+
+        // 3. Fallback: enumerate /dev/ttyUSB* and /dev/ttyACM* sorted naturally.
+        let mut fallback_paths: Vec<String> = serialport::available_ports()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.port_name)
+            .filter(|name| {
+                name.starts_with("/dev/ttyUSB")
+                    || name.starts_with("/dev/ttyACM")
+                    || name.starts_with("/dev/ttyCH9344USB")
+            })
+            .collect();
+        fallback_paths.sort_by(|a, b| natural_cmp(a, b));
+        fallback_paths.dedup();
+
+        let devices: Vec<Device> = fallback_paths
+            .into_iter()
+            .take(MAX_WINDOWS_COM_PORT as usize)
+            .enumerate()
+            .map(|(i, path)| Device {
+                com_port: format!("COM{}", i + 1),
+                device_path: Some(path),
+                baud_rate: 115_200,
+                sms_storage: None,
+            })
+            .collect();
+        if !devices.is_empty() {
+            log::info!(
+                "Linux serial discovery: mapped {} ttyUSB/ttyACM ports to COM1..COM{}",
+                devices.len(),
+                devices.len()
+            );
+        }
+        return Ok(devices);
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = settings;
         Ok(Vec::new())
     }
 }
 
 fn build_devices_from_windows_range(settings: &Settings) -> Result<Vec<Device>> {
-    let Some(start) = settings.windows_com_port_start else {
+    #[cfg(not(windows))]
+    {
+        let _ = settings;
         return Ok(Vec::new());
-    };
-    let Some(end) = settings.windows_com_port_end else {
-        return Ok(Vec::new());
-    };
-
-    if start == 0 {
-        anyhow::bail!("Fatal: windows_com_port_start must be >= 1");
-    }
-    if end < start {
-        anyhow::bail!(
-            "Fatal: windows_com_port_end ({}) must be >= windows_com_port_start ({})",
-            end,
-            start
-        );
-    }
-    if end > MAX_WINDOWS_COM_PORT {
-        anyhow::bail!(
-            "Fatal: windows_com_port_end ({}) exceeds maximum {}",
-            end,
-            MAX_WINDOWS_COM_PORT
-        );
     }
 
-    let mut devices = Vec::new();
-    for port in start..=end {
-        devices.push(Device {
-            com_port: format!("COM{}", port),
-            baud_rate: 115_200,
-            sms_storage: None,
-        });
-    }
+    #[cfg(windows)]
+    {
+        let Some(start) = settings.windows_com_port_start else {
+            return Ok(Vec::new());
+        };
+        let Some(end) = settings.windows_com_port_end else {
+            return Ok(Vec::new());
+        };
 
-    Ok(devices)
+        if start == 0 {
+            anyhow::bail!("Fatal: windows_com_port_start must be >= 1");
+        }
+        if end < start {
+            anyhow::bail!(
+                "Fatal: windows_com_port_end ({}) must be >= windows_com_port_start ({})",
+                end,
+                start
+            );
+        }
+        if end > MAX_WINDOWS_COM_PORT {
+            anyhow::bail!(
+                "Fatal: windows_com_port_end ({}) exceeds maximum {}",
+                end,
+                MAX_WINDOWS_COM_PORT
+            );
+        }
+
+        let mut devices = Vec::new();
+        for port in start..=end {
+            devices.push(Device {
+                com_port: format!("COM{}", port),
+                device_path: None,
+                baud_rate: 115_200,
+                sms_storage: None,
+            });
+        }
+
+        Ok(devices)
+    }
 }
 
 /// Validate required configuration fields

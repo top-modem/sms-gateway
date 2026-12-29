@@ -30,10 +30,15 @@ pub struct TranscribeConfig {
 
 impl TranscribeConfig {
     pub fn from_settings(s: &Settings) -> Option<Arc<Self>> {
+        #[cfg(target_os = "windows")]
+        let bundled = &["tools/ffmpeg/ffmpeg.exe", "ffmpeg.exe"];
+        #[cfg(not(target_os = "windows"))]
+        let bundled = &["tools/ffmpeg/ffmpeg", "ffmpeg"];
+
         Some(Arc::new(Self {
-                ffmpeg_exe: crate::transcribe::resolve_local_file(s.ffmpeg_exe.as_deref(), &["tools/ffmpeg/ffmpeg.exe", "ffmpeg.exe"] )?,
-                auto_answer_delay_secs: s.auto_answer_delay_secs.unwrap_or(2),
-                auto_answer_enabled: s.auto_answer_enabled.unwrap_or(true),
+            ffmpeg_exe: crate::transcribe::resolve_local_file(s.ffmpeg_exe.as_deref(), bundled)?,
+            auto_answer_delay_secs: s.auto_answer_delay_secs.unwrap_or(2),
+            auto_answer_enabled: s.auto_answer_enabled.unwrap_or(true),
         }))
     }
 }
@@ -989,6 +994,7 @@ impl ModemManager {
                 // URC mode: the listener asks the slot, and those inits held the 3 init slots while a
                 // reinserted SIM waited (local 12-26 15:33: 20 empty ports queued ahead of COM1).
                 if super::core::full_urc_mode() || no_sim_probes % NO_SIM_FULL_INIT_EVERY != 1 {
+                    self.mark_port_unavailable(&com_port, None).await;
                     tokio::time::sleep(probe_interval).await;
                     continue;
                 }
@@ -1782,8 +1788,14 @@ impl ModemManager {
                     self.modems.write().await.insert(port.clone(), modem_arc);
                 }
                 Err(e) => {
-                    error!("Failed to initialize modem on {}: {}", port, e);
-                    if Self::init_error_shows_no_sim(&e.to_string()) {
+                    let e_raw = e.to_string();
+                    error!("Failed to initialize modem on {}: {}", port, e_raw);
+                    if let Some(imei) = Self::extract_imei_from_text(&e_raw) {
+                        self.set_port_module_connected(&port, true).await;
+                        self.set_port_last_imei(&port, Some(imei)).await;
+                    }
+                    if Self::init_error_shows_no_sim(&e_raw) {
+                        self.set_port_module_connected(&port, true).await;
                         self.set_port_has_sim(&port, false).await;
                     }
                     self.mark_port_unavailable(&port, None).await;

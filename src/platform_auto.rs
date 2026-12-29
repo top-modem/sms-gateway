@@ -505,10 +505,31 @@ const MACHINE_SETTING: &str = "platform_upload_machine";
 /// Set when the database came from another PC: its upload history is that PC's.
 static COPIED_DATABASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn resolve_machine_name_with_fallback(
+    computername: Option<String>,
+    hostname_env: Option<String>,
+    etc_hostname: Option<String>,
+) -> Option<String> {
+    [computername, hostname_env, etc_hostname]
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .find(|s| !s.is_empty())
+}
+
+fn current_machine_name() -> Option<String> {
+    let etc_hostname = std::fs::read_to_string("/etc/hostname").ok();
+    resolve_machine_name_with_fallback(
+        std::env::var("COMPUTERNAME").ok(),
+        std::env::var("HOSTNAME").ok(),
+        etc_hostname,
+    )
+}
+
 /// A database copied to another PC still lists the numbers the original PC uploaded; that copy
 /// must neither delete them on exit nor as "gone" SIMs, so it forgets them without calling a platform.
 pub async fn claim_uploads_for_this_machine() {
-    let Ok(machine) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) else { return };
+    let Some(machine) = current_machine_name() else { return };
     let owner = AppSetting::get(MACHINE_SETTING).await.ok().flatten();
     if let Some(owner) = owner.as_deref().filter(|owner| *owner != machine) {
         log::warn!("[auto upload] this database comes from {}; its platform numbers stay on the platforms and are forgotten here", owner);
@@ -639,4 +660,30 @@ async fn delete_orphaned_numbers(mm: &ModemManager, client: &reqwest::Client, ac
     deleted.extend(orphans.into_iter().map(|(_, phone)| phone));
     log::info!("[auto upload {}] deleted {} number(s) left on the platform by earlier uploads, {} more to go", platform.id(), count, left);
     Ok(left > 0)
+}
+
+#[cfg(test)]
+mod machine_name_tests {
+    use super::resolve_machine_name_with_fallback;
+
+    #[test]
+    fn prefers_env_then_falls_back_to_etc_hostname() {
+        assert_eq!(
+            resolve_machine_name_with_fallback(
+                Some("WIN-BOX".into()),
+                Some("linux-host".into()),
+                Some("HT10010014\n".into()),
+            ),
+            Some("WIN-BOX".into())
+        );
+        assert_eq!(
+            resolve_machine_name_with_fallback(
+                Some("   ".into()),
+                None,
+                Some("HT10010014\n".into()),
+            ),
+            Some("HT10010014".into())
+        );
+        assert_eq!(resolve_machine_name_with_fallback(None, None, None), None);
+    }
 }

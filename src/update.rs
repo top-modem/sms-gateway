@@ -19,13 +19,39 @@ use sha2::{Digest, Sha256};
 
 const REPO: &str = "top-modem/sms-gateway";
 const BIN_NAME: &str = "sms-gateway";
-const WINDOWS_ASSET: &str = "sms-gateway-x86_64-pc-windows-msvc.exe";
+#[cfg(target_os = "windows")]
+const PLATFORM_ASSET: &str = "sms-gateway-x86_64-pc-windows-msvc.exe";
+#[cfg(target_os = "windows")]
 const MANIFEST_ASSET: &str = "sms-gateway-windows-update.json";
+#[cfg(target_os = "windows")]
 const SIGNATURE_ASSET: &str = "sms-gateway-windows-update.sig";
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const PLATFORM_ASSET: &str = "sms-gateway-aarch64-unknown-linux-gnu";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const MANIFEST_ASSET: &str = "sms-gateway-linux-aarch64-update.json";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const SIGNATURE_ASSET: &str = "sms-gateway-linux-aarch64-update.sig";
+
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const PLATFORM_ASSET: &str = "sms-gateway-x86_64-unknown-linux-gnu";
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const MANIFEST_ASSET: &str = "sms-gateway-linux-x86_64-update.json";
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const SIGNATURE_ASSET: &str = "sms-gateway-linux-x86_64-update.sig";
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+const PLATFORM_ASSET: &str = "sms-gateway";
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+const MANIFEST_ASSET: &str = "sms-gateway-update.json";
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+const SIGNATURE_ASSET: &str = "sms-gateway-update.sig";
+
 const FAILED_VERSIONS_FILE: &str = "failed-versions.txt";
+const PENDING_SYSTEMD_UPDATE_FILE: &str = "pending-systemd-update.json";
 const UPDATE_OK_ENV: &str = "SMS_GATEWAY_UPDATE_OK_FILE";
 const MAX_MANIFEST_BYTES: usize = 16 * 1024;
-const MAX_WINDOWS_ASSET_BYTES: usize = 256 * 1024 * 1024;
+const MAX_UPDATE_ASSET_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateStatus {
@@ -121,7 +147,7 @@ pub fn set_disabled() {
 }
 
 /// Called once config, database migrations, and HTTP listener bind have succeeded.
-/// Signals a waiting update helper that the new executable started cleanly.
+/// Signals a waiting update helper (or systemd pending marker) that the new executable started cleanly.
 pub fn signal_startup_ready() {
     if let Some(path) = std::env::var_os(UPDATE_OK_ENV) {
         let path = PathBuf::from(path);
@@ -130,14 +156,16 @@ pub fn signal_startup_ready() {
             Err(err) => log::warn!("Failed to write update verification sentinel {}: {}", path.display(), err),
         }
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(target_os = "linux")]
+    clear_pending_systemd_update_marker();
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_secs(5)).await;
         cleanup_completed_update_artifacts();
     });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn cleanup_completed_update_artifacts() {
     let Ok(exe) = std::env::current_exe() else { return };
     let Some(root) = exe.parent() else { return };
@@ -148,6 +176,125 @@ fn cleanup_completed_update_artifacts() {
     let current_stage = root.join("update-staging").join(installed_update_version());
     if current_stage.exists() {
         let _ = fs::remove_dir_all(&current_stage);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingSystemdUpdate {
+    version: String,
+    target_exe: PathBuf,
+    backup_exe: PathBuf,
+    db_path: PathBuf,
+    db_backup: PathBuf,
+    staging_dir: PathBuf,
+    work_dir: PathBuf,
+    launch_args: Vec<String>,
+    boot_started: bool,
+}
+
+fn pending_systemd_update_path(root: &Path) -> PathBuf {
+    root.join("update-staging").join(PENDING_SYSTEMD_UPDATE_FILE)
+}
+
+#[cfg(target_os = "linux")]
+fn is_systemd_managed() -> bool {
+    std::env::var_os("INVOCATION_ID").is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn has_pending_systemd_update() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(root) = exe.parent() else { return false };
+    pending_systemd_update_path(root).is_file()
+}
+
+#[cfg(target_os = "linux")]
+fn clear_pending_systemd_update_marker() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(root) = exe.parent() else { return };
+    let marker = pending_systemd_update_path(root);
+    if marker.exists() {
+        let _ = fs::remove_file(&marker);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PendingRollbackAction {
+    None,
+    ArmedForCurrentBoot,
+    RolledBack(String),
+}
+
+fn process_pending_systemd_update(root: &Path) -> Result<PendingRollbackAction> {
+    let marker = pending_systemd_update_path(root);
+    if !marker.is_file() {
+        return Ok(PendingRollbackAction::None);
+    }
+    let raw = fs::read_to_string(&marker).context("failed to read pending systemd update marker")?;
+    let mut pending: PendingSystemdUpdate =
+        serde_json::from_str(&raw).context("invalid pending systemd update marker")?;
+
+    if !pending.boot_started {
+        pending.boot_started = true;
+        fs::write(&marker, serde_json::to_vec_pretty(&pending)?)?;
+        return Ok(PendingRollbackAction::ArmedForCurrentBoot);
+    }
+
+    // The updated binary already attempted startup and crashed before signal_startup_ready().
+    let _ = record_failed_version(root, &pending.version);
+    if pending.backup_exe.is_file() {
+        if pending.target_exe.exists() {
+            let _ = fs::remove_file(&pending.target_exe);
+        }
+        fs::rename(&pending.backup_exe, &pending.target_exe)
+            .context("failed to restore previous executable during systemd rollback")?;
+        ensure_executable(&pending.target_exe)?;
+    }
+    if pending.db_backup.is_file() {
+        restore_database_snapshot(&pending.db_path, &pending.db_backup)?;
+        let _ = fs::remove_file(&pending.db_backup);
+    }
+    let _ = fs::remove_file(&marker);
+    Ok(PendingRollbackAction::RolledBack(pending.version))
+}
+
+/// Called early at process startup (before `db_init`) on Linux to arm or roll back a pending
+/// `systemd` in-place update. If a rollback occurs, this function re-execs the restored binary.
+pub fn check_pending_systemd_rollback() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+
+        let Ok(exe) = std::env::current_exe() else { return };
+        let Some(root) = exe.parent() else { return };
+        let marker = pending_systemd_update_path(root);
+        let pending_snapshot = fs::read_to_string(&marker)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PendingSystemdUpdate>(&s).ok());
+
+        match process_pending_systemd_update(root) {
+            Ok(PendingRollbackAction::None) => {}
+            Ok(PendingRollbackAction::ArmedForCurrentBoot) => {
+                log::info!("Pending systemd update armed; waiting for startup verification");
+            }
+            Ok(PendingRollbackAction::RolledBack(version)) => {
+                log::error!(
+                    "Systemd update {} failed startup verification; rolled back binary and DB, re-execing previous version",
+                    version
+                );
+                if let Some(pending) = pending_snapshot {
+                    let mut cmd = Command::new(&pending.target_exe);
+                    cmd.args(&pending.launch_args).current_dir(&pending.work_dir);
+                    let err = cmd.exec();
+                    log::error!("Failed to re-exec rolled-back binary: {}", err);
+                    std::process::exit(1);
+                }
+            }
+            Err(err) => {
+                log::warn!("Could not process pending systemd update marker: {:#}", err);
+                let _ = fs::remove_file(&marker);
+            }
+        }
     }
 }
 
@@ -353,7 +500,7 @@ struct SignedManifest {
     sha256: String,
 }
 
-fn verify_windows_manifest(
+fn verify_platform_manifest(
     bytes: &[u8], signature: &[u8], public_key: &[u8; 32], tag: &str, current: &str,
 ) -> Result<SignedManifest> {
     let key = VerifyingKey::from_bytes(public_key).context("invalid update verification key")?;
@@ -366,8 +513,8 @@ fn verify_windows_manifest(
     if !release.pre.is_empty() || !version.pre.is_empty() || version != release || version <= installed {
         return Err(anyhow!("release is not a newer matching stable version"));
     }
-    if manifest.asset != WINDOWS_ASSET || manifest.size == 0 || manifest.size > 256 * 1024 * 1024 {
-        return Err(anyhow!("invalid Windows update asset or size"));
+    if manifest.asset != PLATFORM_ASSET || manifest.size == 0 || manifest.size > MAX_UPDATE_ASSET_BYTES as u64 {
+        return Err(anyhow!("invalid platform update asset or size (expected {})", PLATFORM_ASSET));
     }
     let hash = hex::decode(&manifest.sha256).context("invalid asset checksum")?;
     if hash.len() != 32 {
@@ -376,7 +523,7 @@ fn verify_windows_manifest(
     Ok(manifest)
 }
 
-fn verify_windows_asset(manifest: &SignedManifest, bytes: &[u8]) -> Result<()> {
+fn verify_platform_asset(manifest: &SignedManifest, bytes: &[u8]) -> Result<()> {
     if bytes.len() as u64 != manifest.size || hex::encode(Sha256::digest(bytes)) != manifest.sha256.to_ascii_lowercase() {
         return Err(anyhow!("update asset size or checksum mismatch"));
     }
@@ -420,6 +567,7 @@ fn swap_staged_executable(current: &Path, staged: &Path, backup: &Path) -> Resul
         std::io::copy(&mut source, &mut target)?;
         target.sync_all()?;
         drop(target);
+        ensure_executable(&candidate)?;
         fs::rename(current, backup).context("failed to save previous executable")?;
         if let Err(error) = fs::rename(&candidate, current) {
             match fs::rename(backup, current) {
@@ -435,7 +583,7 @@ fn swap_staged_executable(current: &Path, staged: &Path, backup: &Path) -> Resul
     result
 }
 
-fn stage_windows_release(root: &Path, version: &str, manifest: &[u8], signature: &[u8], payload: &[u8]) -> Result<PathBuf> {
+fn stage_platform_release(root: &Path, version: &str, manifest: &[u8], signature: &[u8], payload: &[u8]) -> Result<PathBuf> {
     let version = semver::Version::parse(version).context("invalid staged version")?;
     if !version.pre.is_empty() || !version.build.is_empty() {
         return Err(anyhow!("staged version must be stable"));
@@ -444,12 +592,13 @@ fn stage_windows_release(root: &Path, version: &str, manifest: &[u8], signature:
     fs::create_dir_all(&staging).context("failed to create update staging directory")?;
     let destination = staging.join(version.to_string());
     if destination.exists() {
-        for (name, expected) in [(MANIFEST_ASSET, manifest), (SIGNATURE_ASSET, signature), (WINDOWS_ASSET, payload)] {
+        for (name, expected) in [(MANIFEST_ASSET, manifest), (SIGNATURE_ASSET, signature), (PLATFORM_ASSET, payload)] {
             let path = destination.join(name);
             if fs::metadata(&path)?.len() != expected.len() as u64 || fs::read(&path)? != expected {
                 return Err(anyhow!("existing staged update does not match verified release"));
             }
         }
+        ensure_executable(&destination.join(PLATFORM_ASSET))?;
         return Ok(destination);
     }
     let dir = staging.join(format!("partial-{}", uuid::Uuid::new_v4()));
@@ -457,7 +606,9 @@ fn stage_windows_release(root: &Path, version: &str, manifest: &[u8], signature:
     let result = (|| -> Result<()> {
         fs::write(dir.join(MANIFEST_ASSET), manifest)?;
         fs::write(dir.join(SIGNATURE_ASSET), signature)?;
-        fs::write(dir.join(WINDOWS_ASSET), payload)?;
+        let exe_path = dir.join(PLATFORM_ASSET);
+        fs::write(&exe_path, payload)?;
+        ensure_executable(&exe_path)?;
         fs::rename(&dir, &destination)?;
         Ok(())
     })();
@@ -488,41 +639,53 @@ mod signed_release_tests {
         let key = SigningKey::from_bytes(&[7; 32]);
         let payload = b"test executable";
         let manifest = format!(r#"{{"version":"0.3.6","asset":"{}","size":{},"sha256":"{}"}}"#,
-            WINDOWS_ASSET, payload.len(), hex::encode(Sha256::digest(payload)));
+            PLATFORM_ASSET, payload.len(), hex::encode(Sha256::digest(payload)));
         let signature = key.sign(manifest.as_bytes()).to_bytes();
         let public_key = key.verifying_key().to_bytes();
-        let checked = verify_windows_manifest(manifest.as_bytes(), &signature, &public_key, "v0.3.6", "0.3.5").unwrap();
-        assert!(verify_windows_asset(&checked, payload).is_ok());
-        assert!(verify_windows_asset(&checked, b"wrong").is_err());
-        assert!(verify_windows_manifest(b"{}", &signature, &public_key, "v0.3.6", "0.3.5").is_err());
-        assert!(verify_windows_manifest(manifest.as_bytes(), &signature, &public_key, "v0.3.7", "0.3.5").is_err());
-        assert!(verify_windows_manifest(manifest.as_bytes(), &signature, &public_key, "v0.3.6", "0.3.6").is_err());
-        assert!(verify_windows_manifest(manifest.as_bytes(), &signature, &public_key, "v0.3.6-beta", "0.3.5").is_err());
-        assert!(verify_windows_manifest(manifest.as_bytes(), &signature, &public_key, "portable-v0.3.6", "0.3.5").is_ok());
+        let checked = verify_platform_manifest(manifest.as_bytes(), &signature, &public_key, "v0.3.6", "0.3.5").unwrap();
+        assert!(verify_platform_asset(&checked, payload).is_ok());
+        assert!(verify_platform_asset(&checked, b"wrong").is_err());
+        assert!(verify_platform_manifest(b"{}", &signature, &public_key, "v0.3.6", "0.3.5").is_err());
+        assert!(verify_platform_manifest(manifest.as_bytes(), &signature, &public_key, "v0.3.7", "0.3.5").is_err());
+        assert!(verify_platform_manifest(manifest.as_bytes(), &signature, &public_key, "v0.3.6", "0.3.6").is_err());
+        assert!(verify_platform_manifest(manifest.as_bytes(), &signature, &public_key, "v0.3.6-beta", "0.3.5").is_err());
+        assert!(verify_platform_manifest(manifest.as_bytes(), &signature, &public_key, "portable-v0.3.6", "0.3.5").is_ok());
     }
 
     #[test]
     fn release_assets_must_be_unique_and_hosted_on_github() {
-        let asset = || Asset { name: WINDOWS_ASSET.into(), browser_download_url: "https://github.com/example/releases/download/v1/file.exe".into() };
+        let asset = || Asset { name: PLATFORM_ASSET.into(), browser_download_url: "https://github.com/example/releases/download/v1/file.exe".into() };
         let mut release = Release { tag_name: "v0.3.6".into(), assets: vec![asset()], draft: false, prerelease: false };
-        assert!(release_asset(&release, WINDOWS_ASSET).is_ok());
+        assert!(release_asset(&release, PLATFORM_ASSET).is_ok());
         release.assets.push(asset());
-        assert!(release_asset(&release, WINDOWS_ASSET).is_err());
+        assert!(release_asset(&release, PLATFORM_ASSET).is_err());
         release.assets.pop();
         release.assets[0].browser_download_url = "http://github.com/file.exe".into();
-        assert!(release_asset(&release, WINDOWS_ASSET).is_err());
+        assert!(release_asset(&release, PLATFORM_ASSET).is_err());
         release.assets[0].browser_download_url = "https://evil.example/file.exe".into();
-        assert!(release_asset(&release, WINDOWS_ASSET).is_err());
+        assert!(release_asset(&release, PLATFORM_ASSET).is_err());
     }
 
     #[test]
     fn selects_only_the_newest_published_portable_release() {
-        let release = |tag: &str, draft: bool, prerelease: bool| Release {
-            tag_name: tag.into(), assets: vec![], draft, prerelease,
+        let mk_assets = || vec![
+            Asset { name: MANIFEST_ASSET.into(), browser_download_url: "https://github.com/x/m".into() },
+            Asset { name: SIGNATURE_ASSET.into(), browser_download_url: "https://github.com/x/s".into() },
+        ];
+        let release = |tag: &str, draft: bool, prerelease: bool, with_platform: bool| Release {
+            tag_name: tag.into(),
+            assets: if with_platform { mk_assets() } else { vec![] },
+            draft,
+            prerelease,
         };
-        let releases = vec![release("v99.0.0", false, false), release("portable-v0.3.20", true, false),
-            release("portable-v0.3.19", false, true), release("portable-v0.3.10", false, false),
-            release("portable-v0.3.12", false, false)];
+        let releases = vec![
+            release("v99.0.0", false, false, true),
+            release("portable-v0.3.20", true, false, true),
+            release("portable-v0.3.19", false, true, true),
+            release("portable-v0.3.15", false, false, false), // missing this platform's manifest/sig
+            release("portable-v0.3.10", false, false, true),
+            release("portable-v0.3.12", false, false, true),
+        ];
         assert_eq!(select_portable_release(releases).unwrap().tag_name, "portable-v0.3.12");
     }
 
@@ -641,13 +804,60 @@ mod signed_release_tests {
         let root = std::env::temp_dir().join(format!("sms-gateway-update-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         fs::write(root.join("config.toml"), b"original").unwrap();
-        let staged = stage_windows_release(&root, "0.3.6", b"manifest", b"signature", b"executable").unwrap();
+        let staged = stage_platform_release(&root, "0.3.6", b"manifest", b"signature", b"executable").unwrap();
         assert_eq!(fs::read(root.join("config.toml")).unwrap(), b"original");
         assert_eq!(fs::read(staged.join(MANIFEST_ASSET)).unwrap(), b"manifest");
         assert_eq!(fs::read(staged.join(SIGNATURE_ASSET)).unwrap(), b"signature");
-        assert_eq!(fs::read(staged.join(WINDOWS_ASSET)).unwrap(), b"executable");
-        assert_eq!(stage_windows_release(&root, "0.3.6", b"manifest", b"signature", b"executable").unwrap(), staged);
-        assert!(stage_windows_release(&root, "0.3.6", b"manifest", b"signature", b"changed").is_err());
+        assert_eq!(fs::read(staged.join(PLATFORM_ASSET)).unwrap(), b"executable");
+        assert_eq!(stage_platform_release(&root, "0.3.6", b"manifest", b"signature", b"executable").unwrap(), staged);
+        assert!(stage_platform_release(&root, "0.3.6", b"manifest", b"signature", b"changed").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn systemd_pending_update_arms_then_rolls_back_on_second_boot() {
+        let root = std::env::temp_dir().join(format!("sms-gateway-systemd-rb-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("update-staging")).unwrap();
+        let target = root.join("sms-gateway");
+        let backup = root.join("sms-gateway.previous");
+        let db = root.join("data.db");
+        let db_backup = root.join("db-backup.db");
+        fs::write(&target, b"broken-new").unwrap();
+        fs::write(&backup, b"good-old").unwrap();
+        fs::write(&db, b"broken-db").unwrap();
+        fs::write(&db_backup, b"good-db").unwrap();
+
+        let pending = PendingSystemdUpdate {
+            version: "0.4.9".into(),
+            target_exe: target.clone(),
+            backup_exe: backup.clone(),
+            db_path: db.clone(),
+            db_backup: db_backup.clone(),
+            staging_dir: root.join("update-staging").join("0.4.9"),
+            work_dir: root.clone(),
+            launch_args: vec![],
+            boot_started: false,
+        };
+        fs::write(
+            pending_systemd_update_path(&root),
+            serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+
+        // First boot arms the pending marker.
+        assert_eq!(
+            process_pending_systemd_update(&root).unwrap(),
+            PendingRollbackAction::ArmedForCurrentBoot
+        );
+        // Second boot without signal_startup_ready triggers rollback + failed-version record.
+        assert_eq!(
+            process_pending_systemd_update(&root).unwrap(),
+            PendingRollbackAction::RolledBack("0.4.9".into())
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"good-old");
+        assert_eq!(fs::read(&db).unwrap(), b"good-db");
+        assert!(is_failed_version(&root, "0.4.9"));
+        assert!(!pending_systemd_update_path(&root).exists());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -703,10 +913,20 @@ struct Asset {
 }
 
 fn select_portable_release(releases: Vec<Release>) -> Option<Release> {
-    releases.into_iter().filter(|release| !release.draft && !release.prerelease && release.tag_name.starts_with("portable-v"))
+    releases
+        .into_iter()
+        .filter(|release| {
+            !release.draft
+                && !release.prerelease
+                && release.tag_name.starts_with("portable-v")
+                && release.assets.iter().any(|a| a.name == MANIFEST_ASSET)
+                && release.assets.iter().any(|a| a.name == SIGNATURE_ASSET)
+        })
         .filter_map(|release| {
             let version = release_version(&release.tag_name).ok()?;
-            if !version.pre.is_empty() || !version.build.is_empty() { return None; }
+            if !version.pre.is_empty() || !version.build.is_empty() {
+                return None;
+            }
             Some((version, release))
         })
         .max_by(|left, right| left.0.cmp(&right.0))
@@ -741,15 +961,15 @@ async fn download_bounded(client: &Client, url: &str, limit: usize) -> Result<Ve
     Ok(bytes)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 struct StagedUpdate {
     version: String,
     staging_dir: PathBuf,
     staged_exe: PathBuf,
 }
 
-#[cfg(target_os = "windows")]
-async fn check_and_stage_windows_release() -> Result<Option<StagedUpdate>> {
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+async fn check_and_stage_platform_release() -> Result<Option<StagedUpdate>> {
     set_status("checking", None, None);
     let encoded_key = option_env!("SMS_GATEWAY_UPDATE_PUBLIC_KEY")
         .ok_or_else(|| anyhow!("update verification key is not configured in this build"))?;
@@ -789,7 +1009,11 @@ async fn check_and_stage_windows_release() -> Result<Option<StagedUpdate>> {
         .json::<Vec<Release>>()
         .await?;
     let Some(release) = select_portable_release(releases) else {
-        set_status("up_to_date", None, Some("No published Windows portable release found".into()));
+        set_status(
+            "up_to_date",
+            None,
+            Some(format!("No published {} portable release found", std::env::consts::OS)),
+        );
         return Ok(None);
     };
     let latest = release_version(&release.tag_name)?;
@@ -805,7 +1029,7 @@ async fn check_and_stage_windows_release() -> Result<Option<StagedUpdate>> {
         .ok_or_else(|| anyhow!("executable has no parent directory"))?;
     let latest_str = latest.to_string();
     if is_failed_version(root, &latest_str) {
-        log::warn!("Skipping Windows update {}: previous installation attempt rolled back", latest_str);
+        log::warn!("Skipping update {}: previous installation attempt rolled back", latest_str);
         set_status(
             "skipped_failed",
             Some(latest_str),
@@ -827,7 +1051,7 @@ async fn check_and_stage_windows_release() -> Result<Option<StagedUpdate>> {
         64,
     )
     .await?;
-    let manifest = verify_windows_manifest(
+    let manifest = verify_platform_manifest(
         &manifest_bytes,
         &signature,
         &key,
@@ -838,14 +1062,15 @@ async fn check_and_stage_windows_release() -> Result<Option<StagedUpdate>> {
     let payload = download_bounded(
         &client,
         &asset.browser_download_url,
-        MAX_WINDOWS_ASSET_BYTES,
+        MAX_UPDATE_ASSET_BYTES,
     )
     .await?;
-    verify_windows_asset(&manifest, &payload)?;
-    let staging_dir = stage_windows_release(root, &manifest.version, &manifest_bytes, &signature, &payload)?;
-    let staged_exe = staging_dir.join(WINDOWS_ASSET);
+    verify_platform_asset(&manifest, &payload)?;
+    let staging_dir = stage_platform_release(root, &manifest.version, &manifest_bytes, &signature, &payload)?;
+    let staged_exe = staging_dir.join(PLATFORM_ASSET);
     log::info!(
-        "Verified Windows update {} staged at {}",
+        "Verified {} update {} staged at {}",
+        std::env::consts::OS,
         manifest.version,
         staging_dir.display()
     );
@@ -861,7 +1086,7 @@ async fn check_and_stage_windows_release() -> Result<Option<StagedUpdate>> {
     }))
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 async fn gateway_busy_reason(modem_manager: &crate::modem::ModemManager, strict: bool) -> Option<&'static str> {
     for modem in modem_manager.all_modems().await {
         if modem.is_esim_mode().await {
@@ -886,15 +1111,19 @@ async fn gateway_busy_reason(modem_manager: &crate::modem::ModemManager, strict:
 
 /// With 128 ports some command or order is nearly always pending (UK 12-18: a staged update waited
 /// until the gateway was closed, twice); after this long only calls, USSD and eSIM hold it back.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 const STRICT_IDLE_WAIT: Duration = Duration::from_secs(600);
 
 /// Checks for a release before the modems start; a newer one is installed right away, so closing
 /// and reopening the gateway is enough to update it.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) async fn update_at_startup(server_address: &str, launch_args: Vec<String>) {
-    // Started by the update helper: it must reach the startup sentinel within 30 s.
+    // Started by the update helper or pending systemd exec: reach signal_startup_ready() promptly.
     if launched_by_update_helper() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if has_pending_systemd_update() {
         return;
     }
     if UPDATE_IN_PROGRESS.swap(true, AtomicOrdering::SeqCst) {
@@ -913,13 +1142,24 @@ pub(crate) async fn update_at_startup(server_address: &str, launch_args: Vec<Str
         }
         Err(_) => None,
     };
-    log::info!("Checking for a Windows update before starting the modems");
-    match tokio::time::timeout(Duration::from_secs(90), check_and_stage_windows_release()).await {
+    log::info!("Checking for a {} update before starting the modems", std::env::consts::OS);
+    match tokio::time::timeout(Duration::from_secs(90), check_and_stage_platform_release()).await {
         Ok(Ok(Some(staged))) => {
+            // Release the prebound listener before exec/swap so the updated binary can bind the port cleanly.
+            let page_stopped = if let Some((stop, task)) = page {
+                let _ = stop.send(());
+                let _ = task.await;
+                true
+            } else {
+                false
+            };
             if let Err(error) = apply_staged_update(&staged, &launch_args).await {
                 log::warn!("Automatic update {} could not be applied: {:#}", staged.version, error);
                 set_status("error", Some(staged.version.clone()), Some(format!("{:#}", error)));
             }
+            let _ = page_stopped;
+            UPDATE_IN_PROGRESS.store(false, AtomicOrdering::SeqCst);
+            return;
         }
         Ok(Ok(None)) => {}
         Ok(Err(error)) => {
@@ -942,8 +1182,8 @@ pub(crate) async fn update_at_startup(server_address: &str, launch_args: Vec<Str
     UPDATE_IN_PROGRESS.store(false, AtomicOrdering::SeqCst);
 }
 
-/// Hands the staged release to the helper and exits; returns only on failure.
-#[cfg(target_os = "windows")]
+/// Applies the staged release and restarts the gateway; returns only on failure.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 async fn apply_staged_update(staged: &StagedUpdate, launch_args: &[String]) -> Result<()> {
     set_status(
         "applying",
@@ -955,7 +1195,10 @@ async fn apply_staged_update(staged: &StagedUpdate, launch_args: &[String]) -> R
     let target_exe = std::env::current_exe().context("failed to locate current executable")?;
     let backup_exe = backup_executable_path(&target_exe);
     let work_dir = std::env::current_dir().context("failed to resolve working directory")?;
-    let db_path = work_dir.join(crate::db::database_file_path());
+    let db_path = {
+        let p = crate::db::database_file_path();
+        if p.is_absolute() { p } else { work_dir.join(p) }
+    };
     let db_backup = staged.staging_dir.join("db-backup.db");
     if db_backup.exists() {
         let _ = fs::remove_file(&db_backup);
@@ -963,6 +1206,62 @@ async fn apply_staged_update(staged: &StagedUpdate, launch_args: &[String]) -> R
     let pool = crate::db::get_pool()?;
     snapshot_database(pool, &db_backup).await?;
 
+    // Under systemd on Linux, swap in-place and exec() the new binary directly to preserve MainPID.
+    #[cfg(target_os = "linux")]
+    if is_systemd_managed() {
+        use std::os::unix::process::CommandExt;
+
+        let root = target_exe
+            .parent()
+            .context("target executable has no parent directory")?;
+        if backup_exe.exists() {
+            let _ = fs::remove_file(&backup_exe);
+        }
+        let pending = PendingSystemdUpdate {
+            version: staged.version.clone(),
+            target_exe: target_exe.clone(),
+            backup_exe: backup_exe.clone(),
+            db_path: db_path.clone(),
+            db_backup: db_backup.clone(),
+            staging_dir: staged.staging_dir.clone(),
+            work_dir: work_dir.clone(),
+            launch_args: launch_args.to_vec(),
+            boot_started: false,
+        };
+        let marker = pending_systemd_update_path(root);
+        if let Some(parent) = marker.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&marker, serde_json::to_vec_pretty(&pending)?)
+            .context("failed to write pending systemd update marker")?;
+
+        if let Err(err) = swap_staged_executable(&target_exe, &staged.staged_exe, &backup_exe) {
+            let _ = fs::remove_file(&marker);
+            return Err(err).context("failed to swap executable for systemd update");
+        }
+
+        crate::db::close_pool().await;
+        log::info!(
+            "Exec-ing updated binary {} in-place under systemd",
+            staged.version
+        );
+        let err = Command::new(&target_exe)
+            .args(launch_args)
+            .current_dir(&work_dir)
+            .exec();
+
+        // exec() only returns on failure: roll back immediately.
+        let _ = fs::remove_file(&marker);
+        let _ = record_failed_version(root, &staged.version);
+        if backup_exe.is_file() {
+            let _ = fs::remove_file(&target_exe);
+            let _ = fs::rename(&backup_exe, &target_exe);
+            let _ = ensure_executable(&target_exe);
+        }
+        return Err(anyhow!("exec of updated binary failed: {}", err));
+    }
+
+    ensure_executable(&staged.staged_exe)?;
     let mut helper = hidden_command(
         staged
             .staged_exe
@@ -1002,8 +1301,8 @@ async fn apply_staged_update(staged: &StagedUpdate, launch_args: &[String]) -> R
     std::process::exit(0);
 }
 
-#[cfg(target_os = "windows")]
-pub(crate) fn spawn_windows_auto_update(
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) fn spawn_auto_update(
     modem_manager: Arc<crate::modem::ModemManager>,
     launch_args: Vec<String>,
 ) -> bool {
@@ -1011,7 +1310,7 @@ pub(crate) fn spawn_windows_auto_update(
         return false;
     }
     tokio::spawn(async move {
-        let outcome = run_windows_auto_update(modem_manager, launch_args).await;
+        let outcome = run_auto_update(modem_manager, launch_args).await;
         if let Err(error) = outcome {
             log::warn!("Automatic update stopped: {:#}", error);
             set_status("error", None, Some(format!("{:#}", error)));
@@ -1021,12 +1320,12 @@ pub(crate) fn spawn_windows_auto_update(
     true
 }
 
-#[cfg(target_os = "windows")]
-async fn run_windows_auto_update(
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+async fn run_auto_update(
     modem_manager: Arc<crate::modem::ModemManager>,
     launch_args: Vec<String>,
 ) -> Result<()> {
-    let Some(staged) = check_and_stage_windows_release().await? else {
+    let Some(staged) = check_and_stage_platform_release().await? else {
         return Ok(());
     };
 
@@ -1377,7 +1676,7 @@ fn collect_binaries(dir: &Path, names: &[String], matches: &mut Vec<PathBuf>) ->
     Ok(())
 }
 
-fn ensure_executable(_path: &Path) -> Result<()> {
+fn ensure_executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1385,6 +1684,8 @@ fn ensure_executable(_path: &Path) -> Result<()> {
         permissions.set_mode(0o755);
         fs::set_permissions(path, permissions)?;
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 

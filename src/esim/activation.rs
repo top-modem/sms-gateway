@@ -123,8 +123,28 @@ fn recognize_image_text(image: &image::GrayImage) -> anyhow::Result<String> {
 }
 
 #[cfg(not(windows))]
-fn recognize_image_text(_image: &image::GrayImage) -> anyhow::Result<String> {
-    anyhow::bail!("Image phone OCR requires Windows with English OCR installed")
+fn recognize_image_text(image: &image::GrayImage) -> anyhow::Result<String> {
+    let temp_path = std::env::temp_dir().join(format!("sms-gw-ocr-{}.png", uuid::Uuid::new_v4()));
+    image.save(&temp_path)?;
+    let output = std::process::Command::new("tesseract")
+        .arg(&temp_path)
+        .arg("stdout")
+        .args(["-l", "eng", "--psm", "6"])
+        .output();
+    let _ = std::fs::remove_file(&temp_path);
+
+    let output = match output {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("Image phone OCR requires tesseract-ocr to be installed on Linux")
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("tesseract OCR failed: {}", stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Parse one whitespace-delimited token into an `ActivationCode`, if it is an LPA string.

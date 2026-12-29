@@ -545,10 +545,10 @@ async fn get_update_status() -> impl IntoResponse {
 async fn trigger_update_check(
     State(modem_manager): State<ModemManagerRef>,
 ) -> impl IntoResponse {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let launch_args: Vec<String> = std::env::args().skip(1).collect();
-        let started = crate::update::spawn_windows_auto_update(modem_manager, launch_args);
+        let started = crate::update::spawn_auto_update(modem_manager, launch_args);
         (
             StatusCode::ACCEPTED,
             Json(json!({
@@ -557,7 +557,7 @@ async fn trigger_update_check(
             })),
         )
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = modem_manager;
         (

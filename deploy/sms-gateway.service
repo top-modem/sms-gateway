@@ -1,0 +1,20 @@
+[Unit]
+Description=SMS Gateway (Cross-Platform Modem Pool Gateway)
+After=network-online.target remsim-modem-power.service mp-at-ports-on.service pcscd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pool
+Group=pool
+SupplementaryGroups=dialout
+WorkingDirectory=/home/pool/sms-gateway
+ExecStart=/home/pool/sms-gateway/sms-gateway -c /home/pool/sms-gateway/config.toml --data-dir /home/pool/sms-gateway/data
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+KillSignal=SIGTERM
+Environment=RUST_BACKTRACE=1
+
+[Install]
+WantedBy=multi-user.target

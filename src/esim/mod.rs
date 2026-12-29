@@ -258,12 +258,22 @@ impl EsimService {
             .lpac_exe
             .clone()
             .unwrap_or_else(|| {
-                if Path::new("./lpac/lpac.exe").exists() {
-                    "./lpac/lpac.exe".to_string()
+                #[cfg(target_os = "windows")]
+                let local = "./lpac/lpac.exe";
+                #[cfg(not(target_os = "windows"))]
+                let local = "./lpac/lpac";
+
+                if Path::new(local).exists() {
+                    local.to_string()
                 } else {
                     "lpac".to_string()
                 }
             });
+
+        #[cfg(target_os = "windows")]
+        let default_http_backend = "winhttp";
+        #[cfg(not(target_os = "windows"))]
+        let default_http_backend = "curl";
 
         let lpac = Lpac::new(
             lpac_exe,
@@ -274,7 +284,7 @@ impl EsimService {
             settings
                 .lpac_http_backend
                 .clone()
-                .unwrap_or_else(|| "winhttp".to_string()),
+                .unwrap_or_else(|| default_http_backend.to_string()),
             settings.lpac_pcsc_reader_name.clone(),
         );
         Self {

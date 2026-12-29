@@ -138,18 +138,12 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
         log::error!("PANIC: {}\n{}", info, std::backtrace::Backtrace::force_capture());
         default_panic(info);
     }));
+    db::set_data_dir(&param.data_dir);
+    update::check_pending_systemd_rollback();
     if let Err(err) = db_init().await {
         return Err(err.into());
     }
     platform::load_enabled().await;
-    #[cfg(debug_assertions)]
-    let config = match config::AppConfig::load(&PathBuf::from("./config.toml")) {
-        Ok(config) => config,
-        Err(err) => {
-            return Err(err);
-        }
-    };
-    #[cfg(not(debug_assertions))]
     let config = match config::AppConfig::load(&param.config_file) {
         Ok(config) => config,
         Err(err) => {
@@ -159,7 +153,7 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
 
     let modem_manager = Arc::new(ModemManager::new(&config));
     modem::core::set_urc_mode(config.settings.urc_mode);
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     if config.settings.auto_update.unwrap_or(true) {
         let launch_args: Vec<String> = std::env::args().skip(1).collect();
         let address = format!("{}:{}", config.settings.server_host, config.settings.server_port);
@@ -249,6 +243,18 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
     tokio::spawn(async {
         if let Ok(mut close) = tokio::signal::windows::ctrl_close() {
             if close.recv().await.is_some() {
+                platform_auto::remove_numbers_on_exit().await;
+                std::process::exit(0);
+            }
+        }
+    });
+    #[cfg(unix)]
+    tokio::spawn(async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            if sigterm.recv().await.is_some() {
+                log::info!("Received SIGTERM; cleaning up platform numbers before exit");
                 platform_auto::remove_numbers_on_exit().await;
                 std::process::exit(0);
             }
@@ -1181,6 +1187,14 @@ pub struct Param {
         default_value = "./config.toml"
     )]
     pub config_file: PathBuf,
+
+    #[structopt(
+        short = "d",
+        long = "data-dir",
+        parse(from_os_str),
+        default_value = "./data"
+    )]
+    pub data_dir: PathBuf,
 
     #[cfg(target_os = "windows")]
     #[structopt(long = "no-tray")]

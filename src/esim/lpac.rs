@@ -41,13 +41,18 @@ impl Lpac {
             return primary;
         }
 
-        // Some lpac builds only include one HTTP backend. Retry with the common fallback.
+        // Some lpac builds only include one HTTP backend. Retry with a valid fallback.
         let fallback = if self.http_backend.eq_ignore_ascii_case("winhttp") {
-            "curl"
+            Some("curl")
+        } else if cfg!(target_os = "windows") {
+            Some("winhttp")
         } else {
-            "winhttp"
+            None
         };
-        self.run_with_http_backend(args, fallback).await
+        match fallback {
+            Some(fb) => self.run_with_http_backend(args, fb).await,
+            None => primary,
+        }
     }
 
     async fn run_with_http_backend(

@@ -284,7 +284,18 @@ fn store_registration(com_port: &str, eps: bool, status: NetworkRegistrationStat
     }
     entry.updated = Some(Instant::now());
     let after = combined_registration(entry.creg.as_ref(), entry.cereg.as_ref());
-    (after.as_ref().map(|s| s.status_code()) != before.as_deref()).then_some(after).flatten()
+    let changed = after.as_ref().map(|s| s.status_code()) != before.as_deref();
+    if changed {
+        operator_reports().remove(com_port);
+    }
+    changed.then_some(after).flatten()
+}
+
+/// Full URC mode: the last AT+COPS? answer, kept until the registration changes or `QIND_REFRESH`
+/// passes; the panel asked every port on every refresh (Pi 12-29: operator null on a registered port).
+fn operator_reports() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, (OperatorInfo, Instant)>> {
+    static REPORTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (OperatorInfo, Instant)>>> = std::sync::OnceLock::new();
+    REPORTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn reported_registration(com_port: &str) -> Option<NetworkRegistrationStatus> {
@@ -361,6 +372,7 @@ pub(crate) fn note_sim_presence_urc(com_port: &str, present: bool) {
     drop(removed);
     if changed {
         sim_events().insert(com_port.to_string(), Instant::now());
+        operator_reports().remove(com_port);
     }
 }
 
@@ -640,6 +652,8 @@ pub struct Modem {
     pub voice_otp_dtmf_sent: std::sync::atomic::AtomicBool,
     /// Set by a +CME 10/13/50 CPIN reply, cleared by CPIN READY; stale SIM rows must not be shown meanwhile.
     pub sim_absence_suspected: std::sync::atomic::AtomicBool,
+    /// The configured SMS storage could not be selected at init (SIM still busy).
+    sms_storage_pending: std::sync::atomic::AtomicBool,
     /// Set after a SIM swap: module memory still holds the previous SIM's SMS.
     pub clear_stored_sms_pending: std::sync::atomic::AtomicBool,
     /// Last time any byte arrived from the serial port.
@@ -790,6 +804,7 @@ impl Modem {
             voice_otp_finishing: std::sync::atomic::AtomicBool::new(false),
             voice_otp_dtmf_sent: std::sync::atomic::AtomicBool::new(false),
             sim_absence_suspected: std::sync::atomic::AtomicBool::new(false),
+            sms_storage_pending: std::sync::atomic::AtomicBool::new(false),
             clear_stored_sms_pending: std::sync::atomic::AtomicBool::new(false),
             last_rx,
             sms_read_lock: tokio::sync::Mutex::new(()),
@@ -1718,10 +1733,13 @@ impl Modem {
 
         // Select storage only after the SIM has answered. Selecting earlier returns
         // +CMS ERROR: 314 (SIM busy); a following AT+CMGL then fails with +CMS ERROR: 350.
+        // One try: the SMS reader selects it again on 314/350. Retrying here held one of the 3 init
+        // slots ~4 s per port; after a pool rotation SIMs reported back waited 26 s (p90 88 s) for one.
         if sms_storage.is_some() {
-            if let Err(e) = self.select_sms_storage().await {
-                log::warn!(
-                    "Failed to configure SMS storage for device {} after the SIM answered: {}",
+            if let Err(e) = self.select_sms_storage_tries(1).await {
+                self.sms_storage_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+                log::debug!(
+                    "SMS storage of device {} not selected yet ({}); the SMS reader selects it",
                     self.name,
                     e
                 );
@@ -1755,6 +1773,7 @@ impl Modem {
                 // Registration as +CREG (2G/3G) / +CEREG (LTE); signal and network type as +QIND.
                 registration_reports().remove(&self.com_port);
                 signal_reports().remove(&self.com_port);
+                operator_reports().remove(&self.com_port);
                 access_reports().remove(&self.com_port);
                 commands.extend(["AT+CREG=2\r\n", "AT+CEREG=2\r\n", "AT+QINDCFG=\"csq\",1\r\n", "AT+QINDCFG=\"act\",1\r\n"]);
             }
@@ -1813,21 +1832,37 @@ impl Modem {
     }
 
     async fn select_sms_storage(&self) -> io::Result<()> {
+        self.select_sms_storage_tries(5).await
+    }
+
+    /// After the SIM came back on a live port the module drops the storage selection; the next
+    /// AT+CMGL would fail with CMS 350 first (Pi 12-29 COM15).
+    pub(crate) fn reselect_sms_storage_on_next_read(&self) {
+        if self.sms_storage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some() {
+            self.sms_storage_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    async fn select_sms_storage_tries(&self, tries: u32) -> io::Result<()> {
         let Some(storage) = *self.sms_storage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) else {
             return Ok(());
         };
         let mut last_error = None;
-        for attempt in 1..=5 {
+        for attempt in 1..=tries {
             match self.configure_sms_storage(storage).await {
-                Ok(()) => return Ok(()),
-                Err(error) if Self::sms_service_not_ready(&error) && attempt < 5 => {
+                Ok(()) => {
+                    self.sms_storage_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(());
+                }
+                Err(error) if Self::sms_service_not_ready(&error) && attempt < tries => {
                     note_sim_trouble(&self.com_port);
                     // Normal for a few seconds after every SIM change (UK 12-27/28: 51,000 lines).
                     log::debug!(
-                        "[{}] SMS storage is not ready ({}); retry {}/5",
+                        "[{}] SMS storage is not ready ({}); retry {}/{}",
                         self.com_port,
                         error,
-                        attempt
+                        attempt,
+                        tries
                     );
                     last_error = Some(error);
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2836,6 +2871,10 @@ impl Modem {
     /// SIM's: local 12-13, a Lebara 1/5 fragment was kept for the Chinese SIM that followed).
     async fn read_sms_dropping_before(&self, sms_type: SmsType, drop_before: Option<chrono::NaiveDateTime>) -> io::Result<(Vec<ModemSMS>, Vec<u32>)> {
         let command = format!("AT+CMGL={}\r\n", sms_type.to_at_command_pdu());
+        // Otherwise CMGL lists the module's default store and SMS land where they are never read.
+        if self.sms_storage_pending.load(std::sync::atomic::Ordering::SeqCst) {
+            self.select_sms_storage().await?;
+        }
         let response = match self.send_command_with_ok(&command).await {
             Ok(response) => response,
             Err(error) if Self::sms_service_not_ready(&error) => {
@@ -3064,8 +3103,16 @@ impl Modem {
     }
 
     pub async fn check_operator(&self) -> io::Result<Option<OperatorInfo>> {
-        self.get_modem_info("AT+COPS?\r\n", OperatorInfo::from_response)
-            .await
+        if full_urc_mode() {
+            if let Some((operator, _)) = operator_reports().get(&self.com_port).filter(|(_, at)| at.elapsed() < QIND_REFRESH) {
+                return Ok(Some(operator.clone()));
+            }
+        }
+        let operator = self.get_modem_info("AT+COPS?\r\n", OperatorInfo::from_response).await;
+        if let (true, Ok(Some(operator))) = (full_urc_mode(), &operator) {
+            operator_reports().insert(self.com_port.clone(), (operator.clone(), Instant::now()));
+        }
+        operator
     }
 
     pub async fn get_modem_model(&self) -> io::Result<Option<ModemInfo>> {
@@ -3884,7 +3931,8 @@ impl Modem {
     pub async fn send_ussd_on_legacy_network(&self, code: &str, stop: &std::sync::atomic::AtomicBool, max_wait: Option<Duration>) -> Result<String, String> {
         let original = self.nwscanmode().await.map_err(|e| format!("读取网络模式失败: {}", e))?;
         info!("[USSD {}] original nwscanmode={}, switching to 2G for {}", self.com_port, original, code);
-        let result = match self.set_nwscanmode(1).await {
+        let switched = self.set_nwscanmode(1).await;
+        let result = match &switched {
             Err(e) => {
                 // Some modules reject GSM-only scan mode (CME ERROR 3); selecting the home network on GSM still works on some.
                 warn!("[USSD {}] module rejected 2G-only mode ({}); selecting the home network on GSM instead", self.com_port, Self::format_log(&e.to_string()));
@@ -3896,10 +3944,14 @@ impl Modem {
                 Err(error) => Err(error),
             },
         };
-        // A port that was already 2G/3G-only still goes back to automatic (4G) selection.
-        let restore = if matches!(original, 1 | 2) { 0 } else { original };
         // An open USSD dialogue can keep the module on 2G; close it before switching back.
         let _ = self.send_command("AT+CUSD=2\r\n").await;
+        if switched.is_err() {
+            // The scan mode never changed: nothing to restore or wait for (Pi 12-29: 25 s per rejected lookup).
+            return result;
+        }
+        // A port that was already 2G/3G-only still goes back to automatic (4G) selection.
+        let restore = if matches!(original, 1 | 2) { 0 } else { original };
         let mode_restored = self.restore_nwscanmode(restore).await;
         // Prefer 4G; SIMs without a 4G plan only come back on CREG. The module keeps registering
         // after this, so the wait is short: it only holds the port's USSD slot.

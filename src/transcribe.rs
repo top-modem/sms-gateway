@@ -314,6 +314,11 @@ pub(crate) fn detect_voice_app(text: &str) -> Option<String> {
     if is_vinted_ivr(text) {
         return Some("Vinted".to_string());
     }
+    // The WeChat IVR names no app: "你好，你的验证码是…" (WhatsApp's Chinese IVR: "您的验证码为…").
+    // UK 12-28: its 5-digit misreading 75096 went up as a Facebook code for a number awaiting both.
+    if lower.contains("你的验证码是") || lower.contains("你的认证码是") || lower.contains("你好，你的") {
+        return Some("WeChat".to_string());
+    }
     APPS.iter().find(|(needle, _)| lower.contains(needle)).map(|(_, name)| name.to_string())
 }
 
@@ -418,6 +423,32 @@ pub(crate) fn trimmed_reading(text: &str, lengths: &[usize]) -> Option<String> {
         }
     }
     (codes.len() == 1).then(|| codes.into_iter().next().unwrap())
+}
+
+/// The codes the readings stand for when they differ inside the code: each reading of at least
+/// the code length gives its first digits (UK 12-28 WeChat "验证码是8158457。…验证码是815848": 815845 or
+/// 815848, about 1 call in 11). `None` when they agree.
+pub(crate) fn disagreeing_codes(text: &str, lengths: &[usize]) -> Option<std::collections::BTreeSet<String>> {
+    let runs = spoken_digit_runs(text).ok()?;
+    lengths.iter().find_map(|&length| {
+        let codes: std::collections::BTreeSet<String> = runs.iter()
+            .filter(|run| run.len() >= length)
+            .map(|run| run[..length].to_string())
+            .collect();
+        (codes.len() > 1).then_some(codes)
+    })
+}
+
+/// The one of `candidates` that every full reading of a second recognition gives.
+pub(crate) fn settled_code(again: &str, candidates: &std::collections::BTreeSet<String>, lengths: &[usize]) -> Option<String> {
+    let runs = spoken_digit_runs(again).ok()?;
+    lengths.iter().find_map(|&length| {
+        let codes: std::collections::BTreeSet<String> = runs.iter()
+            .filter(|run| run.len() >= length)
+            .map(|run| run[..length].to_string())
+            .collect();
+        (codes.len() == 1).then(|| codes.into_iter().next().unwrap()).filter(|code| candidates.contains(code))
+    })
 }
 
 /// Without a known code length: the reading the other reading contains, as recognition tends to
@@ -792,6 +823,24 @@ mod voice_otp_tests {
         // Readings that differ inside the code, or a single reading, settle nothing.
         assert_eq!(trimmed_reading("验证码是8716152。验证码是87261", &[6]), None);
         assert_eq!(trimmed_reading("验证码是87752112。", &[6]), None);
+    }
+
+    #[test]
+    fn wechat_readings_that_differ_inside_the_code_are_settled_by_a_second_recognition() {
+        let first = "你好，你的验证码是8158457。你好，你的验证码是815848。";
+        let candidates = disagreeing_codes(first, &[6]).unwrap();
+        assert_eq!(candidates.iter().cloned().collect::<Vec<_>>(), ["815845", "815848"]);
+        assert_eq!(settled_code("验证码是815848。验证码是81584817", &candidates, &[6]).as_deref(), Some("815848"));
+        assert_eq!(settled_code("验证码是815845。验证码是815848", &candidates, &[6]), None);
+        assert_eq!(settled_code("验证码是915848", &candidates, &[6]), None);
+        assert_eq!(disagreeing_codes("验证码是68770917。验证码是687709", &[6]), None);
+    }
+
+    #[test]
+    fn wechat_ivr_is_recognised_by_its_wording() {
+        assert_eq!(detect_voice_app("你好，你的验证码是907866。你好，你的验码是907866。").as_deref(), Some("WeChat"));
+        assert_eq!(detect_voice_app("哎，你好，你的认证码是829454。").as_deref(), Some("WeChat"));
+        assert_eq!(detect_voice_app("您的验证码为610487。您的验证码为610487。"), None);
     }
 
     #[test]

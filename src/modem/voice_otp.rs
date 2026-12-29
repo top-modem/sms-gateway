@@ -409,13 +409,20 @@ async fn run(
     };
     let instruction = match instruction {
         Err(error) if !asks_for_key(progress.prompt_transcript.as_deref()) => {
-            let prompt = progress.prompt_transcript.as_deref().unwrap_or("");
+            let prompt = progress.prompt_transcript.clone().unwrap_or_default();
             // Once the IVR hung up, both readings are in the prompt; without a known length the
             // reading the other contains is the code (UK: 60 s waits ended in "No clear press instruction").
-            let lengths = code_lengths_for(prompt, &progress.code_lengths);
-            let code = crate::transcribe::code_for_lengths(prompt, &lengths)
-                .or_else(|| crate::transcribe::trimmed_reading(prompt, &lengths))
-                .or_else(|| remote_ended.then(|| crate::transcribe::agreed_reading(prompt)).flatten());
+            let lengths = code_lengths_for(&prompt, &progress.code_lengths);
+            let mut code = crate::transcribe::code_for_lengths(&prompt, &lengths)
+                .or_else(|| crate::transcribe::trimmed_reading(&prompt, &lengths))
+                .or_else(|| remote_ended.then(|| crate::transcribe::agreed_reading(&prompt)).flatten());
+            if let Some(candidates) = crate::transcribe::disagreeing_codes(&prompt, &lengths) {
+                let again = survives_hangup(io.transcribe_wav(&prompt_audio), cancel, deadline).await.ok();
+                let settled = again.as_deref()
+                    .and_then(|again| crate::transcribe::settled_code(again, &candidates, &lengths));
+                mark(progress, answered, format_args!("readings disagree {:?}; recognised again as WAV: {:?} -> {:?}", candidates, again, settled));
+                code = settled.or(code);
+            }
             match code {
                 Some(code) => Ok(VoicePrompt::DirectOtp(code)),
                 None => Err(error),
@@ -818,7 +825,9 @@ pub(super) async fn maybe_start(
             // A WhatsApp call to a number awaited only for Ticketmaster is not that order's code.
             // RedLine FAE: the platforms take no Vinted voice codes ("Code kind not accepted").
             // UK: a 5-digit "Dola voice code" (one digit not heard) was uploaded for a 6-digit Dola order.
-            let length_fits = awaited.iter().any(|(_, length)| length.is_none_or(|length| length == otp.len()));
+            let length_fits = awaited.iter()
+                .filter(|(item, _)| label.as_ref().is_none_or(|label| item == label))
+                .any(|(_, length)| length.is_none_or(|length| length == otp.len()));
             let upload = !awaited.is_empty() && (label.is_some() || progress.app.is_none())
                 && progress.app.as_deref() != Some("Vinted") && length_fits;
             tokio::spawn(deliver_as_sms(modem.clone(), io.sim_id.clone(), call_id.clone(),

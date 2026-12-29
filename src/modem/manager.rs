@@ -5270,7 +5270,10 @@ impl ModemManager {
             {
                 match line.as_str() {
                     "+QSIMSTAT: 1,0" | "+CPIN: NOT INSERTED" | "+CPIN: NOT READY" => super::core::note_sim_presence_urc(&modem.com_port, false),
-                    "+QSIMSTAT: 1,1" | "+CPIN: READY" => super::core::note_sim_presence_urc(&modem.com_port, true),
+                    "+QSIMSTAT: 1,1" | "+CPIN: READY" => {
+                        super::core::note_sim_presence_urc(&modem.com_port, true);
+                        modem.reselect_sms_storage_on_next_read();
+                    }
                     _ => {}
                 }
                 match line.as_str() {

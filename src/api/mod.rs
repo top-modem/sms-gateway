@@ -428,7 +428,9 @@ pub async fn run_api(
             post(create_mms).with_state(modem_manager.clone()),
         )
         .route("/mms", get(get_mms_paginated))
+        .route("/mms", delete(delete_mms_by_sim))
         .route("/mms/{id}", get(get_mms_detail))
+        .route("/mms/{id}", delete(delete_mms))
         .route(
             "/sim-cards/{sim_id}/mms-profile",
             get(get_mms_profile).with_state(mms_profile_state.clone()),
@@ -438,7 +440,9 @@ pub async fn run_api(
             put(set_mms_profile).with_state(mms_profile_state),
         )
         .route("/mms/inbox", get(get_mms_inbox_paginated))
+        .route("/mms/inbox", delete(delete_mms_inbox_by_sim))
         .route("/mms/inbox/{id}", get(get_mms_inbox_detail))
+        .route("/mms/inbox/{id}", delete(delete_mms_inbox))
         .route("/mms/inbox/{id}/parts/{part_id}", get(get_mms_inbox_part));
 
     #[cfg(not(feature = "mock-data"))]
@@ -2010,8 +2014,9 @@ async fn get_call_recording(Path(id): Path<String>, Query(query): Query<CallReco
         Ok(Some(data)) => (
             StatusCode::OK,
             [
-                (header::CONTENT_TYPE, "audio/amr"),
-                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}.amr\"", id).leak()),
+                (header::CONTENT_TYPE, header::HeaderValue::from_static("audio/amr")),
+                (header::CONTENT_DISPOSITION, header::HeaderValue::from_str(&format!("attachment; filename=\"{}.amr\"", id))
+                    .unwrap_or_else(|_| header::HeaderValue::from_static("attachment"))),
             ],
             data,
         )
@@ -2394,6 +2399,47 @@ async fn get_mms_detail(Path(id): Path<String>) -> Response {
     Json(json!({ "job": job, "attachments": attachments })).into_response()
 }
 
+#[derive(Deserialize)]
+struct MmsSimQuery {
+    sim_id: String,
+}
+
+/// Deletes a sent/failed MMS job, or cancels a queued one. A job being sent answers 409.
+async fn delete_mms(Path(id): Path<String>) -> Response {
+    match crate::db::MmsMessage::delete(&id).await {
+        Ok(Some(status)) if status == "sending" => (StatusCode::CONFLICT,
+            Json(json!({ "error": "The MMS is being sent; delete it after it finishes", "id": id }))).into_response(),
+        Ok(Some(status)) => Json(json!({ "deleted": true, "id": id, "previous_status": status })).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "MMS job not found" }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("Failed to delete MMS: {}", e) }))).into_response(),
+    }
+}
+
+async fn delete_mms_by_sim(Query(query): Query<MmsSimQuery>) -> Response {
+    match crate::db::MmsMessage::delete_by_sim(query.sim_id.trim()).await {
+        Ok(count) => Json(json!({ "deleted": true, "deleted_count": count, "sim_id": query.sim_id })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("Failed to delete MMS: {}", e) }))).into_response(),
+    }
+}
+
+/// Deletes a received MMS with its parts. One being fetched answers 409.
+async fn delete_mms_inbox(Path(id): Path<String>) -> Response {
+    match crate::db::MmsInboxNotification::delete(&id).await {
+        Ok(Some(status)) if status == "fetching" => (StatusCode::CONFLICT,
+            Json(json!({ "error": "The MMS content is being downloaded; delete it after it finishes", "id": id }))).into_response(),
+        Ok(Some(status)) => Json(json!({ "deleted": true, "id": id, "previous_status": status })).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "MMS notification not found" }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("Failed to delete MMS: {}", e) }))).into_response(),
+    }
+}
+
+async fn delete_mms_inbox_by_sim(Query(query): Query<MmsSimQuery>) -> Response {
+    match crate::db::MmsInboxNotification::delete_by_sim(query.sim_id.trim()).await {
+        Ok(count) => Json(json!({ "deleted": true, "deleted_count": count, "sim_id": query.sim_id })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("Failed to delete MMS: {}", e) }))).into_response(),
+    }
+}
+
 async fn get_mms_profile(
     State(state): State<MmsProfileState>,
     Path(sim_id): Path<String>,
@@ -2511,14 +2557,11 @@ async fn get_mms_inbox_part(Path((_id, part_id)): Path<(String, String)>) -> Res
         Ok(Some((content_type, filename, data))) => {
             let content_type = content_type.unwrap_or_else(|| "application/octet-stream".to_string());
             let filename = filename.unwrap_or_else(|| part_id.clone());
-            // `.leak()` returns `&'static mut str`; explicitly type as `&'static str`
-            // (a valid mut->immut reborrow) so the array elements match the `&str`
-            // header-value type axum expects -- otherwise both being `&mut str`
-            // leaves the array typed `[(HeaderName, &mut str); 2]`, which has no
-            // `IntoResponse` impl.
-            let content_type: &'static str = content_type.leak();
-            let content_disposition: &'static str =
-                format!("inline; filename=\"{}\"", filename).leak();
+            let content_type = header::HeaderValue::from_str(&content_type)
+                .unwrap_or_else(|_| header::HeaderValue::from_static("application/octet-stream"));
+            let safe_name: String = filename.chars().filter(|c| c.is_ascii_graphic() && *c != '"' || *c == ' ').collect();
+            let content_disposition = header::HeaderValue::from_str(&format!("inline; filename=\"{}\"", safe_name))
+                .unwrap_or_else(|_| header::HeaderValue::from_static("inline"));
             (
                 StatusCode::OK,
                 [

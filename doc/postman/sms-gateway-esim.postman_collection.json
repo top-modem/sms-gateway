@@ -1,0 +1,1708 @@
+{
+  "info": {
+    "_postman_id": "sms-gateway-esim-v1",
+    "name": "小牛智卡 SMS Gateway - eSIM 操作",
+    "description": "eSIM 操作流程集合（需 config.toml 中 esim_enabled = true）。说明文档：doc/ESIM操作流程.md",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "basic",
+    "basic": [
+      {
+        "key": "username",
+        "value": "{{username}}",
+        "type": "string"
+      },
+      {
+        "key": "password",
+        "value": "{{password}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:8080",
+      "type": "string",
+      "description": "网关地址 http://<server_host>:<server_port>"
+    },
+    {
+      "key": "username",
+      "value": "admin",
+      "type": "string",
+      "description": "config.toml 的 username"
+    },
+    {
+      "key": "password",
+      "value": "123456",
+      "type": "string",
+      "description": "config.toml 的 password"
+    },
+    {
+      "key": "com",
+      "value": "COM2",
+      "type": "string",
+      "description": "eSIM 操作的串口名"
+    },
+    {
+      "key": "iccid",
+      "value": "REPLACE_WITH_ICCID",
+      "type": "string",
+      "description": "目标 Profile 的 ICCID（多个请求会自动回填）"
+    },
+    {
+      "key": "activation_code",
+      "value": "LPA:1$smdp.example.com$MATCHING-ID",
+      "type": "string",
+      "description": "LPA 激活码"
+    },
+    {
+      "key": "smdp",
+      "value": "smdp.example.com",
+      "type": "string",
+      "description": "SM-DP+ 地址"
+    },
+    {
+      "key": "matching_id",
+      "value": "REPLACE_WITH_MATCHING_ID",
+      "type": "string",
+      "description": "Matching ID"
+    },
+    {
+      "key": "esim_phone",
+      "value": "447700000001",
+      "type": "string",
+      "description": "Profile 对应的手机号（可选）"
+    },
+    {
+      "key": "seq",
+      "value": "1",
+      "type": "string",
+      "description": "通知序号（列出通知后自动回填）"
+    },
+    {
+      "key": "job_id",
+      "value": "",
+      "type": "string",
+      "description": "批量任务 ID（启动批量后自动回填）"
+    }
+  ],
+  "item": [
+    {
+      "name": "0. 准备 / 查询",
+      "description": "只读接口，任何时候都可以调用。",
+      "item": [
+        {
+          "name": "列出端口 (eSIM 能力/会话/当前 Profile)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "ports"
+              ],
+              "raw": "{{baseUrl}}/api/esim/ports"
+            },
+            "description": "列出所有端口。esim_capable=true 才能操作；session_active 表示当前占用会话的端口（全机只允许一个）。"
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "缓存的 Profile 清单 (无需会话)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "inventory"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/inventory"
+            },
+            "description": "读取数据库中缓存的 EID / Profile 列表，不切换模块模式。"
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data || {};",
+                  "const enabled = (d.profiles || []).find(p => p.state === 'enabled');",
+                  "if (enabled) pm.collectionVariables.set('iccid', enabled.iccid);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "刷新 Profile 清单 (自动进入并退出会话)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "inventory",
+                "refresh"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/inventory/refresh"
+            },
+            "description": "自动 enter → chip → profile list → exit，并更新缓存。"
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data || {};",
+                  "const enabled = (d.profiles || []).find(p => p.state === 'enabled');",
+                  "if (enabled) pm.collectionVariables.set('iccid', enabled.iccid);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "扫描激活码来源目录",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "sources"
+              ],
+              "raw": "{{baseUrl}}/api/esim/sources"
+            },
+            "description": "扫描 esim_source_dir（默认 ./esim/com_port）。文件名为数字时对应 COM 号，例如 2.jpg → COM2。"
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "上传二维码/文本解析激活码",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "sources",
+                "upload"
+              ],
+              "raw": "{{baseUrl}}/api/esim/sources/upload"
+            },
+            "description": "multipart/form-data，可上传多个二维码图片或文本文件，仅解析不保存。",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": []
+                }
+              ]
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "1. 手动流程 (逐步执行)",
+      "description": "严格按顺序执行 Step1 → Step8。中途出错也必须执行 Step8（或 4. 异常恢复 中的 reset）。",
+      "item": [
+        {
+          "name": "Step1 进入 eSIM 会话",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "session",
+                "enter"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/session/enter"
+            },
+            "description": "把模块切换到 eSIM 模式并占用全机唯一会话。其他端口占用时返回 409。"
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Step2 读取芯片信息 (EID)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "chip"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/chip"
+            },
+            "description": ""
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Step3 列出 Profile",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "profiles"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/profiles"
+            },
+            "description": ""
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data || {};",
+                  "const enabled = (d.profiles || []).find(p => p.state === 'enabled');",
+                  "if (enabled) pm.collectionVariables.set('iccid', enabled.iccid);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Step4a 下载 Profile (LPA 激活码)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "profiles",
+                "download"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/profiles/download"
+            },
+            "description": "activation_code 形如 LPA:1$smdp.example.com$MATCHING-ID。enable=true 时下载后自动启用。每张卡最多 20 个 Profile。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"activation_code\": \"{{activation_code}}\",\n  \"confirmation_code\": null,\n  \"phone_number\": \"{{esim_phone}}\",\n  \"enable\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data || {};",
+                  "if (d.iccid) pm.collectionVariables.set('iccid', d.iccid);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Step4b 下载 Profile (SM-DP+ 地址 + Matching ID)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "profiles",
+                "download"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/profiles/download"
+            },
+            "description": "与 Step4a 二选一。smdp 为空时使用 config.toml 的 esim_default_smdp。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"smdp\": \"{{smdp}}\",\n  \"matching_id\": \"{{matching_id}}\",\n  \"confirmation_code\": null,\n  \"phone_number\": \"{{esim_phone}}\",\n  \"enable\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data || {};",
+                  "if (d.iccid) pm.collectionVariables.set('iccid', d.iccid);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Step5 启用 Profile",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "profiles",
+                "enable"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/profiles/enable"
+            },
+            "description": "若 Step4 已 enable=true 可跳过。会自动停用当前启用的其他 Profile。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"iccid\": \"{{iccid}}\",\n  \"refresh_flag\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Step6 查看待处理通知",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "notifications"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/notifications"
+            },
+            "description": ""
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data;",
+                  "if (Array.isArray(d) && d.length) pm.collectionVariables.set('seq', String(d[0].seqNumber));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Step7 处理通知 (上报运营商并删除)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "notifications",
+                "process"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/notifications/process"
+            },
+            "description": "下载/启用/删除后 eUICC 会产生通知，应逐条 process 上报 SM-DP+。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"seq\": \"{{seq}}\",\n  \"remove\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Step8 退出 eSIM 会话 (必须)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "session",
+                "exit"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/session/exit"
+            },
+            "description": "切回正常模式并释放会话，模块会用新 Profile 重新注册网络。"
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "2. 一键开通 (推荐)",
+      "description": "",
+      "item": [
+        {
+          "name": "一键开通: 进入→下载→启用→处理通知→退出",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "provision"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/provision"
+            },
+            "description": "服务端自动完成整个流程，无论成功失败都会退出会话。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"activation_code\": \"{{activation_code}}\",\n  \"phone_number\": \"{{esim_phone}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data || {};",
+                  "if (d.iccid) pm.collectionVariables.set('iccid', d.iccid);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "绑定号码到 ICCID",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "msisdn",
+                "{{iccid}}"
+              ],
+              "raw": "{{baseUrl}}/api/esim/msisdn/{{iccid}}"
+            },
+            "description": "把手机号保存到 sim_cards（按 ICCID）。phone_number 传 null 可清除。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone_number\": \"{{esim_phone}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "3. Profile 管理 (需先进入会话)",
+      "description": "先执行“进入 eSIM 会话”，最后必须执行“退出 eSIM 会话”。",
+      "item": [
+        {
+          "name": "进入 eSIM 会话",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "session",
+                "enter"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/session/enter"
+            },
+            "description": ""
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "列出 Profile",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "profiles"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/profiles"
+            },
+            "description": ""
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data || {};",
+                  "const enabled = (d.profiles || []).find(p => p.state === 'enabled');",
+                  "if (enabled) pm.collectionVariables.set('iccid', enabled.iccid);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "启用 Profile",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "profiles",
+                "enable"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/profiles/enable"
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"iccid\": \"{{iccid}}\",\n  \"refresh_flag\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "停用 Profile",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "profiles",
+                "disable"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/profiles/disable"
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"iccid\": \"{{iccid}}\",\n  \"refresh_flag\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "设置 Profile 昵称",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "profiles",
+                "nickname"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/profiles/nickname"
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"iccid\": \"{{iccid}}\",\n  \"nickname\": \"UK-01\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "删除 Profile",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "profiles",
+                "delete"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/profiles/delete"
+            },
+            "description": "已启用的 Profile 会先被停用再删除。删除不可恢复。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"iccid\": \"{{iccid}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "查看通知",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "notifications"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/notifications"
+            },
+            "description": ""
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data;",
+                  "if (Array.isArray(d) && d.length) pm.collectionVariables.set('seq', String(d[0].seqNumber));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "处理通知",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "notifications",
+                "process"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/notifications/process"
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"seq\": \"{{seq}}\",\n  \"remove\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "仅删除通知 (不上报)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "notifications",
+                "remove"
+              ],
+              "query": [
+                {
+                  "key": "seq",
+                  "value": "{{seq}}"
+                }
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/notifications/remove?seq={{seq}}"
+            },
+            "description": ""
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "退出 eSIM 会话",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "session",
+                "exit"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/session/exit"
+            },
+            "description": ""
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "4. 批量操作",
+      "description": "同一时间只能有一个批量任务，且不能有端口处于手动会话中，否则返回 409。",
+      "item": [
+        {
+          "name": "批量下载 (每个端口一个激活码)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "batch"
+              ],
+              "raw": "{{baseUrl}}/api/esim/batch"
+            },
+            "description": "后台逐个端口执行 enter → (replace_existing 时先删光旧 Profile) → download → enable → 通知 → exit。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"op\": \"download\",\n  \"auto_enable\": true,\n  \"replace_existing\": false,\n  \"stop_on_error\": false,\n  \"items\": [\n    {\n      \"com_port\": \"COM2\",\n      \"activation_code\": \"LPA:1$smdp.example.com$MATCHING-ID-1\",\n      \"phone_number\": \"447700000001\"\n    },\n    {\n      \"com_port\": \"COM3\",\n      \"activation_code\": \"LPA:1$smdp.example.com$MATCHING-ID-2\",\n      \"phone_number\": \"447700000002\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data || {};",
+                  "if (d.job_id) pm.collectionVariables.set('job_id', d.job_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "批量启用",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "batch"
+              ],
+              "raw": "{{baseUrl}}/api/esim/batch"
+            },
+            "description": "不传 iccid 时，端口上只有一个 Profile 才会自动选中。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"op\": \"activate\",\n  \"items\": [\n    {\n      \"com_port\": \"COM2\",\n      \"iccid\": \"{{iccid}}\"\n    },\n    {\n      \"com_port\": \"COM3\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data || {};",
+                  "if (d.job_id) pm.collectionVariables.set('job_id', d.job_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "批量停用",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "batch"
+              ],
+              "raw": "{{baseUrl}}/api/esim/batch"
+            },
+            "description": "不传 iccid 时停用当前启用的 Profile。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"op\": \"deactivate\",\n  \"items\": [\n    {\n      \"com_port\": \"COM2\"\n    },\n    {\n      \"com_port\": \"COM3\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data || {};",
+                  "if (d.job_id) pm.collectionVariables.set('job_id', d.job_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "批量删除 (指定 ICCID)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "batch"
+              ],
+              "raw": "{{baseUrl}}/api/esim/batch"
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"op\": \"delete\",\n  \"items\": [\n    {\n      \"com_port\": \"COM2\",\n      \"iccid\": \"{{iccid}}\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data || {};",
+                  "if (d.job_id) pm.collectionVariables.set('job_id', d.job_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "批量删除 (端口上全部 Profile)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "batch"
+              ],
+              "raw": "{{baseUrl}}/api/esim/batch"
+            },
+            "description": "危险操作：删除端口上所有 Profile。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"op\": \"delete\",\n  \"all_profiles\": true,\n  \"items\": [\n    {\n      \"com_port\": \"COM2\"\n    },\n    {\n      \"com_port\": \"COM3\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data || {};",
+                  "if (d.job_id) pm.collectionVariables.set('job_id', d.job_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "批量刷新清单",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "batch"
+              ],
+              "raw": "{{baseUrl}}/api/esim/batch"
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"op\": \"refresh\",\n  \"items\": [\n    {\n      \"com_port\": \"COM2\"\n    },\n    {\n      \"com_port\": \"COM3\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});",
+                  "const d = pm.response.json().data || {};",
+                  "if (d.job_id) pm.collectionVariables.set('job_id', d.job_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "查询批量进度",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "batch"
+              ],
+              "raw": "{{baseUrl}}/api/esim/batch"
+            },
+            "description": "返回当前/最近一次任务快照：status=running|done|cancelled，items[].status=pending|running|ok|failed|skipped。"
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "批量进度 SSE",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "text/event-stream"
+              }
+            ],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "batch",
+                "events"
+              ],
+              "raw": "{{baseUrl}}/api/esim/batch/events"
+            },
+            "description": "事件名 batch，每次状态变化推送完整快照。"
+          },
+          "response": []
+        },
+        {
+          "name": "取消批量任务",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "batch",
+                "cancel"
+              ],
+              "raw": "{{baseUrl}}/api/esim/batch/cancel"
+            },
+            "description": "正在执行的端口会做完，剩余端口标记为 skipped。"
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "5. 异常恢复",
+      "description": "",
+      "item": [
+        {
+          "name": "强制复位端口 (ath0)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "{{com}}",
+                "reset"
+              ],
+              "raw": "{{baseUrl}}/api/esim/{{com}}/reset"
+            },
+            "description": "会话卡死、exit 失败或模块停留在 eSIM 模式时使用，恢复出厂模式并释放会话。"
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "确认端口状态",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "esim",
+                "ports"
+              ],
+              "raw": "{{baseUrl}}/api/esim/ports"
+            },
+            "description": ""
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('eSIM success', () => {",
+                  "    const j = pm.response.json();",
+                  "    pm.expect(j.success, j.error).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

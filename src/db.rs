@@ -2820,6 +2820,31 @@ pub struct MmsMessage {
 }
 
 impl MmsMessage {
+    /// Deletes an MMS job and its attachments; a queued job is thereby cancelled. Returns the
+    /// status the job had, or `None` when there is no such job. A job being sent is kept.
+    pub async fn delete(id: &str) -> Result<Option<String>> {
+        let mut tx = get_pool()?.begin().await?;
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM mms_messages WHERE id = ?")
+            .bind(id).fetch_optional(&mut *tx).await?;
+        if status.as_deref().is_some_and(|status| status != "sending") {
+            sqlx::query("DELETE FROM mms_attachments WHERE mms_id = ?").bind(id).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM mms_messages WHERE id = ? AND status != 'sending'").bind(id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(status)
+    }
+
+    /// Deletes every MMS job of a SIM except those being sent; returns how many.
+    pub async fn delete_by_sim(sim_id: &str) -> Result<u64> {
+        let mut tx = get_pool()?.begin().await?;
+        sqlx::query("DELETE FROM mms_attachments WHERE mms_id IN (SELECT id FROM mms_messages WHERE sim_id = ? AND status != 'sending')")
+            .bind(sim_id).execute(&mut *tx).await?;
+        let deleted = sqlx::query("DELETE FROM mms_messages WHERE sim_id = ? AND status != 'sending'")
+            .bind(sim_id).execute(&mut *tx).await?.rows_affected();
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
     /// Enqueue a new MMS send job with status "queued". Returns the new job id.
     pub async fn insert_queued(
         sim_id: &str,
@@ -3087,6 +3112,31 @@ pub struct MmsInboxNotification {
 }
 
 impl MmsInboxNotification {
+    /// Deletes a received MMS and its decoded parts. Returns the status it had, or `None` when
+    /// there is no such MMS. One being fetched right now is kept.
+    pub async fn delete(id: &str) -> Result<Option<String>> {
+        let mut tx = get_pool()?.begin().await?;
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM mms_inbox WHERE id = ?")
+            .bind(id).fetch_optional(&mut *tx).await?;
+        if status.as_deref().is_some_and(|status| status != "fetching") {
+            sqlx::query("DELETE FROM mms_inbox_parts WHERE inbox_id = ?").bind(id).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM mms_inbox WHERE id = ? AND status != 'fetching'").bind(id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(status)
+    }
+
+    /// Deletes every received MMS of a SIM except those being fetched; returns how many.
+    pub async fn delete_by_sim(sim_id: &str) -> Result<u64> {
+        let mut tx = get_pool()?.begin().await?;
+        sqlx::query("DELETE FROM mms_inbox_parts WHERE inbox_id IN (SELECT id FROM mms_inbox WHERE sim_id = ? AND status != 'fetching')")
+            .bind(sim_id).execute(&mut *tx).await?;
+        let deleted = sqlx::query("DELETE FROM mms_inbox WHERE sim_id = ? AND status != 'fetching'")
+            .bind(sim_id).execute(&mut *tx).await?.rows_affected();
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
     /// Insert a newly-seen notification, or refresh an existing one if the carrier
     /// re-sent the same (sim_id, transaction_id) — common when the network retries
     /// delivery before we've fetched the content.

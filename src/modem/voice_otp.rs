@@ -11,7 +11,7 @@ use super::core::Modem;
 use super::manager::TranscribeConfig;
 use crate::api::{sse_manager::CallEvent, SseManager};
 use crate::db::Call;
-use crate::transcribe::{VoiceOtpProgress, VoiceOtpSettings, VoicePrompt};
+use crate::transcribe::{VoiceOtpProgress, VoiceOtpSettings, VoicePrompt, CODE_LENGTH};
 
 #[derive(Debug)]
 struct VoiceCancelled;
@@ -151,15 +151,24 @@ impl CallIo for LocalCall {
     }
 
     async fn save_audio(&self, audio: &[u8], prompt: bool) -> Result<()> {
-        if prompt { Call::save_prompt_recording(&self.call_id, audio).await }
-        else { Call::save_recording(&self.call_id, audio).await }
+        let saved = if prompt { Call::save_prompt_recording(&self.call_id, audio).await }
+            else { Call::save_recording(&self.call_id, audio).await };
+        // UK 12-30: "database is locked" here ended calls whose code was still being read.
+        if let Err(error) = saved {
+            log::warn!("[Voice {}] call={} recording not saved: {:#}", self.modem.com_port, self.call_id, error);
+        }
+        Ok(())
     }
 
     async fn progress(&self, progress: &VoiceOtpProgress) -> Result<()> {
-        Call::save_voice_otp(&self.call_id, progress).await?;
+        if let Err(error) = Call::save_voice_otp(&self.call_id, progress).await {
+            log::warn!("[Voice {}] call={} progress not saved: {:#}", self.modem.com_port, self.call_id, error);
+        }
         if progress.state == "completed" {
             if let Some(text) = progress.code_transcript.as_deref().or(progress.prompt_transcript.as_deref()) {
-                Call::save_transcript(&self.call_id, text).await?;
+                if let Err(error) = Call::save_transcript(&self.call_id, text).await {
+                    log::warn!("[Voice {}] call={} transcript not saved: {:#}", self.modem.com_port, self.call_id, error);
+                }
             }
         }
         log::info!(
@@ -363,7 +372,7 @@ async fn run(
         state(io, progress, "transcribing_prompt").await?;
         match survives_hangup(io.transcribe(&prompt_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await {
             Ok(text) => {
-                if let Ok(VoicePrompt::PressDigit(digit)) = crate::transcribe::parse_voice_prompt(&text, settings.otp_length) {
+                if let Ok(VoicePrompt::PressDigit(digit)) = crate::transcribe::parse_voice_prompt(&text, CODE_LENGTH) {
                     record_prompt_readings(progress, &text);
                     mark(progress, answered, format_args!("key {} heard in slice {}", digit, segment_index));
                     early_digit = Some(digit);
@@ -395,7 +404,7 @@ async fn run(
         let prompt_text = survives_hangup(io.transcribe(&prompt_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
         record_prompt_readings(progress, &prompt_text);
         state(io, progress, "checking_prompt").await?;
-        crate::transcribe::parse_voice_prompt(&prompt_text, settings.otp_length)
+        crate::transcribe::parse_voice_prompt(&prompt_text, CODE_LENGTH)
     };
     // A code-reading IVR: recognition often adds or drops a digit in one of the two readings;
     // the reading with the code length of an awaited item is the code.
@@ -407,13 +416,21 @@ async fn run(
         (_, Some(code)) => Ok(VoicePrompt::DirectOtp(code)),
         (other, None) => other,
     };
+    // A WeChat reading of another length lost or gained digits (UK 12-29: 7601 and 39385 for 6-digit codes).
+    let instruction = match instruction {
+        Ok(VoicePrompt::DirectOtp(code)) if code.len() != CODE_LENGTH
+            && progress.prompt_transcript.as_deref().and_then(crate::transcribe::detect_voice_app).as_deref() == Some("WeChat") =>
+            Err(anyhow::anyhow!("WeChat reading {} does not have {} digits", code, CODE_LENGTH)),
+        other => other,
+    };
     let instruction = match instruction {
         Err(error) if !asks_for_key(progress.prompt_transcript.as_deref()) => {
             let prompt = progress.prompt_transcript.clone().unwrap_or_default();
             // Once the IVR hung up, both readings are in the prompt; without a known length the
             // reading the other contains is the code (UK: 60 s waits ended in "No clear press instruction").
             let lengths = code_lengths_for(&prompt, &progress.code_lengths);
-            let mut code = crate::transcribe::code_for_lengths(&prompt, &lengths)
+            let mut code = crate::transcribe::wechat_code(&prompt)
+                .or_else(|| crate::transcribe::code_for_lengths(&prompt, &lengths))
                 .or_else(|| crate::transcribe::trimmed_reading(&prompt, &lengths))
                 .or_else(|| remote_ended.then(|| crate::transcribe::agreed_reading(&prompt)).flatten());
             if let Some(candidates) = crate::transcribe::disagreeing_codes(&prompt, &lengths) {
@@ -438,7 +455,7 @@ async fn run(
             // "six six zero, seven five" for a 6-digit code).
             let prompt_digits = {
                 let prompt = progress.prompt_transcript.as_deref().unwrap_or("");
-                crate::transcribe::repeated_voice_otp(prompt).ok_or(()).or_else(|_| crate::transcribe::extract_voice_otp(prompt, settings.otp_length).map_err(|_| ()))
+                crate::transcribe::repeated_voice_otp(prompt).ok_or(()).or_else(|_| crate::transcribe::extract_voice_otp(prompt, CODE_LENGTH).map_err(|_| ()))
             };
             let code_text = async {
                 state(io, progress, "recording_code").await?;
@@ -475,9 +492,9 @@ async fn run(
                 .or_else(|| crate::transcribe::repeated_voice_otp(&both))
                 .or_else(|| crate::transcribe::code_for_lengths(&both, &code_lengths_for(&both, &progress.code_lengths)))
                 .or_else(|| crate::transcribe::trimmed_reading(&both, &code_lengths_for(&both, &progress.code_lengths))).map(Ok)
-                .unwrap_or_else(|| crate::transcribe::extract_voice_otp(&code_text, settings.otp_length))
-                .or_else(|_| crate::transcribe::extract_voice_otp(&both, settings.otp_length))
-                .or_else(|error| if code_text.is_empty() { Err(error) } else { spoken_code(&code_text, settings.otp_length) })
+                .unwrap_or_else(|| crate::transcribe::extract_voice_otp(&code_text, CODE_LENGTH))
+                .or_else(|_| crate::transcribe::extract_voice_otp(&both, CODE_LENGTH))
+                .or_else(|error| if code_text.is_empty() { Err(error) } else { spoken_code(&code_text, CODE_LENGTH) })
                 .with_context(|| format!("No press instruction ({}) and no spoken code", error))?;
             progress.app = crate::transcribe::detect_voice_app(&both);
             progress.otp = Some(otp);
@@ -551,13 +568,13 @@ async fn run(
             }
             state(io, progress, "transcribing_code").await?;
             let code_text = survives_hangup(io.transcribe(&code_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
-            note_foreign_speech(progress, answered, &code_text, settings.otp_length);
+            note_foreign_speech(progress, answered, &code_text, CODE_LENGTH);
             progress.code_transcript = Some(code_text.clone());
             if progress.app.is_none() {
                 // Only WhatsApp uses the two-step "press a key, then hear the code" call.
                 progress.app = crate::transcribe::detect_voice_app(&code_text).or_else(|| Some("WhatsApp".to_string()));
             }
-            let otp = match crate::transcribe::key_call_code(&code_text, settings.otp_length) {
+            let otp = match crate::transcribe::key_call_code(&code_text, CODE_LENGTH) {
                 Ok(otp) => {
                     if !ended {
                         let _ = io.stop().await;
@@ -579,7 +596,7 @@ async fn run(
                         None
                     };
                     let settled = again.as_deref()
-                        .and_then(|again| crate::transcribe::settle_disagreement(&code_text, again, settings.otp_length));
+                        .and_then(|again| crate::transcribe::settle_disagreement(&code_text, again, CODE_LENGTH));
                     if let Some(again) = &again {
                         mark(progress, answered, format_args!("readings disagree; recognised again as WAV: {:?} -> {:?}", again, settled));
                     }
@@ -629,18 +646,18 @@ async fn run(
                     io.save_audio(&code_audio, false).await?;
                     state(io, progress, "transcribing_code").await?;
                     let repeat_text = survives_hangup(io.transcribe(&repeat_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
-                    note_foreign_speech(progress, answered, &repeat_text, settings.otp_length);
+                    note_foreign_speech(progress, answered, &repeat_text, CODE_LENGTH);
                     let both = format!("{} {}", code_text, repeat_text);
                     progress.code_transcript = Some(both.clone());
-                    let otp = crate::transcribe::key_call_code(&repeat_text, settings.otp_length)
-                        .or_else(|_| crate::transcribe::key_call_code(&both, settings.otp_length));
+                    let otp = crate::transcribe::key_call_code(&repeat_text, CODE_LENGTH)
+                        .or_else(|_| crate::transcribe::key_call_code(&both, CODE_LENGTH));
                     match otp {
                         Ok(otp) => otp,
                         // UK 01:35 COM56 "127123，…127128。 3。": the window end cut the second
                         // reading's last digit in two; recognised as one recording it is whole.
                         Err(_) => {
                             let joined = survives_hangup(io.transcribe(&code_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
-                            let otp = crate::transcribe::key_call_code(&joined, settings.otp_length);
+                            let otp = crate::transcribe::key_call_code(&joined, CODE_LENGTH);
                             mark(progress, answered, format_args!("code and repeat recognised together: {:?}", joined));
                             match otp {
                                 Ok(otp) if crate::transcribe::joined_code_supported(&code_text, &repeat_text, &otp) => {
@@ -669,7 +686,13 @@ const REPEAT_CODE_WINDOW: Duration = Duration::from_secs(9);
 /// Vinted codes have 4 digits whatever else the number awaits (UK: "96807" was taken as a
 /// Telegram-length code from "in six, eight, zero, a repeat, nine, six, eight, zero, seven").
 fn code_lengths_for(text: &str, awaited: &[usize]) -> Vec<usize> {
-    if crate::transcribe::is_vinted_ivr(text) { vec![4] } else { awaited.to_vec() }
+    if crate::transcribe::is_vinted_ivr(text) {
+        vec![4]
+    } else if crate::transcribe::detect_voice_app(text).as_deref() == Some("WeChat") {
+        vec![CODE_LENGTH]
+    } else {
+        awaited.to_vec()
+    }
 }
 
 /// Marker of a code recording with English digits inside a Chinese reading (injected audio).
@@ -712,7 +735,7 @@ fn key_digit_cut_off(text: &str) -> bool {
     tail.ends_with('按') || tail.ends_with('岸') || tail.ends_with("press")
 }
 
-/// Spoken codes differ in length between apps; the configured length is preferred.
+/// Spoken codes differ in length between apps; WhatsApp's and WeChat's 6 digits are preferred.
 fn spoken_code(text: &str, preferred: usize) -> Result<String> {
     crate::transcribe::extract_voice_otp(text, preferred).or_else(|error| {
         (4..=8).filter(|length| *length != preferred)
@@ -753,7 +776,7 @@ async fn listen(
     progress.app = crate::transcribe::detect_voice_app(&text);
     progress.prompt_transcript = Some(text.clone());
     if read_code {
-        progress.otp = Some(spoken_code(&text, settings.otp_length)?);
+        progress.otp = Some(spoken_code(&text, CODE_LENGTH)?);
     }
     state(io, progress, "completed").await
 }
@@ -829,7 +852,8 @@ pub(super) async fn maybe_start(
                 .filter(|(item, _)| label.as_ref().is_none_or(|label| item == label))
                 .any(|(_, length)| length.is_none_or(|length| length == otp.len()));
             let upload = !awaited.is_empty() && (label.is_some() || progress.app.is_none())
-                && progress.app.as_deref() != Some("Vinted") && length_fits;
+                && progress.app.as_deref() != Some("Vinted") && length_fits
+                && !(progress.app.as_deref() == Some("WeChat") && otp.len() != CODE_LENGTH);
             tokio::spawn(deliver_as_sms(modem.clone(), io.sim_id.clone(), call_id.clone(),
                 label.or(progress.app.clone()), otp, io.sse.clone(), upload));
         } else if progress.app.is_none() && awaited.iter().any(|(label, _)| is_viber(label))

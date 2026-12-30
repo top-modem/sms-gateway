@@ -3582,6 +3582,15 @@ async fn upsert_port_machine_type_in_pool(
     machine_type: &str,
     type_reply: Option<&str>,
 ) -> Result<()> {
+    // Every SIM rotation probes the port again; an unchanged type is not written (UK: hundreds of
+    // upserts waiting on the write lock per rotation).
+    let current: Option<(String, Option<String>)> = sqlx::query_as("SELECT machine_type, type_reply FROM port_hardware WHERE com_port = ?")
+        .bind(com_port)
+        .fetch_optional(pool)
+        .await?;
+    if current.is_some_and(|(stored_type, stored_reply)| stored_type == machine_type && stored_reply.as_deref() == type_reply) {
+        return Ok(());
+    }
     let mut transaction = pool.begin().await?;
     sqlx::query(
         r#"INSERT INTO port_hardware (com_port, machine_type, type_reply, detected_at, updated_at)
@@ -4241,11 +4250,7 @@ pub async fn db_init() -> Result<()> {
         .connect_with(connect_options(&path, database_key()).create_if_missing(true))
         .await?;
 
-    // Enable WAL mode for concurrent reads + writes, set busy timeout to 5s
     sqlx::query("PRAGMA journal_mode=WAL")
-        .execute(&pool)
-        .await?;
-    sqlx::query("PRAGMA busy_timeout=5000")
         .execute(&pool)
         .await?;
 
@@ -4295,7 +4300,11 @@ pub(crate) fn database_key() -> Option<&'static str> {
 
 fn connect_options(path: &std::path::Path, key: Option<&str>) -> sqlx::sqlite::SqliteConnectOptions {
     // Every page read past the default 2 MB cache is decrypted again (UK copy: 488 ms vs 25 ms per query set).
-    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(path).pragma("cache_size", "-32768");
+    // UK 12-29: a pool rotation swaps ~100 SIMs at once; with a WAL sync per commit the queued writes
+    // waited past the 5 s busy timeout ("database is locked" lost SMS marks, calls and voice codes).
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(path).pragma("cache_size", "-32768")
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(30));
     match key {
         Some(key) => options.pragma("key", format!("'{}'", key.replace('\'', "''"))),
         None => options,

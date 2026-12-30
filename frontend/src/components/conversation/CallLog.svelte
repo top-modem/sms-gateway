@@ -13,7 +13,7 @@
   let makeCallSimId = $state('');
   let making = $state(false);
   let makeError = $state('');
-  let voiceSettings = $state({ enabled: false, com_port: 'COM2', prompt_seconds: 10, code_seconds: 10, otp_length: 6, deadline_seconds: 60 });
+  let voiceSettings = $state({ enabled: false, com_port: 'COM2', prompt_seconds: 10, code_seconds: 10, deadline_seconds: 60 });
   // COM ports of the SIMs this page was opened for; voice settings then apply to those ports only.
   let selectedPorts = $state([]);
   let allPorts = $state([]);
@@ -253,7 +253,7 @@
         <Icon icon={voiceBusy ? 'carbon:renew' : 'carbon:save'} class="w-4 h-4" />
       </button>
     </div>
-    <fieldset disabled={voiceBusy} class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-3 min-w-0">
+    <fieldset disabled={voiceBusy} class="grid grid-cols-2 sm:grid-cols-4 gap-3 min-w-0">
       <label class="flex flex-col gap-1 text-xs text-gray-600 dark:text-gray-400 min-w-0" title={$t('voice_port_hint')}>
         {$t('voice_port')}
         {#if selectedPorts.length > 0}
@@ -269,10 +269,6 @@
       <label class="flex flex-col gap-1 text-xs text-gray-600 dark:text-gray-400 min-w-0">
         {$t('voice_code_window')}
         <input type="number" min="10" max="30" step="1" required bind:value={voiceSettings.code_seconds} class="w-full min-w-0 text-sm rounded-md border border-gray-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-gray-800 dark:text-gray-100 px-2 py-1.5" />
-      </label>
-      <label class="flex flex-col gap-1 text-xs text-gray-600 dark:text-gray-400 min-w-0">
-        {$t('voice_length')}
-        <input type="number" min="4" max="8" step="1" required bind:value={voiceSettings.otp_length} class="w-full min-w-0 text-sm rounded-md border border-gray-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-gray-800 dark:text-gray-100 px-2 py-1.5" />
       </label>
       <label class="flex flex-col gap-1 text-xs text-gray-600 dark:text-gray-400 min-w-0">
         {$t('voice_deadline')}

@@ -15,7 +15,7 @@ fn hidden_command(exe: &str) -> Command {
     cmd
 }
 
-/// Recognition is Aliyun-only; obsolete saved keys (language, provider) are ignored.
+/// Recognition is Aliyun-only; obsolete saved keys (language, provider, otp_length) are ignored.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct VoiceOtpSettings {
@@ -23,9 +23,13 @@ pub(crate) struct VoiceOtpSettings {
     pub com_port: String,
     pub prompt_seconds: u64,
     pub code_seconds: u64,
-    pub otp_length: usize,
     pub deadline_seconds: u64,
 }
+
+/// WhatsApp and WeChat voice codes have 6 digits (UK: every WeChat call whose two readings agreed
+/// gave 6; its 4- and 5-digit codes were readings that lost digits). Other apps' lengths come
+/// from the items awaited on the number.
+pub(crate) const CODE_LENGTH: usize = 6;
 
 impl Default for VoiceOtpSettings {
     fn default() -> Self {
@@ -34,7 +38,6 @@ impl Default for VoiceOtpSettings {
             com_port: "COM2".into(),
             prompt_seconds: 10,
             code_seconds: 10,
-            otp_length: 6,
             deadline_seconds: 60,
         }
     }
@@ -79,9 +82,6 @@ impl VoiceOtpSettings {
         }
         if !(Self::MIN_CODE_SECONDS..=30).contains(&self.code_seconds) {
             bail!("The code window must be between {} and 30 seconds", Self::MIN_CODE_SECONDS);
-        }
-        if !(4..=8).contains(&self.otp_length) {
-            bail!("OTP length must be between 4 and 8 digits");
         }
         if !(30..=240).contains(&self.deadline_seconds)
             || self.deadline_seconds < self.prompt_seconds + self.code_seconds + 10
@@ -200,6 +200,12 @@ pub(crate) fn voice_prompt_readings(text: &str) -> Result<Vec<char>> {
         // "验证码提案8" (请按 heard as 提案); "这是whaup in my提案。8。" (12-13 COM39: key found 9 s late).
         lower = lower.replace("按啊", "按八").replace("提案", "请按");
     }
+    // UK 12-30: "请按" right after 码 heard as "C", "C2", "CI" or "起2": "证码CI4", "验码C20…验证码起20",
+    // "up码C9" (six calls in one morning waited for a key and lost the code).
+    static C_KEY: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"(?<=码)[，,\s]*(?:c|起)i?(?:2(?=[0-9]))?(?=[0-9])").expect("valid misheard press pattern")
+    });
+    let lower = C_KEY.replace_all(&lower, "请按").into_owned();
     let lower = DOUBLED.replace_all(&lower, "按$1").into_owned();
     let matches = PRESS.captures_iter(&lower).collect::<std::result::Result<Vec<_>, _>>()?;
     let mut readings = Vec::new();
@@ -263,7 +269,8 @@ fn misheard_whatsapp_key(text: &str) -> Option<char> {
             .expect("valid misheard key pattern")
     });
     let lower = text.to_lowercase();
-    if detect_voice_app(text).as_deref() != Some("WhatsApp") && !lower.contains("app") && !lower.contains("wifi") {
+    // UK 12-30 "In mc 29除外是internet 29": WhatsApp heard as "internet".
+    if detect_voice_app(text).as_deref() != Some("WhatsApp") && !lower.contains("app") && !lower.contains("wifi") && !lower.contains("internet") {
         return None;
     }
     let mut keys = std::collections::BTreeSet::new();
@@ -311,6 +318,9 @@ pub(crate) fn detect_voice_app(text: &str) -> Option<String> {
     if lower.contains("whats") || lower.contains("what's") {
         return Some("WhatsApp".to_string());
     }
+    if is_english_wechat_ivr(text) {
+        return Some("WeChat".to_string());
+    }
     if is_vinted_ivr(text) {
         return Some("Vinted".to_string());
     }
@@ -320,6 +330,124 @@ pub(crate) fn detect_voice_app(text: &str) -> Option<String> {
         return Some("WeChat".to_string());
     }
     APPS.iter().find(|(needle, _)| lower.contains(needle)).map(|(_, name)| name.to_string())
+}
+
+static WECHAT_GREETING: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+    fancy_regex::Regex::new(r"(?i)\b(?:hello|halo)\b.{0,40}?\b(?:code|current)\b").expect("valid WeChat greeting pattern")
+});
+
+/// The English WeChat IVR (UK since 12-29 21:10): "WeChat: Hello, your verification code is 5, 5,
+/// 7, 6, 4, 6.", read twice. Recognition keeps "hello … code" but loses "WeChat" ("Chat with
+/// hello", "For hello") and turns "verification" into "vacation", "universal" or "versa ation",
+/// which made the calls look like Vinted's "activation code" and gave 4-digit codes.
+pub(crate) fn is_english_wechat_ivr(text: &str) -> bool {
+    let greetings = WECHAT_GREETING.find_iter(text).filter(|found| found.is_ok()).count();
+    greetings >= 2 || (greetings == 1 && text.to_lowercase().contains("chat"))
+}
+
+/// Each reading of the WeChat IVR as spoken digits; `None` is a word heard between two digits
+/// in place of one ("nine and three, six, three, two").
+fn wechat_readings(text: &str) -> Vec<Vec<Option<char>>> {
+    static CHINESE: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"你的\s*[验认证码]{1,3}[为是]?\s*([0-9零〇一二两三四五六七八九]+)").expect("valid WeChat reading pattern")
+    });
+    let chinese: Vec<Vec<Option<char>>> = CHINESE.captures_iter(text).flatten()
+        .map(|captures| captures[1].chars().filter_map(|c| spoken_digit(&c.to_string())).map(Some).collect())
+        .collect();
+    if !chinese.is_empty() {
+        return chinese;
+    }
+    let lower = text.to_lowercase();
+    let Some(Ok(greeting)) = WECHAT_GREETING.find_iter(&lower).next() else { return Vec::new() };
+    let tokens: Vec<&str> = lower[greeting.start()..].split(|c: char| !c.is_alphanumeric()).filter(|token| !token.is_empty()).collect();
+    let digits_of = |token: &str| -> Option<Vec<char>> {
+        if token.chars().all(|c| c.is_ascii_digit()) { Some(token.chars().collect()) } else { spoken_digit(token).map(|digit| vec![digit]) }
+    };
+    let mut readings = Vec::new();
+    let mut run: Vec<Option<char>> = Vec::new();
+    for (position, token) in tokens.iter().enumerate() {
+        if let Some(digits) = digits_of(token) {
+            run.extend(digits.into_iter().map(Some));
+            continue;
+        }
+        let between_digits = !run.is_empty() && tokens.get(position + 1).is_some_and(|next| digits_of(next).is_some());
+        if between_digits && matches!(*token, "and" | "or" | "as" | "k") {
+            run.push(None);
+            continue;
+        }
+        if run.iter().flatten().count() >= 3 { readings.push(std::mem::take(&mut run)); }
+        run.clear();
+    }
+    if run.iter().flatten().count() >= 3 { readings.push(run); }
+    readings
+}
+
+/// The one code of `length` digits that every reading can be: each reading lost, gained or
+/// mistook at most a digit (UK WeChat "one, four, four, eight, four" + "one, two, four, four,
+/// eight" → 124484; "five, seven, six, four, six" + "five, five and six, four, six" → 557646).
+/// A reading two digits short only checks a complete one. Needs two readings.
+pub(crate) fn merged_readings_code(readings: &[Vec<Option<char>>], length: usize) -> Option<String> {
+    let wildcards = |reading: &[Option<char>]| reading.iter().filter(|digit| digit.is_none()).count();
+    let mut usable: Vec<&Vec<Option<char>>> = readings.iter()
+        .filter(|reading| reading.len() + 2 >= length && reading.len() <= length + 1 && wildcards(reading) <= 1)
+        .collect();
+    let base = (*usable.iter()
+        .filter(|reading| reading.len() + 1 >= length)
+        .min_by_key(|reading| (reading.len().abs_diff(length), wildcards(reading)))?).clone();
+    if base.len() < length {
+        usable.retain(|reading| reading.len() + 1 >= length);
+    }
+    if usable.len() < 2 {
+        return None;
+    }
+    let mut patterns: Vec<Vec<Option<char>>> = Vec::new();
+    if base.len() > length {
+        for skip in 0..base.len() {
+            patterns.push(base.iter().enumerate().filter(|(index, _)| *index != skip).map(|(_, digit)| *digit).collect());
+        }
+    } else if base.len() < length {
+        for at in 0..=base.len() {
+            let mut longer = base.clone();
+            longer.insert(at, None);
+            patterns.push(longer);
+        }
+    } else {
+        patterns.push(base.clone());
+    }
+    fn fill(pattern: &[Option<char>], prefix: &mut String, out: &mut std::collections::BTreeSet<String>) {
+        match pattern.split_first() {
+            None => { out.insert(prefix.clone()); }
+            Some((first, rest)) => {
+                for digit in first.map(|digit| vec![digit]).unwrap_or_else(|| ('0'..='9').collect()) {
+                    prefix.push(digit);
+                    fill(rest, prefix, out);
+                    prefix.pop();
+                }
+            }
+        }
+    }
+    let mut candidates = std::collections::BTreeSet::new();
+    for pattern in &patterns {
+        fill(pattern, &mut String::new(), &mut candidates);
+    }
+    // A reading is a code that lost digits (subsequence of it) or gained one (contains it).
+    fn within(shorter: &[Option<char>], longer: &[Option<char>]) -> bool {
+        let mut rest = longer.iter();
+        shorter.iter().all(|digit| rest.any(|other| digit.is_none() || other.is_none() || digit == other))
+    }
+    let fits: Vec<String> = candidates.into_iter().filter(|code| {
+        let code: Vec<Option<char>> = code.chars().map(Some).collect();
+        usable.iter().all(|reading| if reading.len() <= length { within(reading, &code) } else { within(&code, reading) })
+    }).collect();
+    (fits.len() == 1).then(|| fits.into_iter().next().unwrap())
+}
+
+/// The WeChat code its readings agree on, allowing for a lost, added or misheard digit in each.
+pub(crate) fn wechat_code(text: &str) -> Option<String> {
+    if detect_voice_app(text).as_deref() != Some("WeChat") {
+        return None;
+    }
+    merged_readings_code(&wechat_readings(text), CODE_LENGTH)
 }
 
 /// The UK Vinted IVR: "Please enter your Vinted activation code 4 4 6 5. I repeat, 4 4 6 5, valid
@@ -332,7 +460,7 @@ pub(crate) fn is_vinted_ivr(text: &str) -> bool {
         fancy_regex::Regex::new(r"(?i)\bvinted\b|(?<!verific)(?<!applic)(?<!confirm)(?<!notific)(?<!registr)(?<!authentic)(?<!identific)(?:ation|tivity|tivo|tivy|tively|ival|val)\s+(?:code|tode|told|card)\b")
             .expect("valid Vinted pattern")
     });
-    VINTED.is_match(text).unwrap_or(false)
+    VINTED.is_match(text).unwrap_or(false) && !is_english_wechat_ivr(text)
 }
 
 /// Vinted reads its 4-digit code, then "I repeat" it followed by "valid for": recognition turns
@@ -841,6 +969,51 @@ mod voice_otp_tests {
         assert_eq!(detect_voice_app("你好，你的验证码是907866。你好，你的验码是907866。").as_deref(), Some("WeChat"));
         assert_eq!(detect_voice_app("哎，你好，你的认证码是829454。").as_deref(), Some("WeChat"));
         assert_eq!(detect_voice_app("您的验证码为610487。您的验证码为610487。"), None);
+    }
+
+    /// UK 12-29/30 English WeChat IVR transcripts, all read twice.
+    #[test]
+    fn english_wechat_ivr_is_not_vinted_and_its_readings_are_merged() {
+        for (text, code) in [
+            ("Chat with hello. Your verification code is one, four, four, eight, four. Chat for hello, your verbal code is one, two, four, four, eight.", Some("124484")),
+            ("Chat the hello, universal code is five, nine, five, three, eight. Rha. The hello, first fiction code is eight, five, five, three, eight.", Some("859538")),
+            ("Chat the halo universe code is five, seven, six, four, six. We chat for hello. Merok code is five, five and six, four, six.", Some("557646")),
+            ("The hello, your versa code is nine and three, six, three, two. Each chat. The hello, your vaccine is nine, nine, three, three, two.", Some("993632")),
+            ("We chat the hello. Your vacation code is in three, nine, three, eight, five. We chat the hello. Adversarial code is seven, three and three, eight, five.", Some("739385")),
+            ("The hello, your verification code is seven, one, nine, five, four. Yes. Hello, your vacation code is seven, six, one, nine, four.", Some("761954")),
+            ("For hello, your verse ation code is six zero zero six six four. We chat hello, your versa code is six zero zero six four.", Some("600664")),
+            ("For hello, your vacation code is zero as two, nine, nine, five reached with hello there. Okay, code is there. Seven, nine, nine, five.", Some("072995")),
+            // Readings that do not fit one code, or a code that could be two, give none.
+            ("Chat with hello, universal code is full. Seven, six, zero one. We chat to hello, thick code is four, three secs zero one.", None),
+            ("Chat for hello. Your verification code is sick. One, two, zero, eight, three. Chat. Hello, this fiction code is five, six, one, zero, eight.", None),
+            ("Chat with hello. Your versa code is eight, zero, three, four, six, zero, three. Chat the hello, this okay. Code is eight, zero, four, six, zero.", None),
+        ] {
+            assert_eq!(detect_voice_app(text).as_deref(), Some("WeChat"), "{text}");
+            assert!(!is_vinted_ivr(text), "{text}");
+            assert_eq!(wechat_code(text).as_deref(), code, "{text}");
+        }
+        // A reading two digits short does not complete one that is short too.
+        assert_eq!(wechat_code("Chat the hello, your vertical code is thirty eight, one, eight, nine. We chat the hello. Your edication code is seven, seven, eight, eight, nine."), None);
+        // Chinese WeChat readings: one lost a digit.
+        assert_eq!(wechat_code("一千你好，你的验证码是44523。一千。你好，你的验证码是44502。").as_deref(), Some("445023"));
+        assert_eq!(wechat_code("哎，你好，你的验证码是328567。你好，你的验证码是32857。").as_deref(), Some("328567"));
+        assert_eq!(wechat_code("你好，你的验证码是242667。你好，你的验证码是242668。"), None);
+        assert_eq!(wechat_code("你好，你的验证码是82345V你好，你的验证码是82345。"), None);
+        // Vinted still reads its 4 digits.
+        assert!(is_vinted_ivr("Please enter your inactivation code, eight, four, seven, eight, I repeat."));
+    }
+
+    #[test]
+    fn whatsapp_press_heard_as_c_after_the_code_word() {
+        for (prompt, key) in [
+            ("证码CI4，荣耀今天wep证码CI4。", '4'),
+            ("验码C20主要运销网验证码起20。", '0'),
+            ("九要接收up码C9。", '9'),
+            ("Up验证码C29荣耀up验证码C29。", '9'),
+            ("In mc 29除外是internet 29。", '9'),
+        ] {
+            assert_eq!(parse_voice_prompt(prompt, CODE_LENGTH).unwrap(), VoicePrompt::PressDigit(key), "{}", prompt);
+        }
     }
 
     #[test]

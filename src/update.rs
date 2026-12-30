@@ -861,6 +861,23 @@ mod signed_release_tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn staged_executable_smoke_check_rejects_corrupt_and_accepts_valid_binary() {
+        let root = std::env::temp_dir().join(format!("sms-gateway-smoke-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+
+        let bad_bin = root.join("bad-bin");
+        fs::write(&bad_bin, b"not-a-valid-elf-binary").unwrap();
+        assert!(verify_staged_executable_runnable(&bad_bin).await.is_err());
+
+        let good_bin = root.join("good-bin");
+        fs::write(&good_bin, "#!/bin/sh\necho sms-gateway 0.3.5\n").unwrap();
+        verify_staged_executable_runnable(&good_bin).await.unwrap();
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn failed_versions_are_recorded_and_skipped() {
         let root = std::env::temp_dir().join(format!("sms-gateway-fail-test-{}", uuid::Uuid::new_v4()));
@@ -1182,6 +1199,33 @@ pub(crate) async fn update_at_startup(server_address: &str, launch_args: Vec<Str
     UPDATE_IN_PROGRESS.store(false, AtomicOrdering::SeqCst);
 }
 
+/// Smoke-test a staged executable (`--version`) before swapping it over the running binary.
+/// Catches wrong architecture, missing shared libraries / glibc mismatches, or corrupt binaries
+/// before touching the live executable or closing the database pool.
+#[cfg(target_os = "linux")]
+async fn verify_staged_executable_runnable(path: &Path) -> Result<()> {
+    ensure_executable(path)?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(path)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow!("staged executable --version smoke check timed out"))?
+    .with_context(|| format!("failed to execute staged binary {}", path.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!(
+            "staged executable --version exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Applies the staged release and restarts the gateway; returns only on failure.
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 async fn apply_staged_update(staged: &StagedUpdate, launch_args: &[String]) -> Result<()> {
@@ -1214,6 +1258,10 @@ async fn apply_staged_update(staged: &StagedUpdate, launch_args: &[String]) -> R
         let root = target_exe
             .parent()
             .context("target executable has no parent directory")?;
+        if let Err(err) = verify_staged_executable_runnable(&staged.staged_exe).await {
+            let _ = record_failed_version(root, &staged.version);
+            return Err(err).context("staged binary failed pre-swap smoke check");
+        }
         if backup_exe.exists() {
             let _ = fs::remove_file(&backup_exe);
         }
@@ -1250,7 +1298,9 @@ async fn apply_staged_update(staged: &StagedUpdate, launch_args: &[String]) -> R
             .current_dir(&work_dir)
             .exec();
 
-        // exec() only returns on failure: roll back immediately.
+        // exec() only returns on failure: roll back immediately and restart cleanly
+        // (do not return into a process whose global SQLite pool has already been closed).
+        log::error!("exec of updated binary {} failed: {}; rolling back", staged.version, err);
         let _ = fs::remove_file(&marker);
         let _ = record_failed_version(root, &staged.version);
         if backup_exe.is_file() {
@@ -1258,7 +1308,12 @@ async fn apply_staged_update(staged: &StagedUpdate, launch_args: &[String]) -> R
             let _ = fs::rename(&backup_exe, &target_exe);
             let _ = ensure_executable(&target_exe);
         }
-        return Err(anyhow!("exec of updated binary failed: {}", err));
+        let rollback_err = Command::new(&target_exe)
+            .args(launch_args)
+            .current_dir(&work_dir)
+            .exec();
+        log::error!("Re-exec of restored binary also failed: {}; exiting for systemd restart", rollback_err);
+        std::process::exit(1);
     }
 
     ensure_executable(&staged.staged_exe)?;
@@ -1589,6 +1644,7 @@ async fn download_asset(client: &Client, url: &str, dest: &Path) -> Result<()> {
 }
 
 fn hidden_command(program: &str) -> Command {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = Command::new(program);
     #[cfg(target_os = "windows")]
     {

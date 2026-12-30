@@ -4304,6 +4304,7 @@ pub(crate) fn database_key() -> Option<&'static str> {
 }
 
 fn connect_options(path: &std::path::Path, key: Option<&str>) -> sqlx::sqlite::SqliteConnectOptions {
+    use sqlx::ConnectOptions;
     // Every page read past the default 2 MB cache is decrypted again (UK copy: 488 ms vs 25 ms per query set).
     // UK 12-29: a pool rotation swaps ~100 SIMs at once; with a WAL sync per commit the queued writes
     // waited past the 5 s busy timeout ("database is locked" lost SMS marks, calls and voice codes).
@@ -4311,7 +4312,13 @@ fn connect_options(path: &std::path::Path, key: Option<&str>) -> sqlx::sqlite::S
         .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
         .busy_timeout(std::time::Duration::from_secs(30));
     match key {
-        Some(key) => options.pragma("key", format!("'{}'", key.replace('\'', "''"))),
+        Some(key) => {
+            // SQLCipher PBKDF2 key derivation on ARM/busy hosts can exceed SQLx's 1s slow-statement
+            // threshold, which would otherwise log the raw `PRAGMA key = '...'` statement at WARN.
+            options
+                .pragma("key", format!("'{}'", key.replace('\'', "''")))
+                .disable_statement_logging()
+        }
         None => options,
     }
 }

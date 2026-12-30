@@ -103,7 +103,7 @@ if [[ $SKIP_FRONTEND -eq 0 ]]; then
     pnpm run build
   elif command -v npm >/dev/null 2>&1; then
     if [[ ! -d node_modules ]]; then
-      npm install --no-audit --no-fund
+      npm install --no-audit --no-fund --no-package-lock
     fi
     npm run build
   else

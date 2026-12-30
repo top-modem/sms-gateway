@@ -451,6 +451,7 @@ pub fn remember_runtime() {
 }
 
 /// For exit paths outside the async runtime, such as the tray menu.
+#[cfg(target_os = "windows")]
 pub fn remove_numbers_on_exit_blocking() {
     if let Some(runtime) = RUNTIME.get() {
         runtime.block_on(remove_numbers_on_exit());

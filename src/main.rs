@@ -236,6 +236,7 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
     tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
             platform_auto::remove_numbers_on_exit().await;
+            db::close_pool().await;
             std::process::exit(0);
         }
     });
@@ -244,6 +245,7 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
         if let Ok(mut close) = tokio::signal::windows::ctrl_close() {
             if close.recv().await.is_some() {
                 platform_auto::remove_numbers_on_exit().await;
+                db::close_pool().await;
                 std::process::exit(0);
             }
         }
@@ -256,6 +258,7 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
             if sigterm.recv().await.is_some() {
                 log::info!("Received SIGTERM; cleaning up platform numbers before exit");
                 platform_auto::remove_numbers_on_exit().await;
+                db::close_pool().await;
                 std::process::exit(0);
             }
         }

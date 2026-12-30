@@ -5,6 +5,7 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 fn hidden_command(exe: &str) -> Command {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = Command::new(exe);
     #[cfg(target_os = "windows")]
     {

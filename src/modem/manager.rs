@@ -3100,11 +3100,18 @@ impl ModemManager {
             });
         }
         let mut demotions: Vec<(String, String, Arc<Modem>)> = Vec::new();
-        log::info!(
-            "Rechecking {} of {} active modem(s) for SIM presence",
-            active_entries_len,
-            total_active
-        );
+        if active_entries_len > 0 {
+            log::info!(
+                "Rechecking {} of {} active modem(s) for SIM presence",
+                active_entries_len,
+                total_active
+            );
+        } else {
+            log::debug!(
+                "Rechecking 0 of {} active modem(s) for SIM presence",
+                total_active
+            );
+        }
         while let Some(result) = demotion_futs.next().await {
             match result {
                 ProbeOutcome::Healthy { iccid, modem } => {

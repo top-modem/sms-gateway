@@ -418,6 +418,7 @@ impl AppConfig {
     }
 }
 
+#[cfg(windows)]
 fn parse_windows_com_number(port_name: &str) -> Option<u16> {
     let trimmed = port_name.trim();
     if !trimmed.to_ascii_uppercase().starts_with("COM") {

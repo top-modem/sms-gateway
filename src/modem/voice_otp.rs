@@ -207,7 +207,7 @@ impl CallIo for LocalCall {
 
     async fn diagnostics(&self) -> String {
         let mut parts = Vec::new();
-        for command in ["AT+CLCC\r\n", "AT+QNWINFO\r\n", "AT+CSQ\r\n"] {
+        for command in ["AT+CLCC\r\n", "AT+QNWINFO\r\n", "AT+CSQ\r\n", "AT+QCFG=\"ims\"\r\n"] {
             match self.modem.voice_call_query(&self.call_id, &self.sim_id, command).await {
                 Ok(reply) => parts.push(compact_reply(&reply)),
                 Err(error) => parts.push(format!("{} failed: {}", command.trim(), error)),
@@ -525,7 +525,11 @@ async fn run(
             state(io, progress, "recording_code").await?;
             io.record(code_file).await?;
             cancellable(async { Ok(()) }, cancel, deadline).await?;
-            io.dtmf(digit).await?;
+            if let Err(error) = io.dtmf(digit).await {
+                let diagnostics = io.diagnostics().await;
+                mark(progress, answered, format_args!("dtmf {} failed: {:#} | {}", digit, error, diagnostics));
+                return Err(error);
+            }
             progress.dtmf = Some(digit);
             let dtmf_at = Instant::now();
             mark(progress, answered, format_args!("dtmf {}", digit));

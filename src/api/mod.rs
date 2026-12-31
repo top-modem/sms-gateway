@@ -1207,12 +1207,16 @@ async fn add_machine_labels(modem_manager: &ModemManagerRef, details: &mut [serd
         let Some(hw) = hardware.get(&com_port) else {
             continue;
         };
-        match hw.machine_type.as_str() {
+        // Only a module answering on this port now names the type: a copied database still held
+        // "esim" for every port of another machine (12-31: every COM showed an eSIM label).
+        let Some(modem) = modem_manager.get_modem_by_com_port(&com_port).await else {
+            continue;
+        };
+        let live_type = *modem.machine_type.read().await;
+        let machine_type = live_type.map(|kind| kind.as_str()).unwrap_or(hw.machine_type.as_str());
+        match machine_type {
             "esim" => {
-                let esim_mode = match modem_manager.get_modem_by_com_port(&com_port).await {
-                    Some(modem) => modem.is_esim_mode().await,
-                    None => false,
-                };
+                let esim_mode = modem.is_esim_mode().await;
                 let rows = profiles.get(&com_port).map(Vec::as_slice).unwrap_or(&[]);
                 let current = entry["sim_id"].as_str().map(normalize_iccid);
                 let active = current

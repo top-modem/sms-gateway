@@ -721,6 +721,33 @@ fn spoken_digit_runs(text: &str) -> Result<Vec<String>> {
     Ok(runs)
 }
 
+/// Runs ffmpeg at start and every 10 min. The first ffmpeg run after the gateway started took
+/// 7.1 s (12-31, new machine: the 100 MB exe loaded and scanned), and the Three IVR hung up
+/// before the key it had named was recognised; later runs take about 0.2 s.
+pub(crate) async fn keep_ffmpeg_warm(ffmpeg_exe: String) {
+    let mut first = true;
+    loop {
+        let started = std::time::Instant::now();
+        let run = hidden_command(&ffmpeg_exe)
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+                "-t", "0.2", "-c:a", "libopus", "-f", "null", "-"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status();
+        match tokio::time::timeout(Duration::from_secs(60), run).await {
+            Ok(Ok(_)) if first || started.elapsed() > Duration::from_secs(1) => {
+                log::info!("ffmpeg warm-up took {} ms", started.elapsed().as_millis());
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => log::warn!("ffmpeg warm-up failed: {}", error),
+            Err(_) => log::warn!("ffmpeg warm-up timed out"),
+        }
+        first = false;
+        tokio::time::sleep(Duration::from_secs(600)).await;
+    }
+}
+
 /// Speech parts of an AMR recording in seconds, from ffmpeg's silence detection.
 pub(crate) async fn speech_segments(amr_bytes: &[u8], ffmpeg_exe: &str) -> Result<Vec<(f32, f32)>> {
     let path = std::env::temp_dir().join(format!("{}.amr", Uuid::new_v4()));

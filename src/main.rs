@@ -183,6 +183,9 @@ async fn run_gateway(param: &Param) -> anyhow::Result<()> {
     let sse_manager = Arc::new(api::SseManager::new());
 
     let transcribe_cfg = TranscribeConfig::from_settings(&config.settings);
+    if let Some(cfg) = &transcribe_cfg {
+        tokio::spawn(transcribe::keep_ffmpeg_warm(cfg.ffmpeg_exe.clone()));
+    }
 
     let webhook_manager = match config.settings.webhooks.clone() {
         Some(cfgs) => Some(webhook::start_webhook_worker_with_concurrency(

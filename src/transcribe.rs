@@ -345,6 +345,12 @@ pub(crate) fn is_english_wechat_ivr(text: &str) -> bool {
     greetings >= 2 || (greetings == 1 && text.to_lowercase().contains("chat"))
 }
 
+/// Speech recognised as English words only, e.g. the English WeChat IVR.
+pub(crate) fn is_english_speech(text: &str) -> bool {
+    !text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        && text.split(|c: char| !c.is_ascii_alphabetic()).filter(|word| word.len() >= 2).count() >= 3
+}
+
 fn tens_digit(token: &str) -> Option<char> {
     Some(match token {
         "twenty" => '2', "thirty" | "thirteen" => '3', "forty" | "fourteen" => '4', "fifty" | "fifteen" => '5',
@@ -473,7 +479,7 @@ pub(crate) fn wechat_code(text: &str) -> Option<String> {
 }
 
 /// The code both readings of a recognition settle, for a call already known to be WeChat.
-pub(crate) fn wechat_reading_code(text: &str) -> Option<String> {
+fn wechat_reading_code(text: &str) -> Option<String> {
     merged_readings_code(&wechat_readings(text), CODE_LENGTH)
 }
 
@@ -1245,6 +1251,18 @@ mod voice_otp_tests {
         }
         for (key, count) in counts {
             println!("{count:5} {key}");
+        }
+    }
+
+    /// English-model readings of saved prompts: ENGLISH_SAMPLES=<id\topus text\twav text per line> cargo test -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn replay_english_samples() {
+        let Ok(path) = std::env::var("ENGLISH_SAMPLES") else { return };
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (id, opus, wav) = (parts.next().unwrap(), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            println!("{id} first {:?} voted {:?}", wechat_code(opus), wechat_code_from(&[opus, wav]));
         }
     }
 

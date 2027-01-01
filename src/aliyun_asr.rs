@@ -337,13 +337,20 @@ pub(crate) async fn transcribe_english_digits(amr_bytes: &[u8], ffmpeg_exe: &str
 /// when none is set. Local test 01-01: the Chinese model heard "eight one two zero six six" as
 /// "h, one is exist"; the English model read all four samples right. The project's own hotword
 /// list (console) applies, so none is sent.
-pub(crate) async fn transcribe_english(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority) -> Result<Option<String>> {
+pub(crate) async fn transcribe_english(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority, wav: bool) -> Result<Option<String>> {
     let mut settings = AliyunAsrSettings::load().await?;
     if settings.wechat_app_key.is_empty() {
+        static WARNED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        if let Ok(mut warned) = WARNED.lock() {
+            if warned.is_none_or(|at| at.elapsed() > Duration::from_secs(600)) {
+                *warned = Some(std::time::Instant::now());
+                log::warn!("English speech heard but no English-model AppKey (wechat_app_key) is set: English WeChat codes cannot be read");
+            }
+        }
         return Ok(None);
     }
     settings.app_key = settings.wechat_app_key.clone();
-    recognise_with(settings, amr_bytes, ffmpeg_exe, priority, false, None).await.map(Some)
+    recognise_with(settings, amr_bytes, ffmpeg_exe, priority, wav, None).await.map(Some)
 }
 
 async fn transcribe_as(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority, wav: bool, kind: Vocabulary) -> Result<String> {

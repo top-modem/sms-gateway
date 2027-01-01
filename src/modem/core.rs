@@ -213,6 +213,9 @@ pub(crate) fn sim_quiet_for(com_port: &str) -> Option<Duration> {
     sim_trouble().get(com_port).map(Instant::elapsed)
 }
 
+/// Length of an in-band key tone (and its pause), in ms.
+const INBAND_DTMF_MS: u64 = 300;
+
 /// Three UK (234-20, 235-94) has no 2G/3G: calls reach its SIMs only over VoLTE, once IMS is registered.
 pub(crate) fn calls_need_ims(imsi: Option<&str>) -> bool {
     imsi.is_some_and(|imsi| imsi.starts_with("23420") || imsi.starts_with("23594"))
@@ -4202,7 +4205,58 @@ impl Modem {
         ).is_err() {
             return Err(io::Error::other("DTMF has already been attempted for this call"));
         }
-        self.voice_call_command(call_id, sim_id, &command, true).await
+        match self.voice_call_command(call_id, sim_id, &command, true).await {
+            // UK 12-31: every call to an EE SIM got "+CME ERROR: 257" (network rejected request).
+            Err(error) if error.to_string().contains("+CME ERROR") => {
+                log::warn!("[{}] call={} {}; sending key {} again unmuted, then in-band", self.com_port, call_id, error, digit);
+                self.send_voice_dtmf_fallback(call_id, sim_id, digit).await
+                    .map_err(|fallback| io::Error::other(format!("{}; fallback: {}", error, fallback)))
+            }
+            other => other,
+        }
+    }
+
+    /// `AT+VTS` once more with the uplink unmuted, then the key as an in-band tone (`AT+QWDTMF`)
+    /// that needs no DTMF support from the network. The microphone is muted again afterwards.
+    async fn send_voice_dtmf_fallback(&self, call_id: &str, sim_id: &str, digit: char) -> io::Result<()> {
+        {
+            let current_call = self.inbound_call_id.lock().await;
+            let current_sim = self.sim_id.read().await;
+            if current_call.as_deref() != Some(call_id) || current_sim.as_deref() != Some(sim_id)
+                || !self.inbound_call_answered.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(io::Error::other("The owned incoming call is no longer active"));
+            }
+        }
+        let guard = self.command_lock.lock().await;
+        let muted = self.voice_otp_microphone_state.lock().await.as_ref()
+            .is_some_and(|(owner, previous)| owner == call_id && !previous);
+        if muted {
+            let _ = self.send_command_exclusive("AT+CMUT=0\r\n", &guard).await;
+        }
+        let retried = self.send_command_exclusive(&Self::voice_dtmf_command(digit)?, &guard).await;
+        let result = match retried {
+            Ok(reply) if reply.contains("OK\r\n") => {
+                log::info!("[{}] call={} key {} sent by AT+VTS with the uplink unmuted", self.com_port, call_id, digit);
+                Ok(())
+            }
+            _ => {
+                let reply = self.send_command_exclusive(&format!("AT+QWDTMF=1,0,\"{}\",{},{}\r\n", digit, INBAND_DTMF_MS, INBAND_DTMF_MS), &guard).await;
+                match reply {
+                    Ok(reply) if reply.contains("OK\r\n") => {
+                        tokio::time::sleep(Duration::from_millis(INBAND_DTMF_MS + 200)).await;
+                        log::info!("[{}] call={} key {} played in-band (AT+QWDTMF)", self.com_port, call_id, digit);
+                        Ok(())
+                    }
+                    Ok(reply) => Err(io::Error::other(format!("AT+QWDTMF rejected: {}", Self::format_log(&reply).trim()))),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        if muted {
+            let _ = self.send_command_exclusive("AT+CMUT=1\r\n", &guard).await;
+        }
+        result
     }
 
     pub(super) async fn stop_ended_voice_recording(&self, call_id: &str, sim_id: &str) -> io::Result<()> {

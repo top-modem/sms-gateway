@@ -358,6 +358,20 @@ pub(crate) fn is_english_wechat_ivr(text: &str) -> bool {
     greetings >= 2 || (greetings == 1 && text.to_lowercase().contains("chat"))
 }
 
+/// Speech recognised as English words only, e.g. the English WeChat IVR.
+pub(crate) fn is_english_speech(text: &str) -> bool {
+    !text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        && text.split(|c: char| !c.is_ascii_alphabetic()).filter(|word| word.len() >= 2).count() >= 3
+}
+
+fn tens_digit(token: &str) -> Option<char> {
+    Some(match token {
+        "twenty" => '2', "thirty" | "thirteen" => '3', "forty" | "fourteen" => '4', "fifty" | "fifteen" => '5',
+        "sixty" | "sixteen" => '6', "seventy" | "seventeen" => '7', "eighty" | "eighteen" => '8', "ninety" | "nineteen" => '9',
+        _ => return None,
+    })
+}
+
 /// Each reading of the WeChat IVR as spoken digits; `None` is a word heard between two digits
 /// in place of one ("nine and three, six, three, two").
 fn wechat_readings(text: &str) -> Vec<Vec<Option<char>>> {
@@ -378,13 +392,27 @@ fn wechat_readings(text: &str) -> Vec<Vec<Option<char>>> {
     };
     let mut readings = Vec::new();
     let mut run: Vec<Option<char>> = Vec::new();
+    let mut skip_next = false;
     for (position, token) in tokens.iter().enumerate() {
+        if std::mem::take(&mut skip_next) {
+            continue;
+        }
         if let Some(digits) = digits_of(token) {
             run.extend(digits.into_iter().map(Some));
             continue;
         }
+        // Two digits heard as one number (UK 01-01: "seven, three" as "seventy three", "nine,
+        // three" as "ninety three"); a tens word alone is a digit and one not made out.
+        if let Some(tens) = tens_digit(token) {
+            let unit = tokens.get(position + 1).and_then(|next| spoken_digit(next)).filter(|digit| *digit != '0');
+            run.push(Some(tens));
+            run.push(unit);
+            skip_next = unit.is_some();
+            continue;
+        }
         let between_digits = !run.is_empty() && tokens.get(position + 1).is_some_and(|next| digits_of(next).is_some());
-        if between_digits && matches!(*token, "and" | "or" | "as" | "k") {
+        // English model (local test 01-01): "five zero then eight two one" for 507821.
+        if between_digits && matches!(*token, "and" | "or" | "as" | "k" | "then" | "a") {
             run.push(None);
             continue;
         }
@@ -460,7 +488,97 @@ pub(crate) fn wechat_code(text: &str) -> Option<String> {
     if detect_voice_app(text).as_deref() != Some("WeChat") {
         return None;
     }
+    wechat_reading_code(text)
+}
+
+/// The code both readings of a recognition settle, for a call already known to be WeChat.
+fn wechat_reading_code(text: &str) -> Option<String> {
     merged_readings_code(&wechat_readings(text), CODE_LENGTH)
+}
+
+/// The WeChat code from several recognitions of the same call: the one code that all readings
+/// but at most one are within a digit of, closest overall. Two readings that do not settle it
+/// alone often do with the two of a second recognition.
+pub(crate) fn wechat_code_from(texts: &[&str]) -> Option<String> {
+    if detect_voice_app(&texts.join(" ")).as_deref() != Some("WeChat") {
+        return None;
+    }
+    let readings: Vec<Vec<Option<char>>> = texts.iter().flat_map(|text| wechat_readings(text)).collect();
+    voted_code(&readings, CODE_LENGTH)
+}
+
+/// Edit distance between two readings; a word heard in place of a digit (`None`) matches any.
+fn reading_distance(a: &[Option<char>], b: &[Option<char>]) -> usize {
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut current = vec![i + 1];
+        for (j, y) in b.iter().enumerate() {
+            let same = x.is_none() || y.is_none() || x == y;
+            current.push((previous[j] + usize::from(!same)).min(previous[j + 1] + 1).min(current[j] + 1));
+        }
+        previous = current;
+    }
+    previous[b.len()]
+}
+
+fn voted_code(readings: &[Vec<Option<char>>], length: usize) -> Option<String> {
+    let usable: Vec<&Vec<Option<char>>> = readings.iter()
+        .filter(|reading| reading.len() + 2 >= length && reading.len() <= length + 1
+            && reading.iter().filter(|digit| digit.is_none()).count() <= 1)
+        .collect();
+    if usable.len() < 3 {
+        return None;
+    }
+    let mut patterns: Vec<Vec<Option<char>>> = Vec::new();
+    for reading in usable.iter().filter(|reading| reading.len() + 1 >= length) {
+        match reading.len().cmp(&length) {
+            std::cmp::Ordering::Greater => patterns.extend((0..reading.len()).map(|skip| {
+                reading.iter().enumerate().filter(|(index, _)| *index != skip).map(|(_, digit)| *digit).collect()
+            })),
+            std::cmp::Ordering::Less => patterns.extend((0..=reading.len()).map(|at| {
+                let mut longer = reading.to_vec();
+                longer.insert(at, None);
+                longer
+            })),
+            std::cmp::Ordering::Equal => {
+                patterns.push(reading.to_vec());
+                patterns.extend((0..length).map(|at| {
+                    let mut changed = reading.to_vec();
+                    changed[at] = None;
+                    changed
+                }));
+            }
+        }
+    }
+    let mut candidates = std::collections::BTreeSet::new();
+    for pattern in patterns.iter().filter(|pattern| pattern.iter().filter(|digit| digit.is_none()).count() <= 2) {
+        let mut codes = vec![String::new()];
+        for digit in pattern {
+            codes = codes.into_iter().flat_map(|code| {
+                digit.map(|digit| vec![digit]).unwrap_or_else(|| ('0'..='9').collect())
+                    .into_iter().map(move |next| format!("{code}{next}"))
+            }).collect();
+        }
+        candidates.extend(codes);
+    }
+    let mut scored: Vec<(usize, String)> = candidates.into_iter().filter_map(|code| {
+        let code_digits: Vec<Option<char>> = code.chars().map(Some).collect();
+        let mut within = 0;
+        let mut total = 0;
+        for reading in &usable {
+            let distance = reading_distance(reading, &code_digits);
+            if distance <= length.saturating_sub(reading.len()).max(1) {
+                within += 1;
+            }
+            total += distance.min(3);
+        }
+        (within >= usable.len() - 1).then_some((total, code))
+    }).collect();
+    scored.sort();
+    match scored.as_slice() {
+        [(best, code), rest @ ..] if rest.first().is_none_or(|(next, _)| next > best) => Some(code.clone()),
+        _ => None,
+    }
 }
 
 /// The UK Vinted IVR: "Please enter your Vinted activation code 4 4 6 5. I repeat, 4 4 6 5, valid
@@ -681,6 +799,34 @@ pub(crate) fn key_call_code(text: &str, expected_length: usize) -> Result<String
     chinese_ivr_code(text, expected_length).unwrap_or_else(|| extract_voice_otp(text, expected_length))
 }
 
+/// A cut reading after "验证码为" (3 digits or more, shorter than the code) whose digits are not
+/// all in the code in order: one of the two readings was misheard.
+pub(crate) fn partial_reading_contradicts(text: &str, code: &str) -> bool {
+    READING.captures_iter(text).flatten().any(|captures| {
+        let digits = reading_digits(captures.get(1).map_or("", |reading| reading.as_str()));
+        let mut rest = code.chars();
+        (3..code.len()).contains(&digits.len()) && !digits.chars().all(|digit| rest.any(|other| other == digit))
+    })
+}
+
+/// The code when a recognition holds at least two complete readings and all of them agree.
+pub(crate) fn agreed_full_readings(text: &str, expected_length: usize) -> Option<String> {
+    let readings = chinese_ivr_readings(text, expected_length)?;
+    let code = readings.first()?;
+    (readings.len() >= 2 && readings.iter().all(|reading| reading == code)).then(|| code.clone())
+}
+
+static READING: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+    fancy_regex::Regex::new(r"验证码[为是][\s:：]*([0-9零〇一二两三四五六七八九][0-9零〇一二两三四五六七八九\s,，、-]*)?")
+        .expect("valid Chinese IVR reading pattern")
+});
+
+fn reading_digits(reading: &str) -> String {
+    reading.chars()
+        .filter_map(|character| if character.is_ascii_digit() { Some(character) } else { spoken_digit(&character.to_string()) })
+        .collect()
+}
+
 /// Whether a code recognised from the code and repeat recordings joined together is backed by each
 /// recording alone: the first recording's last reading starts the code, and the repeat's cut-off head
 /// (before its own "您的验证码") holds a sound for every digit still missing. UK 12-15 COM124: "为8218"
@@ -732,6 +878,33 @@ fn spoken_digit_runs(text: &str) -> Result<Vec<String>> {
         runs.push(digits);
     }
     Ok(runs)
+}
+
+/// Runs ffmpeg at start and every 10 min. The first ffmpeg run after the gateway started took
+/// 7.1 s (12-31, new machine: the 100 MB exe loaded and scanned), and the Three IVR hung up
+/// before the key it had named was recognised; later runs take about 0.2 s.
+pub(crate) async fn keep_ffmpeg_warm(ffmpeg_exe: String) {
+    let mut first = true;
+    loop {
+        let started = std::time::Instant::now();
+        let run = hidden_command(&ffmpeg_exe)
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+                "-t", "0.2", "-c:a", "libopus", "-f", "null", "-"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status();
+        match tokio::time::timeout(Duration::from_secs(60), run).await {
+            Ok(Ok(_)) if first || started.elapsed() > Duration::from_secs(1) => {
+                log::info!("ffmpeg warm-up took {} ms", started.elapsed().as_millis());
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => log::warn!("ffmpeg warm-up failed: {}", error),
+            Err(_) => log::warn!("ffmpeg warm-up timed out"),
+        }
+        first = false;
+        tokio::time::sleep(Duration::from_secs(600)).await;
+    }
 }
 
 /// Speech parts of an AMR recording in seconds, from ffmpeg's silence detection.
@@ -1014,6 +1187,96 @@ mod voice_otp_tests {
         assert_eq!(wechat_code("你好，你的验证码是82345V你好，你的验证码是82345。"), None);
         // Vinted still reads its 4 digits.
         assert!(is_vinted_ivr("Please enter your inactivation code, eight, four, seven, eight, I repeat."));
+    }
+
+    /// UK 01-01: two spoken digits heard as one number ("seven, three" as "seventy three").
+    #[test]
+    fn english_wechat_tens_words_are_two_digits() {
+        for (text, code) in [
+            ("What, hello, your versa code is seventy three, one, six, three. Chat with hello, your vacation code is seven, seven, three, one, six.", "773163"),
+            ("The hello, your versa code is nine, eight, three, five, three, rha. Hello, lisa. Code is nine, two, eighty five, three.", "928353"),
+            ("The hello, your verification code is nine or eight, seven, two, two. Chat. The hello, your variation code is nine, four, eight, seventy two.", "948722"),
+            ("Chat the hello, universal code is sixty, three, eight, nine, three. Chat the hello, you can code is six, three, seven, eight, nine.", "637893"),
+        ] {
+            assert_eq!(wechat_code(text).as_deref(), Some(code), "{text}");
+        }
+    }
+
+    /// UK 01-01 05:38 COM23: "six, zero, three, four, nine" and "six, three, zero, four, nine" fit
+    /// 603049 and 630349 alike; a second recognition's readings decide.
+    #[test]
+    fn wechat_readings_of_a_second_recognition_vote() {
+        let first = "At the hello, your vacation code is six, zero, three, four, nine. We chat the hello. Your diction code is six, three, zero, four, nine.";
+        assert_eq!(wechat_code(first), None);
+        let again = "At the hello, your verification code is six, zero, three, zero, four, nine. We chat the hello. Your code is six, zero, three, zero, four nine.";
+        assert_eq!(wechat_code_from(&[first, again]).as_deref(), Some("603049"));
+        // A second recognition as split as the first settles nothing.
+        let split = "At the hello, your code is six, zero, three, four, nine. We chat the hello. Your code is six, three, zero, four, nine.";
+        assert_eq!(wechat_code_from(&[first, split]), None);
+        // One reading of the second recognition wrong: the other three still agree.
+        let one_off = "At the hello, your code is six, zero, three, zero, four, nine. We chat the hello. Your code is one, two, three.";
+        assert_eq!(wechat_code_from(&[first, one_off]).as_deref(), Some("603049"));
+        assert_eq!(wechat_code_from(&["您的验证码为603049", "您的验证码为603049"]), None);
+    }
+
+    /// Local test 01-01: the English-model project (WeChat AppKey) on four UK WeChat prompts.
+    #[test]
+    fn english_model_wechat_readings_settle_the_code() {
+        for (text, code) in [
+            ("Hello, your verification code is eight two zero six six WeChat. The Hello, your vacation code is eight one two zero six six.", "812066"),
+            ("WeChat, the hello. Your verification code is a nine zero eight five nine WeChat. The Hello. Your verification code is four nine zero eight five nine.", "490859"),
+            ("At the hello, your verification code is three six nine one zero. WeChat Hello verification code is three four six nine one zero.", "346910"),
+            ("At the hello, your verification code is five zero seven eight two one WeChat. The Hello verification code is five zero then eight two one.", "507821"),
+        ] {
+            assert_eq!(wechat_reading_code(text).as_deref(), Some(code), "{text}");
+        }
+    }
+
+    /// UK 12-31 16:58 COM38: the full reading was taken while the cut one disagreed with it.
+    #[test]
+    fn whatsapp_partial_reading_that_disagrees_is_noticed() {
+        assert!(partial_reading_contradicts("2、您的验证码为950570，您的验证码为95557。", "950570"));
+        assert!(partial_reading_contradicts("72，您的验证码为852635，您的验证码为25263。", "852635"));
+        assert!(!partial_reading_contradicts("你们的验证码为295396，您的验证码为29539。", "295396"));
+        assert!(!partial_reading_contradicts("您的验证码为41615。您的验证码为441615。", "441615"));
+        assert!(!partial_reading_contradicts("您的验证码为883720。您的验证码为883720。", "883720"));
+        assert_eq!(agreed_full_readings("您的验证码为950570，您的验证码为950570。", 6).as_deref(), Some("950570"));
+        assert_eq!(agreed_full_readings("您的验证码为950570，您的验证码为955570。", 6), None);
+        assert_eq!(agreed_full_readings("您的验证码为950570。", 6), None);
+    }
+
+    /// Replays UK WeChat prompts: WECHAT_PROMPTS=<state\tfinal\tprompt per line> cargo test -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn replay_wechat_prompts() {
+        let Ok(path) = std::env::var("WECHAT_PROMPTS") else { return };
+        let mut counts = std::collections::BTreeMap::new();
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (state, old, prompt) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap_or(""));
+            let new = wechat_code(prompt);
+            let key = format!("old {} {} -> new {}", state, if old == "None" { "none".into() } else { format!("len{}", old.len()) },
+                match &new { Some(code) if code == old => "same", Some(_) => "other 6-digit", None => "none" });
+            *counts.entry(key).or_insert(0) += 1;
+            if new.as_deref().is_some_and(|code| code != old) {
+                println!("{old} -> {:?} | {prompt}", new);
+            }
+        }
+        for (key, count) in counts {
+            println!("{count:5} {key}");
+        }
+    }
+
+    /// English-model readings of saved prompts: ENGLISH_SAMPLES=<id\topus text\twav text per line> cargo test -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn replay_english_samples() {
+        let Ok(path) = std::env::var("ENGLISH_SAMPLES") else { return };
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (id, opus, wav) = (parts.next().unwrap(), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            println!("{id} first {:?} voted {:?}", wechat_code(opus), wechat_code_from(&[opus, wav]));
+        }
     }
 
     #[test]

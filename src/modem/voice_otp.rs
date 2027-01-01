@@ -58,6 +58,10 @@ trait CallIo: Sync {
     fn transcribe(&self, audio: &[u8], priority: crate::aliyun_asr::Priority) -> impl Future<Output = Result<String>> + Send;
     /// A second recognition of the same audio sent as WAV.
     fn transcribe_wav(&self, audio: &[u8]) -> impl Future<Output = Result<String>> + Send;
+    /// A second recognition with English digit words boosted (English WeChat IVR).
+    fn transcribe_english_digits(&self, audio: &[u8]) -> impl Future<Output = Result<String>> + Send;
+    /// The English-model recognition (WeChat AppKey); `None` when no such AppKey is set.
+    fn transcribe_english(&self, audio: &[u8], wav: bool) -> impl Future<Output = Result<Option<String>>> + Send;
     fn save_audio(&self, audio: &[u8], prompt: bool) -> impl Future<Output = Result<()>> + Send;
     fn progress(&self, progress: &VoiceOtpProgress) -> impl Future<Output = Result<()>> + Send;
     fn dtmf(&self, digit: char) -> impl Future<Output = Result<()>> + Send;
@@ -150,6 +154,24 @@ impl CallIo for LocalCall {
         Ok(crate::transcribe::normalize_voice_brand(&text))
     }
 
+    async fn transcribe_english_digits(&self, audio: &[u8]) -> Result<String> {
+        let started = std::time::Instant::now();
+        let text = crate::aliyun_asr::transcribe_english_digits(audio, &self.config.ffmpeg_exe, crate::aliyun_asr::Priority::Urgent).await?;
+        log::info!("[Voice {}] Aliyun English-digit recognition took {} ms for {} bytes: {:?}",
+            self.modem.com_port, started.elapsed().as_millis(), audio.len(), text);
+        Ok(text)
+    }
+
+    async fn transcribe_english(&self, audio: &[u8], wav: bool) -> Result<Option<String>> {
+        let started = std::time::Instant::now();
+        let text = crate::aliyun_asr::transcribe_english(audio, &self.config.ffmpeg_exe, crate::aliyun_asr::Priority::Urgent, wav).await?;
+        if let Some(text) = &text {
+            log::info!("[Voice {}] Aliyun English-model recognition took {} ms for {} bytes: {:?}",
+                self.modem.com_port, started.elapsed().as_millis(), audio.len(), text);
+        }
+        Ok(text.map(|text| crate::transcribe::normalize_voice_brand(&text)))
+    }
+
     async fn save_audio(&self, audio: &[u8], prompt: bool) -> Result<()> {
         let saved = if prompt { Call::save_prompt_recording(&self.call_id, audio).await }
             else { Call::save_recording(&self.call_id, audio).await };
@@ -207,7 +229,7 @@ impl CallIo for LocalCall {
 
     async fn diagnostics(&self) -> String {
         let mut parts = Vec::new();
-        for command in ["AT+CLCC\r\n", "AT+QNWINFO\r\n", "AT+CSQ\r\n"] {
+        for command in ["AT+CLCC\r\n", "AT+QNWINFO\r\n", "AT+CSQ\r\n", "AT+QCFG=\"ims\"\r\n"] {
             match self.modem.voice_call_query(&self.call_id, &self.sim_id, command).await {
                 Ok(reply) => parts.push(compact_reply(&reply)),
                 Err(error) => parts.push(format!("{} failed: {}", command.trim(), error)),
@@ -396,12 +418,21 @@ async fn run(
         io.delete(&segment).await;
     }
     io.save_audio(&prompt_audio, true).await?;
+    // The Chinese model's text when the prompt was English and read again by the English model.
+    let mut chinese_prompt = None;
     let instruction = if let Some(digit) = early_digit {
         state(io, progress, "checking_prompt").await?;
         Ok(VoicePrompt::PressDigit(digit))
     } else {
         state(io, progress, "transcribing_prompt").await?;
-        let prompt_text = survives_hangup(io.transcribe(&prompt_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
+        let heard = survives_hangup(io.transcribe(&prompt_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
+        let prompt_text = match english_reading(io, &prompt_audio, &heard, cancel, deadline, progress, answered).await? {
+            Some(english) => {
+                chinese_prompt = Some(heard);
+                english
+            }
+            None => heard,
+        };
         record_prompt_readings(progress, &prompt_text);
         state(io, progress, "checking_prompt").await?;
         crate::transcribe::parse_voice_prompt(&prompt_text, CODE_LENGTH)
@@ -415,6 +446,39 @@ async fn run(
         (Ok(VoicePrompt::PressDigit(digit)), _) => Ok(VoicePrompt::PressDigit(digit)),
         (_, Some(code)) => Ok(VoicePrompt::DirectOtp(code)),
         (other, None) => other,
+    };
+    // WeChat reads its code twice and hangs up; recognition loses or changes a digit in one reading
+    // or both (UK 01-01: 146 calls failed, 177 had 4, 5 or 7 digits). Unless both readings settle
+    // the code, the audio is recognised again and all four readings vote.
+    let prompt = progress.prompt_transcript.clone().unwrap_or_default();
+    let instruction = if crate::transcribe::detect_voice_app(&prompt).as_deref() == Some("WeChat") {
+        match crate::transcribe::wechat_code(&prompt) {
+            Some(code) => Ok(VoicePrompt::DirectOtp(code)),
+            None => {
+                let english = crate::transcribe::is_english_wechat_ivr(&prompt);
+                let (again, how) = if chinese_prompt.is_some() {
+                    let again = survives_hangup(io.transcribe_english(&prompt_audio, true), cancel, deadline).await
+                        .and_then(|text| text.context("no English-model AppKey"));
+                    (again, " by the English model as WAV")
+                } else if english {
+                    (survives_hangup(io.transcribe_english_digits(&prompt_audio), cancel, deadline).await, " with English digits")
+                } else {
+                    (survives_hangup(io.transcribe_wav(&prompt_audio), cancel, deadline).await, " as WAV")
+                };
+                let mut texts = vec![prompt.as_str()];
+                texts.extend(again.as_deref().ok());
+                texts.extend(chinese_prompt.as_deref());
+                let voted = (texts.len() > 1).then(|| crate::transcribe::wechat_code_from(&texts)).flatten();
+                mark(progress, answered, format_args!("WeChat readings unsettled; recognised again{}: {:?} -> {:?}",
+                    how, again.as_ref().map_err(|error| format!("{:#}", error)), voted));
+                match voted {
+                    Some(code) => Ok(VoicePrompt::DirectOtp(code)),
+                    None => instruction,
+                }
+            }
+        }
+    } else {
+        instruction
     };
     // A WeChat reading of another length lost or gained digits (UK 12-29: 7601 and 39385 for 6-digit codes).
     let instruction = match instruction {
@@ -473,7 +537,8 @@ async fn run(
                 let code_audio = io.download(code_file).await?;
                 io.save_audio(&code_audio, false).await?;
                 state(io, progress, "transcribing_code").await?;
-                survives_hangup(io.transcribe(&code_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await
+                let heard = survives_hangup(io.transcribe(&code_audio, crate::aliyun_asr::Priority::Urgent), cancel, deadline).await?;
+                Ok(english_reading(io, &code_audio, &heard, cancel, deadline, progress, answered).await?.unwrap_or(heard))
             }.await;
             let code_text = match (code_text, prompt_digits) {
                 (Ok(text), _) => text,
@@ -503,6 +568,9 @@ async fn run(
         Err(error) => {
             let reason = format!("No clear press instruction: {}", error);
             progress.error = Some(reason.clone());
+            if remote_ended {
+                return Err(anyhow::anyhow!(reason));
+            }
             state(io, progress, "awaiting_instruction").await?;
             return cancellable(std::future::pending::<Result<()>>(), cancel, deadline)
                 .await.context(reason);
@@ -525,7 +593,11 @@ async fn run(
             state(io, progress, "recording_code").await?;
             io.record(code_file).await?;
             cancellable(async { Ok(()) }, cancel, deadline).await?;
-            io.dtmf(digit).await?;
+            if let Err(error) = io.dtmf(digit).await {
+                let diagnostics = io.diagnostics().await;
+                mark(progress, answered, format_args!("dtmf {} failed: {:#} | {}", digit, error, diagnostics));
+                return Err(error);
+            }
             progress.dtmf = Some(digit);
             let dtmf_at = Instant::now();
             mark(progress, answered, format_args!("dtmf {}", digit));
@@ -674,6 +746,16 @@ async fn run(
                     }
                 }
             };
+            // UK: "您的验证码为950570，您的验证码为95557" — the cut second reading disagrees with the
+            // full one; a second recognition of the audio decides when its readings agree.
+            let otp = if crate::transcribe::partial_reading_contradicts(&code_text, &otp) {
+                let again = survives_hangup(io.transcribe_wav(&code_audio), cancel, deadline).await.ok();
+                let settled = again.as_deref().and_then(|again| crate::transcribe::agreed_full_readings(again, CODE_LENGTH));
+                mark(progress, answered, format_args!("partial reading contradicts {}; recognised again as WAV: {:?} -> {:?}", otp, again, settled));
+                settled.unwrap_or(otp)
+            } else {
+                otp
+            };
             progress.otp = Some(otp);
         }
     }
@@ -682,6 +764,35 @@ async fn run(
 
 /// Second code window when the first held no clear code: one more full reading of the code.
 const REPEAT_CODE_WINDOW: Duration = Duration::from_secs(9);
+
+/// The WhatsApp project's model is Chinese: from UK 01-01 16:20 English IVRs came back as "Hello,
+/// you restriction can is five to resist" (no WeChat code for 2 h). English speech is read again
+/// by the English-model project when its AppKey is set.
+async fn english_reading(
+    io: &impl CallIo,
+    audio: &[u8],
+    heard: &str,
+    cancel: &mut VoiceCancellation,
+    deadline: Instant,
+    progress: &mut VoiceOtpProgress,
+    since: Instant,
+) -> Result<Option<String>> {
+    if !crate::transcribe::is_english_speech(heard) {
+        return Ok(None);
+    }
+    match survives_hangup(io.transcribe_english(audio, false), cancel, deadline).await {
+        Ok(Some(english)) => {
+            mark(progress, since, format_args!("English speech; Chinese model heard {:?}", heard));
+            Ok(Some(english))
+        }
+        Ok(None) => Ok(None),
+        Err(error) if error.is::<VoiceCancelled>() => Err(error),
+        Err(error) => {
+            mark(progress, since, format_args!("English-model recognition failed: {:#}", error));
+            Ok(None)
+        }
+    }
+}
 
 /// Vinted codes have 4 digits whatever else the number awaits (UK: "96807" was taken as a
 /// Telegram-length code from "in six, eight, zero, a repeat, nine, six, eight, zero, seven").
@@ -839,9 +950,17 @@ pub(super) async fn maybe_start(
                 }
             }
         }
+        // A WeChat code always has 6 digits; a shorter or longer one lost or gained digits.
+        if progress.app.as_deref() == Some("WeChat") && progress.otp.as_ref().is_some_and(|otp| otp.len() != CODE_LENGTH) {
+            let otp = progress.otp.take().unwrap_or_default();
+            log::info!("[Voice {}] call={} WeChat code {} does not have {} digits; not delivered", modem.com_port, call_id, otp, CODE_LENGTH);
+            progress.state = "failed".into();
+            progress.error = Some(format!("WeChat reading {} does not have {} digits", otp, CODE_LENGTH));
+            let _ = io.progress(&progress).await;
+        }
         if let (Ok(()), Some(otp)) = (&outcome, progress.otp.clone()) {
-            // The order may have reached the waiting list while the call ran.
-            let awaited = if awaited.is_empty() { awaited_items(&io.sim_id).await } else { awaited.clone() };
+            // Only orders waiting when the call came: one listed later belongs to a newer request,
+            // not to this call (UK 12-31 22:00: a code went to an order 28 s younger than the call).
             let label = code_label(progress.app.as_deref(), &otp, &awaited);
             log::info!("[Voice {}] call={} code {} heard as app {:?}; awaited {:?}; labelled {:?}",
                 modem.com_port, call_id, otp, progress.app, awaited, label);
@@ -1048,13 +1167,15 @@ mod tests {
         end_after_dtmf: Mutex<Option<oneshot::Sender<()>>>,
         dtmf_notify: Mutex<Option<oneshot::Sender<()>>>,
         cancel_on_code_download: Mutex<Option<oneshot::Sender<()>>>,
+        english_model: std::sync::atomic::AtomicBool,
     }
 
     impl FakeCall {
         fn new(transcripts: &[&str]) -> Self {
             Self { events: Mutex::new(Vec::new()), transcripts: Mutex::new(transcripts.iter().map(|text| text.to_string()).collect()),
                 ended: std::sync::atomic::AtomicBool::new(false), end_after_dtmf: Mutex::new(None),
-                dtmf_notify: Mutex::new(None), cancel_on_code_download: Mutex::new(None) }
+                dtmf_notify: Mutex::new(None), cancel_on_code_download: Mutex::new(None),
+                english_model: std::sync::atomic::AtomicBool::new(false) }
         }
         fn note(&self, event: String) { self.events.lock().unwrap().push(event); }
     }
@@ -1079,6 +1200,12 @@ mod tests {
         async fn delete(&self, filename: &str) { self.note(format!("delete:{filename}")); }
         async fn transcribe(&self, _audio: &[u8], _priority: crate::aliyun_asr::Priority) -> Result<String> { self.note("transcribe".into()); self.transcripts.lock().unwrap().pop_front().context("missing fake transcript") }
         async fn transcribe_wav(&self, _audio: &[u8]) -> Result<String> { self.note("transcribe_wav".into()); self.transcripts.lock().unwrap().pop_front().context("missing fake transcript") }
+        async fn transcribe_english_digits(&self, _audio: &[u8]) -> Result<String> { self.note("transcribe_english_digits".into()); self.transcripts.lock().unwrap().pop_front().context("missing fake transcript") }
+        async fn transcribe_english(&self, _audio: &[u8], wav: bool) -> Result<Option<String>> {
+            if !self.english_model.load(Ordering::SeqCst) { return Ok(None); }
+            self.note(format!("transcribe_english{}", if wav { "_wav" } else { "" }));
+            self.transcripts.lock().unwrap().pop_front().context("missing fake transcript").map(Some)
+        }
         async fn save_audio(&self, _audio: &[u8], _prompt: bool) -> Result<()> { Ok(()) }
         async fn progress(&self, _progress: &VoiceOtpProgress) -> Result<()> { Ok(()) }
         async fn dtmf(&self, digit: char) -> Result<()> {
@@ -1100,6 +1227,40 @@ mod tests {
 
     fn settings() -> VoiceOtpSettings {
         VoiceOtpSettings { prompt_seconds: 0, code_seconds: 0, ..Default::default() }
+    }
+
+    /// UK 01-01 16:20 on: the Chinese model no longer heard "WeChat" or "code" in the English IVR.
+    #[tokio::test]
+    async fn english_wechat_ivr_is_read_by_the_english_model() {
+        let io = FakeCall::new(&[
+            "Hello, you restriction can is five to resist. Reaction on your restriction can is poto request.",
+            "Hello, your verification code is eight two zero six six WeChat. The Hello, your vacation code is eight one two zero six six.",
+        ]);
+        io.english_model.store(true, Ordering::SeqCst);
+        let (_sender, receiver) = oneshot::channel();
+        let (_user_sender, mut cancellation) = VoiceCancellation::for_test(receiver);
+        let mut progress = VoiceOtpProgress::default();
+        run(&io, &settings(), &mut progress, &mut cancellation, "prompt.amr", "code.amr").await.unwrap();
+        assert_eq!(progress.otp.as_deref(), Some("812066"));
+        assert_eq!(progress.app.as_deref(), Some("WeChat"));
+        assert!(io.events.lock().unwrap().iter().any(|event| event == "transcribe_english"));
+        assert!(progress.trace.iter().any(|line| line.contains("Chinese model heard")));
+    }
+
+    #[tokio::test]
+    async fn unsettled_english_model_readings_are_read_again_as_wav() {
+        let io = FakeCall::new(&[
+            "Hello, you restriction can is five to resist.",
+            "Hello, your verification code is five zero seven eight two one WeChat. The Hello verification code is five zero seven three two one.",
+            "Hello, your verification code is five zero seven eight two one WeChat. The Hello verification code is five zero seven eight two one.",
+        ]);
+        io.english_model.store(true, Ordering::SeqCst);
+        let (_sender, receiver) = oneshot::channel();
+        let (_user_sender, mut cancellation) = VoiceCancellation::for_test(receiver);
+        let mut progress = VoiceOtpProgress::default();
+        run(&io, &settings(), &mut progress, &mut cancellation, "prompt.amr", "code.amr").await.unwrap();
+        assert_eq!(progress.otp.as_deref(), Some("507821"));
+        assert!(io.events.lock().unwrap().iter().any(|event| event == "transcribe_english_wav"));
     }
 
     #[tokio::test]

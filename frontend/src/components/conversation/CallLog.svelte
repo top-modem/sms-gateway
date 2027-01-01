@@ -22,6 +22,9 @@
   let voiceBusy = $state(true);
   let voiceError = $state('');
   let voiceSaved = $state(false);
+  // English-model AppKey for English IVRs (WeChat); write-only, the panel only learns whether it is set.
+  let englishKeySet = $state(false);
+  let englishKey = $state('');
 
   let sims = $derived($simCards);
   let scopeSimIds = $derived(filterSimIds?.length ? filterSimIds : (filterSimId ? [filterSimId] : []));
@@ -89,6 +92,24 @@
       voiceSettings = response.data.settings;
       portEnabled = portsEnabled(voiceSettings, selectedPorts);
       voiceReady = response.data.ready === true;
+      const asr = await apiClient.getAliyunAsrSettings();
+      englishKeySet = asr.data?.has_wechat_app_key === true;
+    } catch (error) {
+      voiceError = error?.data?.error ?? error?.message ?? $t('voice_error');
+    } finally {
+      voiceBusy = false;
+    }
+  }
+
+  async function saveEnglishKey() {
+    voiceBusy = true;
+    voiceError = '';
+    voiceSaved = false;
+    try {
+      const response = await apiClient.setAliyunAsrSettings({ wechat_app_key: englishKey.trim() });
+      englishKeySet = response.data?.has_wechat_app_key === true;
+      englishKey = '';
+      voiceSaved = true;
     } catch (error) {
       voiceError = error?.data?.error ?? error?.message ?? $t('voice_error');
     } finally {
@@ -275,6 +296,22 @@
         <input type="number" min="30" max="240" step="1" required bind:value={voiceSettings.deadline_seconds} class="w-full min-w-0 text-sm rounded-md border border-gray-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-gray-800 dark:text-gray-100 px-2 py-1.5" />
       </label>
     </fieldset>
+    <div class="flex items-end gap-2 mt-3 min-w-0">
+      <label class="flex flex-col gap-1 text-xs text-gray-600 dark:text-gray-400 min-w-0 flex-1">
+        <span>{$t('english_asr_key')}
+          <span class={englishKeySet ? 'text-green-600 dark:text-green-400' : 'text-amber-600 dark:text-amber-400'}>
+            · {englishKeySet ? $t('english_asr_key_set') : $t('english_asr_key_unset')}
+          </span>
+        </span>
+        <input type="password" autocomplete="off" maxlength="128" bind:value={englishKey}
+          placeholder={englishKeySet ? $t('aliyun_saved_secret') : 'AppKey'} disabled={voiceBusy}
+          class="w-full min-w-0 text-sm rounded-md border border-gray-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-gray-800 dark:text-gray-100 px-2 py-1.5" />
+      </label>
+      <button type="button" onclick={saveEnglishKey} disabled={voiceBusy || !englishKey.trim()}
+        class="px-2.5 py-1.5 rounded-md text-xs font-medium border border-blue-600 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/30 disabled:opacity-40">
+        {$t('english_asr_key_save')}
+      </button>
+    </div>
     {#if voiceSaved}<p class="text-xs text-green-600 dark:text-green-400 mt-2" role="status">{$t('voice_saved')}</p>{/if}
     {#if voiceError}<p class="text-xs text-red-600 dark:text-red-400 mt-2 break-words" role="alert">{voiceError}</p>{/if}
   </form>

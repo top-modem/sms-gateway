@@ -392,7 +392,8 @@ fn wechat_readings(text: &str) -> Vec<Vec<Option<char>>> {
             continue;
         }
         let between_digits = !run.is_empty() && tokens.get(position + 1).is_some_and(|next| digits_of(next).is_some());
-        if between_digits && matches!(*token, "and" | "or" | "as" | "k") {
+        // English model (local test 01-01): "five zero then eight two one" for 507821.
+        if between_digits && matches!(*token, "and" | "or" | "as" | "k" | "then" | "a") {
             run.push(None);
             continue;
         }
@@ -468,6 +469,11 @@ pub(crate) fn wechat_code(text: &str) -> Option<String> {
     if detect_voice_app(text).as_deref() != Some("WeChat") {
         return None;
     }
+    wechat_reading_code(text)
+}
+
+/// The code both readings of a recognition settle, for a call already known to be WeChat.
+pub(crate) fn wechat_reading_code(text: &str) -> Option<String> {
     merged_readings_code(&wechat_readings(text), CODE_LENGTH)
 }
 
@@ -1192,6 +1198,19 @@ mod voice_otp_tests {
         let one_off = "At the hello, your code is six, zero, three, zero, four, nine. We chat the hello. Your code is one, two, three.";
         assert_eq!(wechat_code_from(&[first, one_off]).as_deref(), Some("603049"));
         assert_eq!(wechat_code_from(&["您的验证码为603049", "您的验证码为603049"]), None);
+    }
+
+    /// Local test 01-01: the English-model project (WeChat AppKey) on four UK WeChat prompts.
+    #[test]
+    fn english_model_wechat_readings_settle_the_code() {
+        for (text, code) in [
+            ("Hello, your verification code is eight two zero six six WeChat. The Hello, your vacation code is eight one two zero six six.", "812066"),
+            ("WeChat, the hello. Your verification code is a nine zero eight five nine WeChat. The Hello. Your verification code is four nine zero eight five nine.", "490859"),
+            ("At the hello, your verification code is three six nine one zero. WeChat Hello verification code is three four six nine one zero.", "346910"),
+            ("At the hello, your verification code is five zero seven eight two one WeChat. The Hello verification code is five zero then eight two one.", "507821"),
+        ] {
+            assert_eq!(wechat_reading_code(text).as_deref(), Some(code), "{text}");
+        }
     }
 
     /// UK 12-31 16:58 COM38: the full reading was taken while the cut one disagreed with it.

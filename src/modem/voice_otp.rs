@@ -60,6 +60,8 @@ trait CallIo: Sync {
     fn transcribe_wav(&self, audio: &[u8]) -> impl Future<Output = Result<String>> + Send;
     /// A second recognition with English digit words boosted (English WeChat IVR).
     fn transcribe_english_digits(&self, audio: &[u8]) -> impl Future<Output = Result<String>> + Send;
+    /// The English-model recognition (WeChat AppKey); `None` when no such AppKey is set.
+    fn transcribe_english(&self, audio: &[u8]) -> impl Future<Output = Result<Option<String>>> + Send;
     fn save_audio(&self, audio: &[u8], prompt: bool) -> impl Future<Output = Result<()>> + Send;
     fn progress(&self, progress: &VoiceOtpProgress) -> impl Future<Output = Result<()>> + Send;
     fn dtmf(&self, digit: char) -> impl Future<Output = Result<()>> + Send;
@@ -157,6 +159,16 @@ impl CallIo for LocalCall {
         let text = crate::aliyun_asr::transcribe_english_digits(audio, &self.config.ffmpeg_exe, crate::aliyun_asr::Priority::Urgent).await?;
         log::info!("[Voice {}] Aliyun English-digit recognition took {} ms for {} bytes: {:?}",
             self.modem.com_port, started.elapsed().as_millis(), audio.len(), text);
+        Ok(text)
+    }
+
+    async fn transcribe_english(&self, audio: &[u8]) -> Result<Option<String>> {
+        let started = std::time::Instant::now();
+        let text = crate::aliyun_asr::transcribe_english(audio, &self.config.ffmpeg_exe, crate::aliyun_asr::Priority::Urgent).await?;
+        if let Some(text) = &text {
+            log::info!("[Voice {}] Aliyun English-model recognition took {} ms for {} bytes: {:?}",
+                self.modem.com_port, started.elapsed().as_millis(), audio.len(), text);
+        }
         Ok(text)
     }
 
@@ -430,7 +442,32 @@ async fn run(
     // or both (UK 01-01: 146 calls failed, 177 had 4, 5 or 7 digits). Unless both readings settle
     // the code, the audio is recognised again and all four readings vote.
     let prompt = progress.prompt_transcript.clone().unwrap_or_default();
-    let instruction = if crate::transcribe::detect_voice_app(&prompt).as_deref() == Some("WeChat") {
+    // The English WeChat IVR is read by the English model when its AppKey is set; the Chinese
+    // model's readings of English speech only join the vote.
+    let english_model = if crate::transcribe::detect_voice_app(&prompt).as_deref() == Some("WeChat")
+        && crate::transcribe::is_english_wechat_ivr(&prompt)
+    {
+        match survives_hangup(io.transcribe_english(&prompt_audio), cancel, deadline).await {
+            Ok(heard) => heard,
+            Err(error) if error.is::<VoiceCancelled>() => return Err(error),
+            Err(error) => {
+                mark(progress, answered, format_args!("English-model recognition failed: {:#}", error));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let instruction = if let Some(heard) = english_model {
+        let code = crate::transcribe::wechat_reading_code(&heard)
+            .or_else(|| crate::transcribe::wechat_code_from(&[&heard, &prompt]))
+            .or_else(|| crate::transcribe::wechat_code(&prompt));
+        mark(progress, answered, format_args!("English WeChat IVR, English model: {:?} -> {:?}", heard, code));
+        match code {
+            Some(code) => Ok(VoicePrompt::DirectOtp(code)),
+            None => instruction,
+        }
+    } else if crate::transcribe::detect_voice_app(&prompt).as_deref() == Some("WeChat") {
         match crate::transcribe::wechat_code(&prompt) {
             Some(code) => Ok(VoicePrompt::DirectOtp(code)),
             None => {
@@ -1109,13 +1146,15 @@ mod tests {
         end_after_dtmf: Mutex<Option<oneshot::Sender<()>>>,
         dtmf_notify: Mutex<Option<oneshot::Sender<()>>>,
         cancel_on_code_download: Mutex<Option<oneshot::Sender<()>>>,
+        english_model: std::sync::atomic::AtomicBool,
     }
 
     impl FakeCall {
         fn new(transcripts: &[&str]) -> Self {
             Self { events: Mutex::new(Vec::new()), transcripts: Mutex::new(transcripts.iter().map(|text| text.to_string()).collect()),
                 ended: std::sync::atomic::AtomicBool::new(false), end_after_dtmf: Mutex::new(None),
-                dtmf_notify: Mutex::new(None), cancel_on_code_download: Mutex::new(None) }
+                dtmf_notify: Mutex::new(None), cancel_on_code_download: Mutex::new(None),
+                english_model: std::sync::atomic::AtomicBool::new(false) }
         }
         fn note(&self, event: String) { self.events.lock().unwrap().push(event); }
     }
@@ -1141,6 +1180,11 @@ mod tests {
         async fn transcribe(&self, _audio: &[u8], _priority: crate::aliyun_asr::Priority) -> Result<String> { self.note("transcribe".into()); self.transcripts.lock().unwrap().pop_front().context("missing fake transcript") }
         async fn transcribe_wav(&self, _audio: &[u8]) -> Result<String> { self.note("transcribe_wav".into()); self.transcripts.lock().unwrap().pop_front().context("missing fake transcript") }
         async fn transcribe_english_digits(&self, _audio: &[u8]) -> Result<String> { self.note("transcribe_english_digits".into()); self.transcripts.lock().unwrap().pop_front().context("missing fake transcript") }
+        async fn transcribe_english(&self, _audio: &[u8]) -> Result<Option<String>> {
+            if !self.english_model.load(Ordering::SeqCst) { return Ok(None); }
+            self.note("transcribe_english".into());
+            self.transcripts.lock().unwrap().pop_front().context("missing fake transcript").map(Some)
+        }
         async fn save_audio(&self, _audio: &[u8], _prompt: bool) -> Result<()> { Ok(()) }
         async fn progress(&self, _progress: &VoiceOtpProgress) -> Result<()> { Ok(()) }
         async fn dtmf(&self, digit: char) -> Result<()> {
@@ -1162,6 +1206,23 @@ mod tests {
 
     fn settings() -> VoiceOtpSettings {
         VoiceOtpSettings { prompt_seconds: 0, code_seconds: 0, ..Default::default() }
+    }
+
+    /// Local test 01-01, call 48868bd1: the Chinese model's readings were useless, the English model's settle it.
+    #[tokio::test]
+    async fn english_wechat_ivr_is_read_by_the_english_model() {
+        let io = FakeCall::new(&[
+            "WeChat hello, your reaction code is a to your six ist. Please check. Hello, your vacation can is h, one is exist.",
+            "Hello, your verification code is eight two zero six six WeChat. The Hello, your vacation code is eight one two zero six six.",
+        ]);
+        io.english_model.store(true, Ordering::SeqCst);
+        let (_sender, receiver) = oneshot::channel();
+        let (_user_sender, mut cancellation) = VoiceCancellation::for_test(receiver);
+        let mut progress = VoiceOtpProgress::default();
+        run(&io, &settings(), &mut progress, &mut cancellation, "prompt.amr", "code.amr").await.unwrap();
+        assert_eq!(progress.otp.as_deref(), Some("812066"));
+        assert_eq!(progress.app.as_deref(), Some("WeChat"));
+        assert!(io.events.lock().unwrap().iter().any(|event| event == "transcribe_english"));
     }
 
     #[tokio::test]

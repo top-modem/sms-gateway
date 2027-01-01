@@ -51,6 +51,8 @@ pub(crate) struct AliyunAsrSettings {
     pub vocabulary_id: String,
     /// English digit hotwords, used only to hear the English WeChat IVR again.
     pub english_vocabulary_id: String,
+    /// AppKey of a project with the English model, for the English WeChat IVR (same account).
+    pub wechat_app_key: String,
 }
 
 /// Secret-free view returned to the browser.
@@ -62,19 +64,21 @@ pub(crate) struct AliyunAsrPublic {
     pub access_key_id: String,
     pub has_token: bool,
     pub has_access_key_secret: bool,
+    pub has_wechat_app_key: bool,
     pub ready: bool,
 }
 
-/// Browser update: `None` keeps a saved secret, an empty string clears it.
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Update: a missing field keeps its saved value, an empty string clears it.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct AliyunAsrUpdate {
-    pub app_key: String,
-    pub region: String,
-    pub sample_rate: u32,
-    pub access_key_id: String,
+    pub app_key: Option<String>,
+    pub region: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub access_key_id: Option<String>,
     pub token: Option<String>,
     pub access_key_secret: Option<String>,
+    pub wechat_app_key: Option<String>,
 }
 
 static TOKEN_CACHE: Mutex<Option<(String, i64)>> = Mutex::const_new(None);
@@ -104,6 +108,7 @@ impl AliyunAsrSettings {
             access_key_id: String::new(),
             has_token: !self.token.is_empty(),
             has_access_key_secret: !self.access_key_secret.is_empty(),
+            has_wechat_app_key: !self.wechat_app_key.is_empty(),
             ready: self.ready(),
         }
     }
@@ -117,20 +122,31 @@ impl AliyunAsrSettings {
             }
             Ok(value.to_string())
         };
-        if !REGIONS.contains(&update.region.as_str()) {
-            bail!("Region must be cn-shenzhen, cn-shanghai or cn-beijing");
+        if let Some(region) = update.region {
+            if !REGIONS.contains(&region.as_str()) {
+                bail!("Region must be cn-shenzhen, cn-shanghai or cn-beijing");
+            }
+            settings.region = region;
         }
-        if !matches!(update.sample_rate, 8000 | 16000) {
-            bail!("Sample rate must be 8000 or 16000");
+        if let Some(sample_rate) = update.sample_rate {
+            if !matches!(sample_rate, 8000 | 16000) {
+                bail!("Sample rate must be 8000 or 16000");
+            }
+            settings.sample_rate = sample_rate;
         }
-        settings.app_key = field(&update.app_key)?;
-        settings.access_key_id = field(&update.access_key_id)?;
-        settings.region = update.region;
-        settings.sample_rate = update.sample_rate;
+        if let Some(app_key) = update.app_key { settings.app_key = field(&app_key)?; }
+        if let Some(id) = update.access_key_id {
+            let id = field(&id)?;
+            if id != settings.access_key_id {
+                // Hotword lists belong to the account.
+                settings.vocabulary_id.clear();
+                settings.english_vocabulary_id.clear();
+            }
+            settings.access_key_id = id;
+        }
         if let Some(token) = update.token { settings.token = field(&token)?; }
         if let Some(secret) = update.access_key_secret { settings.access_key_secret = field(&secret)?; }
-        settings.vocabulary_id.clear();
-        settings.english_vocabulary_id.clear();
+        if let Some(app_key) = update.wechat_app_key { settings.wechat_app_key = field(&app_key)?; }
         crate::db::AppSetting::set(SETTING_KEY, Some(&serde_json::to_string(&settings)?)).await?;
         *TOKEN_CACHE.lock().await = None;
         tokio::spawn(ensure_vocabulary(Vocabulary::General));
@@ -317,7 +333,25 @@ pub(crate) async fn transcribe_english_digits(amr_bytes: &[u8], ffmpeg_exe: &str
     transcribe_as(amr_bytes, ffmpeg_exe, priority, true, Vocabulary::EnglishDigits).await
 }
 
+/// The English WeChat IVR recognised by the English-model project (`wechat_app_key`); `None`
+/// when none is set. Local test 01-01: the Chinese model heard "eight one two zero six six" as
+/// "h, one is exist"; the English model read all four samples right. The project's own hotword
+/// list (console) applies, so none is sent.
+pub(crate) async fn transcribe_english(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority) -> Result<Option<String>> {
+    let mut settings = AliyunAsrSettings::load().await?;
+    if settings.wechat_app_key.is_empty() {
+        return Ok(None);
+    }
+    settings.app_key = settings.wechat_app_key.clone();
+    recognise_with(settings, amr_bytes, ffmpeg_exe, priority, false, None).await.map(Some)
+}
+
 async fn transcribe_as(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority, wav: bool, kind: Vocabulary) -> Result<String> {
+    let settings = AliyunAsrSettings::load().await?;
+    recognise_with(settings, amr_bytes, ffmpeg_exe, priority, wav, Some(kind)).await
+}
+
+async fn recognise_with(settings: AliyunAsrSettings, amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority, wav: bool, kind: Option<Vocabulary>) -> Result<String> {
     let _urgent = match priority {
         Priority::Urgent => Some(UrgentGuard::enter()),
         Priority::Background => {
@@ -325,7 +359,6 @@ async fn transcribe_as(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority, w
             None
         }
     };
-    let settings = AliyunAsrSettings::load().await?;
     if !settings.ready() {
         bail!("Aliyun ASR is not configured (AppKey and token or AccessKey required)");
     }
@@ -344,14 +377,14 @@ async fn transcribe_as(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority, w
     };
     let converted_ms = started.elapsed().as_millis();
     let size = audio.len();
-    let vocabulary = Some(kind.id(&settings).to_string()).filter(|id| !id.is_empty());
-    if vocabulary.is_none() {
+    let vocabulary = kind.map(|kind| kind.id(&settings).to_string()).filter(|id| !id.is_empty());
+    if let (None, Some(kind)) = (&vocabulary, kind) {
         tokio::spawn(ensure_vocabulary(kind));
     }
     let text = match recognize_hedged(&settings, &audio, format, vocabulary.as_deref(), priority).await {
         Err(error) if vocabulary.is_some() => {
             log::warn!("Aliyun recognition with hotword list failed, retrying without it: {:#}", error);
-            forget_vocabulary(kind).await;
+            if let Some(kind) = kind { forget_vocabulary(kind).await; }
             recognize_hedged(&settings, &audio, format, None, priority).await?
         }
         result => result?,

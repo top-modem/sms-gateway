@@ -20,8 +20,7 @@
   let selected   = $state(new Set());
   let lastClickedRowIndex = $state(null);
   let hoveredRow = $state(null);
-  let showOperatorColumn = $state(false);
-  let visibleDataColumnCount = $derived(showOperatorColumn ? 12 : 11);
+  const visibleDataColumnCount = 12;
 
   // ── Network status map ────────────────────────────────────────────────────
   const netStatusKeys = {
@@ -117,7 +116,7 @@
     return simsInfo
       .map(info => {
         const card  = cardMap[info.sim_id]  ?? {};
-        const stats = statsMap[info.sim_id] ?? { recv: 0, sent: 0 };
+        const stats = statsMap[info.sim_id] ?? { recv: 0, sent: 0, calls_in: 0, calls_out: 0 };
         return { info, card, stats };
       })
       .sort((a, b) => comPortNum(a.info.com_port) - comPortNum(b.info.com_port));
@@ -423,17 +422,6 @@
         {$t('btn_refresh')}
       </button>
       <button
-        onclick={() => { showOperatorColumn = !showOperatorColumn; }}
-        class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium
-               border border-gray-200 dark:border-zinc-700
-               text-gray-600 dark:text-gray-300
-               hover:bg-gray-50 dark:hover:bg-zinc-800 transition"
-        title={showOperatorColumn ? $t('hide_operator_column') : $t('show_operator_column')}
-      >
-        <Icon icon={showOperatorColumn ? 'carbon:chevron-left' : 'carbon:chevron-right'} class="w-4 h-4" />
-        {showOperatorColumn ? $t('hide_operator_column') : $t('show_operator_column')}
-      </button>
-      <button
         onclick={restartSelectedPorts}
         disabled={getSelectedComPorts().length === 0 || restartPortsBusy}
         class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium
@@ -487,7 +475,7 @@
     {:else}
       <table
         class="w-full border-collapse table-fixed text-xs [&_th]:overflow-hidden [&_td]:overflow-hidden"
-        style:min-width={showOperatorColumn ? '1450px' : '1330px'}
+        style:min-width="1380px"
       >
         <colgroup>
           <col style="width: 48px" />
@@ -496,15 +484,13 @@
           <col style="width: 104px" />
           <col style="width: 116px" />
           <col style="width: 158px" />
-          {#if showOperatorColumn}
-            <col style="width: 120px" />
-          {/if}
+          <col style="width: 120px" />
           <col style="width: 92px" />
           <col style="width: 92px" />
           <col style="width: 72px" />
+          <col style="width: 72px" />
           <col style="width: 184px" />
           <col style="width: 150px" />
-          <col style="width: 142px" />
         </colgroup>
         <!-- ── Header ── -->
         <thead class="sticky top-0 z-10 bg-gray-100 dark:bg-zinc-800">
@@ -528,13 +514,11 @@
                 {col}
               </th>
             {/each}
-            {#if showOperatorColumn}
-              <th class="px-3 py-2.5 text-left font-semibold text-gray-600 dark:text-gray-300
-                         border-b border-gray-200 dark:border-zinc-700 whitespace-nowrap">
-                {$t('col_operator')}
-              </th>
-            {/if}
-            {#each [$t('col_country'),$t('col_platform'),$t('col_sms'),'ICCID','IMSI','IMEI'] as col}
+            <th class="px-3 py-2.5 text-left font-semibold text-gray-600 dark:text-gray-300
+                       border-b border-gray-200 dark:border-zinc-700 whitespace-nowrap">
+              {$t('col_operator')}
+            </th>
+            {#each [$t('col_country'),$t('col_platform'),$t('col_sms'),$t('col_calls'),'ICCID','IMSI'] as col}
               <th class="px-3 py-2.5 text-left font-semibold text-gray-600 dark:text-gray-300
                          border-b border-gray-200 dark:border-zinc-700 whitespace-nowrap">
                 {col}
@@ -704,15 +688,13 @@
                 </td>
 
                 <!-- Operator -->
-                {#if showOperatorColumn}
-                  <td class="px-3 py-2.5 text-gray-700 dark:text-gray-200 whitespace-nowrap">
-                    {#if info.available === false}
-                      <span class="text-gray-400">—</span>
-                    {:else}
-                      {info.operator_info?.operator_name ?? '—'}
-                    {/if}
-                  </td>
-                {/if}
+                <td class="px-3 py-2.5 text-gray-700 dark:text-gray-200 whitespace-nowrap">
+                  {#if info.available === false}
+                    <span class="text-gray-400">—</span>
+                  {:else}
+                    {info.operator_info?.operator_name ?? '—'}
+                  {/if}
+                </td>
 
                 <!-- Country -->
                 <td class="px-3 py-2.5 text-gray-700 dark:text-gray-200 whitespace-nowrap">
@@ -750,6 +732,17 @@
                   {/if}
                 </td>
 
+                <!-- Calls received / made -->
+                <td class="px-3 py-2.5 text-center text-gray-700 dark:text-gray-200 whitespace-nowrap font-mono">
+                  {#if info.available === false}
+                    <span class="text-gray-400">—</span>
+                  {:else}
+                    <button type="button" class="hover:underline" title={$t('call_log')} onclick={() => onNavigateCall([info.sim_id])}>
+                      <span class="text-green-600 dark:text-green-400">{stats.calls_in ?? 0}</span><span class="text-gray-400 dark:text-gray-500">/</span><span class="text-blue-500 dark:text-blue-400">{stats.calls_out ?? 0}</span>
+                    </button>
+                  {/if}
+                </td>
+
                 <!-- ICCID (= sim_id / card.id) -->
                 <td class="px-3 py-2.5 font-mono text-gray-500 dark:text-gray-400 whitespace-nowrap">
                   {#if info.available === false}
@@ -766,11 +759,6 @@
                   {:else}
                     {card.imsi ?? '—'}
                   {/if}
-                </td>
-
-                <!-- IMEI -->
-                <td class="px-3 py-2.5 font-mono text-gray-500 dark:text-gray-400 whitespace-nowrap">
-                  {info.imei ?? '—'}
                 </td>
               </tr>
             {/each}

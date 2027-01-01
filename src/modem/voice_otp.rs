@@ -678,6 +678,16 @@ async fn run(
                     }
                 }
             };
+            // UK: "您的验证码为950570，您的验证码为95557" — the cut second reading disagrees with the
+            // full one; a second recognition of the audio decides when its readings agree.
+            let otp = if crate::transcribe::partial_reading_contradicts(&code_text, &otp) {
+                let again = survives_hangup(io.transcribe_wav(&code_audio), cancel, deadline).await.ok();
+                let settled = again.as_deref().and_then(|again| crate::transcribe::agreed_full_readings(again, CODE_LENGTH));
+                mark(progress, answered, format_args!("partial reading contradicts {}; recognised again as WAV: {:?} -> {:?}", otp, again, settled));
+                settled.unwrap_or(otp)
+            } else {
+                otp
+            };
             progress.otp = Some(otp);
         }
     }
@@ -843,9 +853,17 @@ pub(super) async fn maybe_start(
                 }
             }
         }
+        // A WeChat code always has 6 digits; a shorter or longer one lost or gained digits.
+        if progress.app.as_deref() == Some("WeChat") && progress.otp.as_ref().is_some_and(|otp| otp.len() != CODE_LENGTH) {
+            let otp = progress.otp.take().unwrap_or_default();
+            log::info!("[Voice {}] call={} WeChat code {} does not have {} digits; not delivered", modem.com_port, call_id, otp, CODE_LENGTH);
+            progress.state = "failed".into();
+            progress.error = Some(format!("WeChat reading {} does not have {} digits", otp, CODE_LENGTH));
+            let _ = io.progress(&progress).await;
+        }
         if let (Ok(()), Some(otp)) = (&outcome, progress.otp.clone()) {
-            // The order may have reached the waiting list while the call ran.
-            let awaited = if awaited.is_empty() { awaited_items(&io.sim_id).await } else { awaited.clone() };
+            // Only orders waiting when the call came: one listed later belongs to a newer request,
+            // not to this call (UK 12-31 22:00: a code went to an order 28 s younger than the call).
             let label = code_label(progress.app.as_deref(), &otp, &awaited);
             log::info!("[Voice {}] call={} code {} heard as app {:?}; awaited {:?}; labelled {:?}",
                 modem.com_port, call_id, otp, progress.app, awaited, label);

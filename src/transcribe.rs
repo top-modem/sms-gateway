@@ -345,6 +345,14 @@ pub(crate) fn is_english_wechat_ivr(text: &str) -> bool {
     greetings >= 2 || (greetings == 1 && text.to_lowercase().contains("chat"))
 }
 
+fn tens_digit(token: &str) -> Option<char> {
+    Some(match token {
+        "twenty" => '2', "thirty" | "thirteen" => '3', "forty" | "fourteen" => '4', "fifty" | "fifteen" => '5',
+        "sixty" | "sixteen" => '6', "seventy" | "seventeen" => '7', "eighty" | "eighteen" => '8', "ninety" | "nineteen" => '9',
+        _ => return None,
+    })
+}
+
 /// Each reading of the WeChat IVR as spoken digits; `None` is a word heard between two digits
 /// in place of one ("nine and three, six, three, two").
 fn wechat_readings(text: &str) -> Vec<Vec<Option<char>>> {
@@ -365,9 +373,22 @@ fn wechat_readings(text: &str) -> Vec<Vec<Option<char>>> {
     };
     let mut readings = Vec::new();
     let mut run: Vec<Option<char>> = Vec::new();
+    let mut skip_next = false;
     for (position, token) in tokens.iter().enumerate() {
+        if std::mem::take(&mut skip_next) {
+            continue;
+        }
         if let Some(digits) = digits_of(token) {
             run.extend(digits.into_iter().map(Some));
+            continue;
+        }
+        // Two digits heard as one number (UK 01-01: "seven, three" as "seventy three", "nine,
+        // three" as "ninety three"); a tens word alone is a digit and one not made out.
+        if let Some(tens) = tens_digit(token) {
+            let unit = tokens.get(position + 1).and_then(|next| spoken_digit(next)).filter(|digit| *digit != '0');
+            run.push(Some(tens));
+            run.push(unit);
+            skip_next = unit.is_some();
             continue;
         }
         let between_digits = !run.is_empty() && tokens.get(position + 1).is_some_and(|next| digits_of(next).is_some());
@@ -666,6 +687,34 @@ fn chinese_ivr_readings(text: &str, expected_length: usize) -> Option<Vec<String
 /// The code of a "press a key, then hear the code" call (WhatsApp).
 pub(crate) fn key_call_code(text: &str, expected_length: usize) -> Result<String> {
     chinese_ivr_code(text, expected_length).unwrap_or_else(|| extract_voice_otp(text, expected_length))
+}
+
+/// A cut reading after "验证码为" (3 digits or more, shorter than the code) whose digits are not
+/// all in the code in order: one of the two readings was misheard.
+pub(crate) fn partial_reading_contradicts(text: &str, code: &str) -> bool {
+    READING.captures_iter(text).flatten().any(|captures| {
+        let digits = reading_digits(captures.get(1).map_or("", |reading| reading.as_str()));
+        let mut rest = code.chars();
+        (3..code.len()).contains(&digits.len()) && !digits.chars().all(|digit| rest.any(|other| other == digit))
+    })
+}
+
+/// The code when a recognition holds at least two complete readings and all of them agree.
+pub(crate) fn agreed_full_readings(text: &str, expected_length: usize) -> Option<String> {
+    let readings = chinese_ivr_readings(text, expected_length)?;
+    let code = readings.first()?;
+    (readings.len() >= 2 && readings.iter().all(|reading| reading == code)).then(|| code.clone())
+}
+
+static READING: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+    fancy_regex::Regex::new(r"验证码[为是][\s:：]*([0-9零〇一二两三四五六七八九][0-9零〇一二两三四五六七八九\s,，、-]*)?")
+        .expect("valid Chinese IVR reading pattern")
+});
+
+fn reading_digits(reading: &str) -> String {
+    reading.chars()
+        .filter_map(|character| if character.is_ascii_digit() { Some(character) } else { spoken_digit(&character.to_string()) })
+        .collect()
 }
 
 /// Whether a code recognised from the code and repeat recordings joined together is backed by each
@@ -1028,6 +1077,54 @@ mod voice_otp_tests {
         assert_eq!(wechat_code("你好，你的验证码是82345V你好，你的验证码是82345。"), None);
         // Vinted still reads its 4 digits.
         assert!(is_vinted_ivr("Please enter your inactivation code, eight, four, seven, eight, I repeat."));
+    }
+
+    /// UK 01-01: two spoken digits heard as one number ("seven, three" as "seventy three").
+    #[test]
+    fn english_wechat_tens_words_are_two_digits() {
+        for (text, code) in [
+            ("What, hello, your versa code is seventy three, one, six, three. Chat with hello, your vacation code is seven, seven, three, one, six.", "773163"),
+            ("The hello, your versa code is nine, eight, three, five, three, rha. Hello, lisa. Code is nine, two, eighty five, three.", "928353"),
+            ("The hello, your verification code is nine or eight, seven, two, two. Chat. The hello, your variation code is nine, four, eight, seventy two.", "948722"),
+            ("Chat the hello, universal code is sixty, three, eight, nine, three. Chat the hello, you can code is six, three, seven, eight, nine.", "637893"),
+        ] {
+            assert_eq!(wechat_code(text).as_deref(), Some(code), "{text}");
+        }
+    }
+
+    /// UK 12-31 16:58 COM38: the full reading was taken while the cut one disagreed with it.
+    #[test]
+    fn whatsapp_partial_reading_that_disagrees_is_noticed() {
+        assert!(partial_reading_contradicts("2、您的验证码为950570，您的验证码为95557。", "950570"));
+        assert!(partial_reading_contradicts("72，您的验证码为852635，您的验证码为25263。", "852635"));
+        assert!(!partial_reading_contradicts("你们的验证码为295396，您的验证码为29539。", "295396"));
+        assert!(!partial_reading_contradicts("您的验证码为41615。您的验证码为441615。", "441615"));
+        assert!(!partial_reading_contradicts("您的验证码为883720。您的验证码为883720。", "883720"));
+        assert_eq!(agreed_full_readings("您的验证码为950570，您的验证码为950570。", 6).as_deref(), Some("950570"));
+        assert_eq!(agreed_full_readings("您的验证码为950570，您的验证码为955570。", 6), None);
+        assert_eq!(agreed_full_readings("您的验证码为950570。", 6), None);
+    }
+
+    /// Replays UK WeChat prompts: WECHAT_PROMPTS=<state\tfinal\tprompt per line> cargo test -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn replay_wechat_prompts() {
+        let Ok(path) = std::env::var("WECHAT_PROMPTS") else { return };
+        let mut counts = std::collections::BTreeMap::new();
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (state, old, prompt) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap_or(""));
+            let new = wechat_code(prompt);
+            let key = format!("old {} {} -> new {}", state, if old == "None" { "none".into() } else { format!("len{}", old.len()) },
+                match &new { Some(code) if code == old => "same", Some(_) => "other 6-digit", None => "none" });
+            *counts.entry(key).or_insert(0) += 1;
+            if new.as_deref().is_some_and(|code| code != old) {
+                println!("{old} -> {:?} | {prompt}", new);
+            }
+        }
+        for (key, count) in counts {
+            println!("{count:5} {key}");
+        }
     }
 
     #[test]

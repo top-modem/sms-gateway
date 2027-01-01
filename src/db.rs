@@ -121,6 +121,8 @@ pub struct SimSmsStat {
     pub sim_id: String,
     pub recv: i64,
     pub sent: i64,
+    pub calls_in: i64,
+    pub calls_out: i64,
     pub phone_number: Option<String>,
 }
 
@@ -422,13 +424,22 @@ impl Sms {
         let rows = sqlx::query_as::<_, SimSmsStat>(
             r#"
             SELECT
-                s.sim_id,
-                SUM(CASE WHEN s.send = 0 THEN 1 ELSE 0 END) AS recv,
-                SUM(CASE WHEN s.send = 1 THEN 1 ELSE 0 END) AS sent,
+                t.sim_id,
+                SUM(t.recv) AS recv,
+                SUM(t.sent) AS sent,
+                SUM(t.calls_in) AS calls_in,
+                SUM(t.calls_out) AS calls_out,
                 sc.phone_number
-            FROM sms s
-            LEFT JOIN sim_cards sc ON s.sim_id = sc.id
-            GROUP BY s.sim_id
+            FROM (
+                SELECT sim_id, CASE WHEN send = 0 THEN 1 ELSE 0 END AS recv, CASE WHEN send = 1 THEN 1 ELSE 0 END AS sent,
+                       0 AS calls_in, 0 AS calls_out
+                FROM sms
+                UNION ALL
+                SELECT sim_id, 0, 0, CASE WHEN direction = 'inbound' THEN 1 ELSE 0 END, CASE WHEN direction = 'outbound' THEN 1 ELSE 0 END
+                FROM calls
+            ) t
+            LEFT JOIN sim_cards sc ON t.sim_id = sc.id
+            GROUP BY t.sim_id
             "#,
         )
         .fetch_all(pool)

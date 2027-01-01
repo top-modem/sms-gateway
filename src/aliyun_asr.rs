@@ -49,6 +49,8 @@ pub(crate) struct AliyunAsrSettings {
     pub sample_rate: u32,
     /// Hotword list created on the account by `ensure_vocabulary`.
     pub vocabulary_id: String,
+    /// English digit hotwords, used only to hear the English WeChat IVR again.
+    pub english_vocabulary_id: String,
 }
 
 /// Secret-free view returned to the browser.
@@ -128,9 +130,10 @@ impl AliyunAsrSettings {
         if let Some(token) = update.token { settings.token = field(&token)?; }
         if let Some(secret) = update.access_key_secret { settings.access_key_secret = field(&secret)?; }
         settings.vocabulary_id.clear();
+        settings.english_vocabulary_id.clear();
         crate::db::AppSetting::set(SETTING_KEY, Some(&serde_json::to_string(&settings)?)).await?;
         *TOKEN_CACHE.lock().await = None;
-        tokio::spawn(ensure_vocabulary());
+        tokio::spawn(ensure_vocabulary(Vocabulary::General));
         Ok(settings)
     }
 }
@@ -301,15 +304,20 @@ async fn wait_for_urgent(max_wait: Duration) {
 
 /// Recognise a short (<60 s) recording with the Aliyun 一句话识别 RESTful API.
 pub(crate) async fn transcribe(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority) -> Result<String> {
-    transcribe_as(amr_bytes, ffmpeg_exe, priority, false).await
+    transcribe_as(amr_bytes, ffmpeg_exe, priority, false, Vocabulary::General).await
 }
 
 /// The same recognition from lossless WAV instead of Opus, for a second opinion on a recording.
 pub(crate) async fn transcribe_wav(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority) -> Result<String> {
-    transcribe_as(amr_bytes, ffmpeg_exe, priority, true).await
+    transcribe_as(amr_bytes, ffmpeg_exe, priority, true, Vocabulary::General).await
 }
 
-async fn transcribe_as(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority, wav: bool) -> Result<String> {
+/// A WAV recognition with English digit words boosted, for a code read in English.
+pub(crate) async fn transcribe_english_digits(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority) -> Result<String> {
+    transcribe_as(amr_bytes, ffmpeg_exe, priority, true, Vocabulary::EnglishDigits).await
+}
+
+async fn transcribe_as(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority, wav: bool, kind: Vocabulary) -> Result<String> {
     let _urgent = match priority {
         Priority::Urgent => Some(UrgentGuard::enter()),
         Priority::Background => {
@@ -336,14 +344,14 @@ async fn transcribe_as(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority, w
     };
     let converted_ms = started.elapsed().as_millis();
     let size = audio.len();
-    let vocabulary = (!settings.vocabulary_id.is_empty()).then(|| settings.vocabulary_id.clone());
+    let vocabulary = Some(kind.id(&settings).to_string()).filter(|id| !id.is_empty());
     if vocabulary.is_none() {
-        tokio::spawn(ensure_vocabulary());
+        tokio::spawn(ensure_vocabulary(kind));
     }
     let text = match recognize_hedged(&settings, &audio, format, vocabulary.as_deref(), priority).await {
         Err(error) if vocabulary.is_some() => {
             log::warn!("Aliyun recognition with hotword list failed, retrying without it: {:#}", error);
-            forget_vocabulary().await;
+            forget_vocabulary(kind).await;
             recognize_hedged(&settings, &audio, format, None, priority).await?
         }
         result => result?,
@@ -353,23 +361,69 @@ async fn transcribe_as(amr_bytes: &[u8], ffmpeg_exe: &str, priority: Priority, w
     Ok(text)
 }
 
-const VOCABULARY_NAME: &str = "sms-gateway-voice-otp";
-/// Phone-quality audio rarely yields the brand name without a boost.
-const VOCABULARY_WORDS: &str = r#"{"WhatsApp":5,"验证码":3}"#;
+/// Hotword lists on the Aliyun account.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Vocabulary {
+    /// Phone-quality audio rarely yields the brand name without a boost.
+    General,
+    /// UK 01-01 English WeChat IVR: "seven, three" came back as "seventy three", "six" as "sick".
+    /// Kept apart so the Chinese WhatsApp readings are not pushed towards English words.
+    EnglishDigits,
+}
+
+impl Vocabulary {
+    fn name(self) -> &'static str {
+        match self {
+            Vocabulary::General => "sms-gateway-voice-otp",
+            Vocabulary::EnglishDigits => "sms-gateway-voice-otp-en-digits",
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Vocabulary::General => r#"{"WhatsApp":5,"验证码":3}"#,
+            Vocabulary::EnglishDigits => r#"{"zero":3,"one":3,"two":3,"three":3,"four":3,"five":3,"six":3,"seven":3,"eight":3,"nine":3,"WeChat":3}"#,
+        }
+    }
+
+    fn id(self, settings: &AliyunAsrSettings) -> &str {
+        match self {
+            Vocabulary::General => &settings.vocabulary_id,
+            Vocabulary::EnglishDigits => &settings.english_vocabulary_id,
+        }
+    }
+
+    fn set_id(self, settings: &mut AliyunAsrSettings, id: String) {
+        match self {
+            Vocabulary::General => settings.vocabulary_id = id,
+            Vocabulary::EnglishDigits => settings.english_vocabulary_id = id,
+        }
+    }
+}
 
 /// Finds or creates the hotword list once per account; needs an AccessKey, not just a token.
-async fn ensure_vocabulary() {
-    static LAST_FAILURE: Mutex<Option<std::time::Instant>> = Mutex::const_new(None);
-    let Ok(mut last_failure) = LAST_FAILURE.try_lock() else { return };
-    if last_failure.is_some_and(|at| at.elapsed() < Duration::from_secs(600)) { return; }
+async fn ensure_vocabulary(kind: Vocabulary) {
+    static LAST_FAILURE: std::sync::Mutex<[Option<std::time::Instant>; 2]> = std::sync::Mutex::new([None; 2]);
+    static RUNNING: [std::sync::atomic::AtomicBool; 2] = [std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false)];
+    let slot = kind as usize;
+    if RUNNING[slot].swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+    struct Done(usize);
+    impl Drop for Done {
+        fn drop(&mut self) { RUNNING[self.0].store(false, std::sync::atomic::Ordering::SeqCst); }
+    }
+    let _done = Done(slot);
+    if LAST_FAILURE.lock().ok().and_then(|failures| failures[slot]).is_some_and(|at| at.elapsed() < Duration::from_secs(600)) { return; }
     let Ok(mut settings) = AliyunAsrSettings::load().await else { return };
-    if !settings.vocabulary_id.is_empty() || settings.access_key_id.is_empty() || settings.access_key_secret.is_empty() {
+    if !kind.id(&settings).is_empty() || settings.access_key_id.is_empty() || settings.access_key_secret.is_empty() {
         return;
     }
-    match find_or_create_vocabulary(&settings).await {
+    match find_or_create_vocabulary(&settings, kind).await {
         Ok(id) => {
-            log::info!("Aliyun hotword list {} ready: {}", VOCABULARY_NAME, id);
-            settings.vocabulary_id = id;
+            log::info!("Aliyun hotword list {} ready: {}", kind.name(), id);
+            // Saved on a fresh copy: the other list may have been stored meanwhile.
+            let Ok(mut latest) = AliyunAsrSettings::load().await else { return };
+            kind.set_id(&mut latest, id);
+            settings = latest;
             if let Ok(value) = serde_json::to_string(&settings) {
                 if let Err(error) = crate::db::AppSetting::set(SETTING_KEY, Some(&value)).await {
                     log::warn!("Cannot save the Aliyun hotword list id: {:#}", error);
@@ -377,34 +431,34 @@ async fn ensure_vocabulary() {
             }
         }
         Err(error) => {
-            log::warn!("Cannot prepare the Aliyun hotword list: {:#}", error);
-            *last_failure = Some(std::time::Instant::now());
+            log::warn!("Cannot prepare the Aliyun hotword list {}: {:#}", kind.name(), error);
+            if let Ok(mut failures) = LAST_FAILURE.lock() { failures[slot] = Some(std::time::Instant::now()); }
         }
     }
 }
 
-async fn forget_vocabulary() {
+async fn forget_vocabulary(kind: Vocabulary) {
     if let Ok(mut settings) = AliyunAsrSettings::load().await {
-        settings.vocabulary_id.clear();
+        kind.set_id(&mut settings, String::new());
         if let Ok(value) = serde_json::to_string(&settings) {
             let _ = crate::db::AppSetting::set(SETTING_KEY, Some(&value)).await;
         }
     }
 }
 
-async fn find_or_create_vocabulary(settings: &AliyunAsrSettings) -> Result<String> {
+async fn find_or_create_vocabulary(settings: &AliyunAsrSettings, kind: Vocabulary) -> Result<String> {
     let list = vocabulary_call(settings, "ListAsrVocab", &[("PageSize", "100".into())]).await?;
     let existing = list.pointer("/Page/Content").and_then(|v| v.as_array()).and_then(|items| {
-        items.iter().find(|item| item.get("Name").and_then(|v| v.as_str()) == Some(VOCABULARY_NAME))
+        items.iter().find(|item| item.get("Name").and_then(|v| v.as_str()) == Some(kind.name()))
             .and_then(|item| item.get("Id").and_then(|v| v.as_str()))
     });
     if let Some(id) = existing {
         return Ok(id.to_string());
     }
     let created = vocabulary_call(settings, "CreateAsrVocab", &[
-        ("Name", VOCABULARY_NAME.into()),
+        ("Name", kind.name().into()),
         ("Description", "sms-gateway voice OTP".into()),
-        ("WordWeights", VOCABULARY_WORDS.into()),
+        ("WordWeights", kind.words().into()),
     ]).await?;
     created.get("VocabId").and_then(|v| v.as_str()).map(str::to_string)
         .context("CreateAsrVocab returned no VocabId")

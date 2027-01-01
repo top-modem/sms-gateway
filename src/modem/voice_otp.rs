@@ -58,6 +58,8 @@ trait CallIo: Sync {
     fn transcribe(&self, audio: &[u8], priority: crate::aliyun_asr::Priority) -> impl Future<Output = Result<String>> + Send;
     /// A second recognition of the same audio sent as WAV.
     fn transcribe_wav(&self, audio: &[u8]) -> impl Future<Output = Result<String>> + Send;
+    /// A second recognition with English digit words boosted (English WeChat IVR).
+    fn transcribe_english_digits(&self, audio: &[u8]) -> impl Future<Output = Result<String>> + Send;
     fn save_audio(&self, audio: &[u8], prompt: bool) -> impl Future<Output = Result<()>> + Send;
     fn progress(&self, progress: &VoiceOtpProgress) -> impl Future<Output = Result<()>> + Send;
     fn dtmf(&self, digit: char) -> impl Future<Output = Result<()>> + Send;
@@ -148,6 +150,14 @@ impl CallIo for LocalCall {
         log::info!("[Voice {}] Aliyun WAV recognition took {} ms for {} bytes: {:?}",
             self.modem.com_port, started.elapsed().as_millis(), audio.len(), text);
         Ok(crate::transcribe::normalize_voice_brand(&text))
+    }
+
+    async fn transcribe_english_digits(&self, audio: &[u8]) -> Result<String> {
+        let started = std::time::Instant::now();
+        let text = crate::aliyun_asr::transcribe_english_digits(audio, &self.config.ffmpeg_exe, crate::aliyun_asr::Priority::Urgent).await?;
+        log::info!("[Voice {}] Aliyun English-digit recognition took {} ms for {} bytes: {:?}",
+            self.modem.com_port, started.elapsed().as_millis(), audio.len(), text);
+        Ok(text)
     }
 
     async fn save_audio(&self, audio: &[u8], prompt: bool) -> Result<()> {
@@ -416,6 +426,32 @@ async fn run(
         (_, Some(code)) => Ok(VoicePrompt::DirectOtp(code)),
         (other, None) => other,
     };
+    // WeChat reads its code twice and hangs up; recognition loses or changes a digit in one reading
+    // or both (UK 01-01: 146 calls failed, 177 had 4, 5 or 7 digits). Unless both readings settle
+    // the code, the audio is recognised again and all four readings vote.
+    let prompt = progress.prompt_transcript.clone().unwrap_or_default();
+    let instruction = if crate::transcribe::detect_voice_app(&prompt).as_deref() == Some("WeChat") {
+        match crate::transcribe::wechat_code(&prompt) {
+            Some(code) => Ok(VoicePrompt::DirectOtp(code)),
+            None => {
+                let english = crate::transcribe::is_english_wechat_ivr(&prompt);
+                let again = if english {
+                    survives_hangup(io.transcribe_english_digits(&prompt_audio), cancel, deadline).await
+                } else {
+                    survives_hangup(io.transcribe_wav(&prompt_audio), cancel, deadline).await
+                };
+                let voted = again.as_ref().ok().and_then(|again| crate::transcribe::wechat_code_from(&[&prompt, again]));
+                mark(progress, answered, format_args!("WeChat readings unsettled; recognised again{}: {:?} -> {:?}",
+                    if english { " with English digits" } else { " as WAV" }, again.as_ref().map_err(|error| format!("{:#}", error)), voted));
+                match voted {
+                    Some(code) => Ok(VoicePrompt::DirectOtp(code)),
+                    None => instruction,
+                }
+            }
+        }
+    } else {
+        instruction
+    };
     // A WeChat reading of another length lost or gained digits (UK 12-29: 7601 and 39385 for 6-digit codes).
     let instruction = match instruction {
         Ok(VoicePrompt::DirectOtp(code)) if code.len() != CODE_LENGTH
@@ -503,6 +539,9 @@ async fn run(
         Err(error) => {
             let reason = format!("No clear press instruction: {}", error);
             progress.error = Some(reason.clone());
+            if remote_ended {
+                return Err(anyhow::anyhow!(reason));
+            }
             state(io, progress, "awaiting_instruction").await?;
             return cancellable(std::future::pending::<Result<()>>(), cancel, deadline)
                 .await.context(reason);
@@ -1101,6 +1140,7 @@ mod tests {
         async fn delete(&self, filename: &str) { self.note(format!("delete:{filename}")); }
         async fn transcribe(&self, _audio: &[u8], _priority: crate::aliyun_asr::Priority) -> Result<String> { self.note("transcribe".into()); self.transcripts.lock().unwrap().pop_front().context("missing fake transcript") }
         async fn transcribe_wav(&self, _audio: &[u8]) -> Result<String> { self.note("transcribe_wav".into()); self.transcripts.lock().unwrap().pop_front().context("missing fake transcript") }
+        async fn transcribe_english_digits(&self, _audio: &[u8]) -> Result<String> { self.note("transcribe_english_digits".into()); self.transcripts.lock().unwrap().pop_front().context("missing fake transcript") }
         async fn save_audio(&self, _audio: &[u8], _prompt: bool) -> Result<()> { Ok(()) }
         async fn progress(&self, _progress: &VoiceOtpProgress) -> Result<()> { Ok(()) }
         async fn dtmf(&self, digit: char) -> Result<()> {

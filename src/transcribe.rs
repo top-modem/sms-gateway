@@ -471,6 +471,91 @@ pub(crate) fn wechat_code(text: &str) -> Option<String> {
     merged_readings_code(&wechat_readings(text), CODE_LENGTH)
 }
 
+/// The WeChat code from several recognitions of the same call: the one code that all readings
+/// but at most one are within a digit of, closest overall. Two readings that do not settle it
+/// alone often do with the two of a second recognition.
+pub(crate) fn wechat_code_from(texts: &[&str]) -> Option<String> {
+    if detect_voice_app(&texts.join(" ")).as_deref() != Some("WeChat") {
+        return None;
+    }
+    let readings: Vec<Vec<Option<char>>> = texts.iter().flat_map(|text| wechat_readings(text)).collect();
+    voted_code(&readings, CODE_LENGTH)
+}
+
+/// Edit distance between two readings; a word heard in place of a digit (`None`) matches any.
+fn reading_distance(a: &[Option<char>], b: &[Option<char>]) -> usize {
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut current = vec![i + 1];
+        for (j, y) in b.iter().enumerate() {
+            let same = x.is_none() || y.is_none() || x == y;
+            current.push((previous[j] + usize::from(!same)).min(previous[j + 1] + 1).min(current[j] + 1));
+        }
+        previous = current;
+    }
+    previous[b.len()]
+}
+
+fn voted_code(readings: &[Vec<Option<char>>], length: usize) -> Option<String> {
+    let usable: Vec<&Vec<Option<char>>> = readings.iter()
+        .filter(|reading| reading.len() + 2 >= length && reading.len() <= length + 1
+            && reading.iter().filter(|digit| digit.is_none()).count() <= 1)
+        .collect();
+    if usable.len() < 3 {
+        return None;
+    }
+    let mut patterns: Vec<Vec<Option<char>>> = Vec::new();
+    for reading in usable.iter().filter(|reading| reading.len() + 1 >= length) {
+        match reading.len().cmp(&length) {
+            std::cmp::Ordering::Greater => patterns.extend((0..reading.len()).map(|skip| {
+                reading.iter().enumerate().filter(|(index, _)| *index != skip).map(|(_, digit)| *digit).collect()
+            })),
+            std::cmp::Ordering::Less => patterns.extend((0..=reading.len()).map(|at| {
+                let mut longer = reading.to_vec();
+                longer.insert(at, None);
+                longer
+            })),
+            std::cmp::Ordering::Equal => {
+                patterns.push(reading.to_vec());
+                patterns.extend((0..length).map(|at| {
+                    let mut changed = reading.to_vec();
+                    changed[at] = None;
+                    changed
+                }));
+            }
+        }
+    }
+    let mut candidates = std::collections::BTreeSet::new();
+    for pattern in patterns.iter().filter(|pattern| pattern.iter().filter(|digit| digit.is_none()).count() <= 2) {
+        let mut codes = vec![String::new()];
+        for digit in pattern {
+            codes = codes.into_iter().flat_map(|code| {
+                digit.map(|digit| vec![digit]).unwrap_or_else(|| ('0'..='9').collect())
+                    .into_iter().map(move |next| format!("{code}{next}"))
+            }).collect();
+        }
+        candidates.extend(codes);
+    }
+    let mut scored: Vec<(usize, String)> = candidates.into_iter().filter_map(|code| {
+        let code_digits: Vec<Option<char>> = code.chars().map(Some).collect();
+        let mut within = 0;
+        let mut total = 0;
+        for reading in &usable {
+            let distance = reading_distance(reading, &code_digits);
+            if distance <= length.saturating_sub(reading.len()).max(1) {
+                within += 1;
+            }
+            total += distance.min(3);
+        }
+        (within >= usable.len() - 1).then_some((total, code))
+    }).collect();
+    scored.sort();
+    match scored.as_slice() {
+        [(best, code), rest @ ..] if rest.first().is_none_or(|(next, _)| next > best) => Some(code.clone()),
+        _ => None,
+    }
+}
+
 /// The UK Vinted IVR: "Please enter your Vinted activation code 4 4 6 5. I repeat, 4 4 6 5, valid
 /// for the next two minutes." Recognition mangles "Vinted activation" ("interactivity",
 /// "inactivation", "interaction tivo", "organ activation") but keeps "...tivity/ation code".
@@ -1090,6 +1175,23 @@ mod voice_otp_tests {
         ] {
             assert_eq!(wechat_code(text).as_deref(), Some(code), "{text}");
         }
+    }
+
+    /// UK 01-01 05:38 COM23: "six, zero, three, four, nine" and "six, three, zero, four, nine" fit
+    /// 603049 and 630349 alike; a second recognition's readings decide.
+    #[test]
+    fn wechat_readings_of_a_second_recognition_vote() {
+        let first = "At the hello, your vacation code is six, zero, three, four, nine. We chat the hello. Your diction code is six, three, zero, four, nine.";
+        assert_eq!(wechat_code(first), None);
+        let again = "At the hello, your verification code is six, zero, three, zero, four, nine. We chat the hello. Your code is six, zero, three, zero, four nine.";
+        assert_eq!(wechat_code_from(&[first, again]).as_deref(), Some("603049"));
+        // A second recognition as split as the first settles nothing.
+        let split = "At the hello, your code is six, zero, three, four, nine. We chat the hello. Your code is six, three, zero, four, nine.";
+        assert_eq!(wechat_code_from(&[first, split]), None);
+        // One reading of the second recognition wrong: the other three still agree.
+        let one_off = "At the hello, your code is six, zero, three, zero, four, nine. We chat the hello. Your code is one, two, three.";
+        assert_eq!(wechat_code_from(&[first, one_off]).as_deref(), Some("603049"));
+        assert_eq!(wechat_code_from(&["您的验证码为603049", "您的验证码为603049"]), None);
     }
 
     /// UK 12-31 16:58 COM38: the full reading was taken while the cut one disagreed with it.
